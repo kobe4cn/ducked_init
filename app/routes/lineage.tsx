@@ -7,6 +7,8 @@
 // 只对有 sources:read 的成员开放，没有权限时回到关系图，源表名与映射信息都不下发。
 // 点已接入的标准层表（关系图 ?node=<entity>，流向图 ?node=silver.<entity>）在右侧抽屉列出字段明细：有 sources:read 时带各映射的源表、源列、表达式、
 // 标记与兜底统计，否则只下发字段说明与行数（在 loader 里裁剪）。
+// 有已发布合并组（ADR-0032）的实体在抽屉表头另给一行版本、存活规则与按优先级的组员映射名，并链到 /merge-groups（ADR-0045：组员按优先级排，不按名称排）；
+// 查看者只有版本、规则与组员数——组员名里有数据源名与源表名，对没有 sources:read 的人不下发（ADR-0030/0019/0005），也不给链接。
 // 抽屉里实体登记的字段带业务说明（当前说明与历史，任何角色可见，ADR-0041），有 definitions:draft 的成员可以编辑（intent=note）；
 // 有明细时每个映射来源下另带映射字段说明，有 sources:write 的成员可以编辑（intent=note 带 mappingId）。
 // 单表聚焦画布（?tab=flow&focus=<实体>，从抽屉进入）只画这张标准层表与写入它的源表，连线从源列连到字段；同样只对有 sources:read 的成员开放
@@ -31,6 +33,7 @@ import { errorTextFor } from '~/.server/i18n';
 import { handleKnowledgeIntent, isKnowledgeIntent, knowledgePanel } from '~/.server/knowledge/panel';
 import { getInspectStatus, InspectError, inspectLakeNow } from '~/.server/lake-inspect';
 import { MappingError, publishedPlans } from '~/.server/mappings';
+import { mergeGroupMemberNames, publishedMergeGroups } from '~/.server/merge-groups';
 import { lastMergeByMapping, latestIdentitySummary, latestRelationStats, MergeError, type MergeHistoryEntry, rebuildEntity } from '~/.server/merges';
 import { navFor } from '~/.server/nav';
 import { identityRules } from '~/.server/pipeline/identity-engine';
@@ -45,6 +48,7 @@ import { entityFields, type FieldDrawer, redactFields } from '~/lib/lineage-fiel
 import { type FlowInput, type FlowMerge, silverTotals } from '~/lib/lineage-flow';
 import { type SearchHits, searchImpact, tableImpact, type TableImpact } from '~/lib/lineage-search';
 import { crossSourceIds, crossSourceLabel, type GraphEdge, identityChangesLabel, type IdentityInfo, relationGraph, ruleLabels, sampleSql } from '~/lib/lineage-graph';
+import { ruleText } from '~/lib/merge-groups';
 import type { SourceKind } from '~/lib/sources';
 import { AppShell } from '~/components/app-shell';
 import { percent, StatLine } from '~/components/relation-stats-card';
@@ -52,7 +56,7 @@ import { StatusText } from '~/components/status-text';
 import { DriftBadge } from '~/components/drift-badge';
 import { Badge } from '~/components/ui/badge';
 import { KindIcon } from '~/components/kind-icon';
-import { type DrawerKnowledge, type FieldNote, LineageDrawer, TableDrawer } from '~/components/lineage-drawer';
+import { type DrawerKnowledge, type DrawerMergeGroup, type FieldNote, LineageDrawer, TableDrawer } from '~/components/lineage-drawer';
 import { FocusGraphView } from '~/components/lineage-focus';
 import { FlowGraphView, MergeStatus } from '~/components/lineage-flow';
 import { RelationGraphView } from '~/components/lineage-graph';
@@ -141,6 +145,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   const tableNode = canFlow && node?.startsWith('table:') ? node : null;
   let flow: FlowInput | null = null;
   let drawer: FieldDrawer | null = null;
+  let mergeGroup: DrawerMergeGroup | null = null;
   let notes: Record<string, FieldNote> | null = null;
   let focus: FocusInput | null = null;
   let hitIds: { nodes: string[]; edges: string[]; fields: string[] } | null = null;
@@ -175,6 +180,20 @@ export async function loader({ request }: Route.LoaderArgs) {
       const fields = entityFields(lineage, drawerEntity, declared, fallbacks);
       const head = { entity: drawerEntity, label: canonical?.label ?? custom?.label ?? drawerEntity, rows: silverTotals(lineage.tables, merges).get(`silver.${drawerEntity}`)?.rows ?? 0 };
       drawer = canFlow ? { ...head, detail: true, fields } : { ...head, detail: false, fields: redactFields(fields) };
+      // 已发布合并组（ADR-0032）：表头给一行版本、规则与组员。组员名里有数据源名与源表名，只给有 sources:read 的人查与下发（ADR-0030/0019/0005）；
+      // 查看者只有版本、规则与组员数，也不给 /merge-groups 链接（那页要 sources:read）。组员按优先级排（ADR-0045），不按名称重排
+      const group = (await publishedMergeGroups(getDb(), member.tenant.id)).get(drawerEntity);
+      if (group && canFlow) {
+        const names = await mergeGroupMemberNames(getDb(), member.tenant.id, group.members);
+        mergeGroup = {
+          version: group.version,
+          rule: ruleText(group.rule),
+          members: group.members.map(id => names.get(id) ?? id),
+          href: `/merge-groups?entity=${encodeURIComponent(drawerEntity)}`,
+        };
+      } else if (group) {
+        mergeGroup = { version: group.version, rule: ruleText(group.rule), count: group.members.length };
+      }
       // 业务说明只写在实体登记的字段上（扩展字段没有）；当前说明是最新一版，任何角色都看得到
       const history = await entityNoteHistory(getDb(), member.tenant.id, drawerEntity);
       // 按 noteKey；映射字段说明挂在映射来源下，只随明细（sources:read）下发
@@ -216,6 +235,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     flow,
     focus,
     drawer,
+    mergeGroup,
     notes,
     knowledge,
     q,
@@ -299,7 +319,7 @@ export async function action({ request }: Route.ActionArgs) {
 }
 
 export default function Lineage({ loaderData, actionData }: Route.ComponentProps) {
-  const { tab, canFlow, canWrite, canNote, canMappingNote, notes, knowledge, inspect, drift, flow, focus, drawer, q, hitIds, tableDrawer, email, nav, graph, edgeStats, showAll, node, sql } = loaderData;
+  const { tab, canFlow, canWrite, canNote, canMappingNote, notes, knowledge, inspect, drift, flow, focus, drawer, mergeGroup, q, hitIds, tableDrawer, email, nav, graph, edgeStats, showAll, node, sql } = loaderData;
   const labelOf = (id: string) => graph.nodes.find(n => n.id === id)?.label ?? id;
   const [rawParams] = useSearchParams();
   // 链接里不带不生效的参数：关系图没有反向查，没有 sources:read 时不开源表抽屉
@@ -454,7 +474,7 @@ export default function Lineage({ loaderData, actionData }: Route.ComponentProps
       {drawer && (
         <LineageDrawer
           drawer={drawer} closeHref={closeDrawerHref} focusHref={drawer.detail ? `/lineage?tab=flow&focus=${encodeURIComponent(drawer.entity)}` : null}
-          knowledge={knowledge} openField={rawParams.get('field')} fieldHref={fieldHref} knowledgeError={knowledgeError}
+          knowledge={knowledge} openField={rawParams.get('field')} fieldHref={fieldHref} knowledgeError={knowledgeError} mergeGroup={mergeGroup}
           notes={notes ?? {}} canNote={canNote} canMappingNote={canMappingNote} noteError={actionData?.intent === 'note' && 'key' in actionData && 'note' in actionData ? { key: String(actionData.key), error: actionData.error, note: String(actionData.note) } : null}
         />
       )}

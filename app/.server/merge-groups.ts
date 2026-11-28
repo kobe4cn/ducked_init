@@ -3,7 +3,7 @@
 // 组员至少 2 个、都是这个实体已发布且未停用的映射、键空间相同、不重复；实体不能是 customer（ADR-0027 有自己的属性取舍）或只在同一数据源内唯一的实体；
 // latest 的字段要是这个实体的字段。保存草稿、发布与丢弃的流程（双人发布 ADR-0015、版本与审计）经 publishing.ts（ADR-0051），本文件给适配器与校验。
 // 发布时给组员入队重建合并，合并引擎按组合并另见 ADR-0032。一律限定在操作者所属租户内
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { assertCan } from './access';
 import type { Tx } from './audit';
 import type { CurrentMember } from './auth';
@@ -96,6 +96,9 @@ export function checkMergeGroup(entity: string, input: MergeGroupInput, ctx: Mer
   return problems;
 }
 
+/** 映射在页面上的名字：「<数据源名>」<源表名> → <实体> */
+const mappingDisplayName = (source: string, table: string, entity: string) => `「${source}」${table} → ${entity}`;
+
 /** 读出校验的上下文：本租户全部映射及其最新已发布版本、实体主键与字段 */
 async function contextOf(db: Tx | ReturnType<typeof getDb>, tenantId: string): Promise<MergeGroupContext> {
   const all = await db.select({ id: mappings.id, entity: mappings.entity, table: mappings.tableName, source: sources.name, disabledAt: mappings.disabledAt })
@@ -110,7 +113,7 @@ async function contextOf(db: Tx | ReturnType<typeof getDb>, tenantId: string): P
     mappings: new Map(all.map(m => {
       const plan = planOf.get(m.id);
       return [m.id, {
-        id: m.id, entity: m.entity, name: `「${m.source}」${m.table} → ${m.entity}`, published: !!plan, disabled: !!m.disabledAt,
+        id: m.id, entity: m.entity, name: mappingDisplayName(m.source, m.table, m.entity), published: !!plan, disabled: !!m.disabledAt,
         ...(plan?.keySpace && { keySpace: plan.keySpace }), columns: plan?.columns.map(c => c.name) ?? [],
       }];
     })),
@@ -305,4 +308,13 @@ export async function publishedMergeGroups(db: Tx | ReturnType<typeof getDb>, te
     .where(and(eq(mergeGroups.tenantId, tenantId), eq(mergeGroupVersions.status, 'published')))
     .orderBy(mergeGroupVersions.groupId, desc(mergeGroupVersions.version));
   return new Map(rows.map(({ entity, ...g }) => [entity, g]));
+}
+
+/** 组员映射的名字（按 ID）：直接查 mappings 表，已停用或后来不再发布的组员也取得到（publishedPlans 与 lineage.tables 里没有它们） */
+export async function mergeGroupMemberNames(db: Tx | ReturnType<typeof getDb>, tenantId: string, ids: string[]): Promise<Map<string, string>> {
+  if (ids.length === 0) return new Map();
+  const rows = await db.select({ id: mappings.id, entity: mappings.entity, table: mappings.tableName, source: sources.name })
+    .from(mappings).innerJoin(sources, eq(sources.id, mappings.sourceId))
+    .where(and(eq(mappings.tenantId, tenantId), inArray(mappings.id, ids)));
+  return new Map(rows.map(m => [m.id, mappingDisplayName(m.source, m.table, m.entity)]));
 }
