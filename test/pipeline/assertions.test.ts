@@ -332,6 +332,28 @@ describe('积分余额与积分流水的一致性', () => {
     ]);
   });
 
+  it('只读积分流水的任务也给 membership 记运行记录（真实行数、带 points_balance，不带主键 / 行数骤降），两实体都读时不重复记', async () => {
+    const { acme } = await withPointsSource();
+    const task = await runTask(acme, 'gold.dsl', { ...pointsDsl, entities: ['points_transaction'] });
+    expect(task).toMatchObject({ status: 'succeeded' });
+
+    const runs = await assertionRuns(acme, task!.id);
+    expect(runs.map(r => r.entity)).toEqual(['membership', 'points_transaction']);
+    const [{ n }] = await onLake<{ n: string }>(acme, `SELECT count(*)::VARCHAR AS n FROM silver.membership`);
+    expect(runs[0].rows).toEqual(n);
+    // 补记的行只带积分断言：不给任务没读的实体跑主键唯一 / 金额 / 行数骤降
+    const membershipAssertions = JSON.parse(runs[0].assertions);
+    expect(membershipAssertions).toContainEqual(expect.objectContaining({ name: 'points_balance', level: 'warn', entity: 'membership', failed: 2 }));
+    expect(membershipAssertions.map((a: { name: string }) => a.name)).toEqual(['points_balance']);
+
+    // 两实体都读时 membership 仍只有一行；行数骤降的基准是上次补记行的真实行数
+    const both = await runTask(acme, 'gold.dsl', pointsDsl);
+    const bothRuns = await assertionRuns(acme, both!.id);
+    expect(bothRuns.filter(r => r.entity === 'membership')).toHaveLength(1);
+    expect(JSON.parse(bothRuns.find(r => r.entity === 'membership')!.assertions)).toContainEqual(
+      { name: 'row_drop', level: 'warn', entity: 'membership', failed: 0, rows: Number(n), previous: Number(n) });
+  });
+
   it('流水 balance_after 不等于上一笔余额加本笔变动时报断档，样本写这笔流水；任务照常产出', async () => {
     const { acme, points, pointMappings } = await withPointsSource();
     await grantOnSource(`INSERT INTO shop.point_logs (customer_id, member_no, change_type, points, balance, order_no, created_at, expire_time)

@@ -1,6 +1,6 @@
 // app/.server/pipeline/assertions.ts —— 内置断言（ADR-0026）：结果层任务计算前，对任务读到的标准实体检查数据质量。
 // error 级的断言失败时任务失败、不登记快照（外部继续读上一版）；warn 级只记录。结果只有断言名、实体、不合格行数与比例，不带行内容。
-// 每次运行给检查过的实体各追加一行到湖里的 silver._assertion_runs，行数骤降以它为基准（工作进程不连平台库）。
+// 每次运行给检查过的实体（含积分断言连带检查的会员 / 积分流水）各追加一行到湖里的 silver._assertion_runs，行数骤降以它为基准（工作进程不连平台库）。
 // 断言失败时，每条断言最多 SAMPLE_LIMIT 行不合格行的样本追加到湖里的隔离区 silver._quarantine；只从标准层取样（敏感字段只有哈希，ADR-0005），行数骤降不取样。
 // 读会员或积分流水时另跑两条积分 warn：余额与流水对账、流水余额断档
 import type { DuckDBConnection } from '@duckdb/node-api';
@@ -149,6 +149,13 @@ export async function runAssertions(con: DuckDBConnection, entities: readonly st
       results.push(result);
       samples.set(result, sample);
     }
+    // 积分断言连带检查了任务没读的实体（points_balance 落在 membership、points_chain 落在 points_transaction）：只补行数让 recordRuns 也记一行运行记录，
+    // 不跑主键唯一 / 金额 / 行数骤降（row_drop 仍只对任务读到的实体算）；补的是标准层真实行数，做该实体下次 row_drop 的基准
+    for (const entity of new Set(results.map(r => r.entity))) {
+      if (rowCounts.has(entity)) continue;
+      const [{ n: total }] = await rows<{ n: string }>(con, `SELECT count(*) AS n FROM silver.${ident(entity)}`);
+      rowCounts.set(entity, Number(total));
+    }
   }
   await recordRuns(con, taskId, rowCounts, results);
   await writeQuarantine(con, taskId, samples);
@@ -177,7 +184,7 @@ async function writeQuarantine(con: DuckDBConnection, taskId: string, samples: R
   }
 }
 
-/** 给检查过的实体各追加一行运行记录：行数与这个实体的断言结果（合并时的自定义断言也记在这里） */
+/** 给检查过的实体各追加一行运行记录：行数与这个实体的断言结果（合并时的自定义断言也记在这里）；积分断言连带检查、任务没读的实体由 runAssertions 补好行数后一并传入 */
 export async function recordRuns(con: DuckDBConnection, taskId: string, rowCounts: ReadonlyMap<string, number>, results: readonly AssertionResult[]) {
   for (const [entity, rowCount] of rowCounts) {
     const json = JSON.stringify(results.filter(r => r.entity === entity));

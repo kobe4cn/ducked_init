@@ -65,7 +65,7 @@
     "app/.server/passthrough.ts": 14,
     "app/.server/pending-publish.ts": 6,
     "app/.server/pii.ts": 6,
-    "app/.server/pipeline/assertions.ts": 31,
+    "app/.server/pipeline/assertions.ts": 33,
     "app/.server/pipeline/dispatcher.ts": 11,
     "app/.server/pipeline/dry-run-engine.ts": 5,
     "app/.server/pipeline/dsl/index.ts": 2,
