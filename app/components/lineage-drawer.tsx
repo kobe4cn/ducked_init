@@ -4,6 +4,7 @@
 // 实体登记的字段带业务说明（ADR-0041）：任何角色看得到当前说明与历史（可折叠），有 definitions:draft 的成员可以编辑，清空是保存空内容；
 // 有明细时每个映射来源下另有映射字段说明（这个数据源在这个字段上的特殊之处），有 sources:write 的成员可以编辑。
 // 头部下面是实体的业务知识面板（ADR-0046）；每个字段行有「业务知识」链接（?field=），展开的那个字段在行后面接一个字段面板（不带说明区，说明由上面的 Note 编辑）。
+// 表头另给有已发布合并组（ADR-0032）的实体一行说明：版本、存活规则与按优先级的组员映射名并链到 /merge-groups；查看者只有版本、规则与组员数（组员名里有数据源名与源表名，loader 里就不下发）。
 // 源表抽屉（TableDrawer，只给 sources:read）按源列列出它影响的标准层字段、映射与表达式
 import { Fragment, type ReactNode } from 'react';
 import { Form, Link } from 'react-router';
@@ -14,6 +15,7 @@ import type { KnowledgePanel as Panel } from '~/.server/knowledge/panel';
 import { KnowledgePanel } from '~/components/knowledge-panel';
 import { noteKey } from '~/lib/business-note-key';
 import { fallbackText } from '~/lib/fallback';
+import { useT } from '~/lib/i18n';
 import type { FieldDrawer, FieldSource } from '~/lib/lineage-fields';
 import type { TableImpact } from '~/lib/lineage-search';
 import { Badge } from '~/components/ui/badge';
@@ -27,17 +29,23 @@ export interface FieldNote { current: string; history: NoteVersion[] }
 /** 抽屉里一个业务知识面板：目标、目录条目与面板内容 */
 export interface DrawerKnowledge { targetId: string; system: EntityEntry | FieldEntry; panel: Panel }
 
+/** 抽屉表头的合并组说明（最新已发布版本）：有 sources:read 时带按优先级排列的组员映射名与 /merge-groups 链接；查看者只有版本、规则与组员数 */
+export type DrawerMergeGroup = { version: number; rule: string; members: string[]; href: string } | { version: number; rule: string; count: number };
+
 /**
  * focusHref：单表聚焦画布的链接，没有 sources:read 时为 null；notes：实体登记的字段的业务说明与其各映射来源的映射字段说明，键是 noteKey（扩展字段没有）；
  * canNote / canMappingNote：能否编辑实体字段 / 映射字段的说明；noteError：上一次保存失败的说明（noteKey）、原因与提交的内容（编辑框里留着）；
- * knowledge：实体与展开字段（openField）的业务知识面板，不在目录里时为 null；fieldHref：展开某个字段（null 为收起）的链接；knowledgeError：按 targetId 取上一次面板提交的错误
+ * knowledge：实体与展开字段（openField）的业务知识面板，不在目录里时为 null；fieldHref：展开某个字段（null 为收起）的链接；knowledgeError：按 targetId 取上一次面板提交的错误；
+ * mergeGroup：这个实体最新已发布的合并组（没有时为 null），说明见 DrawerMergeGroup
  */
-export function LineageDrawer({ drawer, closeHref, focusHref, notes, canNote, canMappingNote, noteError, knowledge, openField, fieldHref, knowledgeError }: {
+export function LineageDrawer({ drawer, closeHref, focusHref, notes, canNote, canMappingNote, noteError, knowledge, openField, fieldHref, knowledgeError, mergeGroup }: {
   drawer: FieldDrawer; closeHref: string; focusHref: string | null;
   notes: Record<string, FieldNote>; canNote: boolean; canMappingNote: boolean; noteError: { key: string; error: string; note: string } | null;
   knowledge: { entity: DrawerKnowledge | null; field: DrawerKnowledge | null };
   openField: string | null; fieldHref: (field: string | null) => string; knowledgeError: (targetId: string) => string | null;
+  mergeGroup: DrawerMergeGroup | null;
 }) {
+  const t = useT();
   const panelOf = (k: DrawerKnowledge, hideNote = false) => (
     <KnowledgePanel compact hideNote={hideNote} panel={k.panel} system={k.system} targetId={k.targetId} error={knowledgeError(k.targetId)} />
   );
@@ -60,6 +68,16 @@ export function LineageDrawer({ drawer, closeHref, focusHref, notes, canNote, ca
             {drawer.label !== drawer.entity && <span className="mr-3">{drawer.label}</span>}
             <span data-drawer-rows={drawer.rows}>{`${drawer.rows.toLocaleString('zh-CN')} 行`}</span>
           </p>
+          {mergeGroup && (
+            <p data-merge-group={mergeGroup.version} className="mt-1 text-xs text-slate-500">
+              {'members' in mergeGroup
+                ? t('合并组 v{version} · {rule} · 组员：{members}', { version: mergeGroup.version, rule: mergeGroup.rule, members: mergeGroup.members.join(' > ') })
+                : t('合并组 v{version} · {rule} · {count} 个映射', { version: mergeGroup.version, rule: mergeGroup.rule, count: mergeGroup.count })}
+              {'members' in mergeGroup && (
+                <Link to={mergeGroup.href} className="ml-2 text-slate-600 hover:underline">{t('查看合并组')}</Link>
+              )}
+            </p>
+          )}
           {focusHref && (
             <Link to={focusHref} className="mt-2 inline-flex items-center gap-1 text-xs text-slate-600 hover:underline">
               <Focus className="size-3" />聚焦此表

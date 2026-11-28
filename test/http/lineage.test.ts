@@ -3,6 +3,7 @@
 // 内置关系边带最近一次合并后的孤儿比例（样例键只给数据工程师，统计失败标红，没有合并任务时为尚未合并）；声明了跨源引用的边标「跨源 · <数据源名>」（查看者不带名字）；
 // 「显示未接入的标准实体」开关（?all=1）灰显未接入的实体；没有已发布映射时显示空状态；流向图（?tab=flow）只对有 sources:read 的成员开放：列表带源表名、版本、行数与合并状态，失败的链到合并记录；
 // 抽屉里的「聚焦此表」进入单表聚焦画布（?tab=flow&focus=），画布下的连线列表从源列连到标准层字段；查看者访问 ?focus= 回到关系图；
+// 有已发布合并组（ADR-0032）的实体在抽屉表头给一行版本、存活规则与按优先级的组员映射名并链到 /merge-groups，只有草稿时没有，查看者只有版本、规则与组员数（不出现组员名与链接）；
 // 流向图与聚焦画布上反向查（?q=）标出命中的行，源表节点（?node=table:…）打开源表抽屉；查看者两者都不生效；
 // 关系图下的「漂移检查」区块：数据工程师点按钮入队 lake.inspect（重复点提示已在排队），查看者看不到按钮、提交被拒，任何角色都看到最近一次结果；
 // 最近一次成功检查里有差异的表在两张图的列表行上带漂移标记，孤表在区块里单独列出；缺列的表旁边有「重建合并」按钮（查看者没有、提交被拒），
@@ -12,6 +13,7 @@ import { and, desc, eq, inArray, notInArray } from 'drizzle-orm';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { mappings, tasks } from '../../app/.server/db/schema';
 import { createCustomEntity, publishCustomEntity } from '../../app/.server/custom-entities';
+import { publishMergeGroup, saveMergeGroupDraft } from '../../app/.server/merge-groups';
 import { publishMapping, saveDraft } from '../../app/.server/mappings';
 import { lastMergeByMapping, latestIdentitySummary } from '../../app/.server/merges';
 import { relationText, type RelationStat } from '../../app/lib/canonical-model';
@@ -213,6 +215,36 @@ dedupe: { key: [card_id] }
     expect(fieldRow(full, 'holder')).toContain('持卡人姓名');
     expect(fieldRow(full, 'holder')).toContain('full_name');
     expect(fieldRow(full, 'holder')).not.toContain('扩展字段');
+  });
+
+  it('实体有已发布合并组时，抽屉表头给一行版本、存活规则与按优先级的组员名并链到合并组页；只有草稿时没有，查看者只看到版本、规则与组员数', async () => {
+    const { acme, author, reviewer, orderMappings } = await publishedIdentitySources({ orders: true });
+    const { crm, loyalty } = orderMappings!;
+    const line = (html: string) => html.match(/<p[^>]*data-merge-group="\d+"[\s\S]*?<\/p>/)![0];
+
+    // 只有草稿、还没发布时抽屉里没有这一行
+    await saveMergeGroupDraft(author, 'order', { members: [loyalty, crm], rule: { kind: 'priority' } });
+    const de = await loginAs(app, 'de@acme.com');
+    expect(await (await de.get('/lineage?node=order')).text()).not.toContain('data-merge-group');
+
+    await publishMergeGroup(reviewer, 'order', 1);
+    const html = decode(await (await de.get('/lineage?node=order')).text());
+    const group = line(html);
+    expect(group).toContain('合并组 v1');
+    expect(group).toContain('按优先级');
+    // 组员按优先级排：会员在前、CRM 在后（ADR-0045），整行是「「数据源名」源表 → 实体」的映射名
+    expect(group.indexOf('「会员」orders → order')).toBeLessThan(group.indexOf('「CRM」orders → order'));
+    expect(group).toContain('href="/merge-groups?entity=order"');
+    // 没有合并组的实体（customer 按属性取舍合并，不能建组）没有这一行
+    expect(await (await de.get('/lineage?node=customer')).text()).not.toContain('data-merge-group');
+
+    // 查看者：版本、规则与组员数；数据与页面都不出现组员映射名、数据源名、源表名、组员 ID，也没有到 /merge-groups 的链接
+    await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const viewer = await loginAs(app, 'viewer@acme.com');
+    const viewerHtml = decode(await (await viewer.get('/lineage?node=order')).text());
+    expect(viewerHtml).toContain('data-merge-group="1"');
+    expect(line(viewerHtml)).toContain('合并组 v1 · 按优先级 · 2 个映射');
+    for (const banned of ['「CRM」', '「会员」', 'orders →', '/merge-groups', crm, loyalty]) expect(viewerHtml).not.toContain(banned);
   });
 
   it('没有已发布映射时显示空状态', async () => {
