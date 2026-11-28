@@ -588,7 +588,7 @@
   "各渠道同意人数": "Consenting customers per channel",
   "合并到标准层": "Merge into Silver layer",
   "合并组": "Merge groups",
-  "合并组 v{version} · {rule} · {count} 个映射": "Merge group v{version} · {rule} · {count, plural, other {# mappings}}",
+  "合并组 v{version} · {rule} · {count} 个映射": "Merge group v{version} · {rule} · {count, plural, one {# mapping} other {# mappings}}",
   "合并组 v{version} · {rule} · 组员：{members}": "Merge group v{version} · {rule} · members: {members}",
   "合并组：重叠 {overlap} 行": "Merge group: {overlap} overlapping rows",
   "合并组：重叠 {overlap} 行，不一致 {conflicts}": "Merge group: {overlap} overlapping rows; conflicts: {conflicts}",
