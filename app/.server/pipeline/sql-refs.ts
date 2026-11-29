@@ -139,11 +139,13 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
       // 都不看源列一律算敏感；exclude_list 只去掉列，不用管
       for (const r of (o.rename_list as { value?: unknown }[] | undefined) ?? []) if (r?.value) always.push(String(r.value));
       for (const r of (o.replace_list as { key?: unknown }[] | undefined) ?? []) if (r?.key) always.push(String(r.key));
-      // COLUMNS(...) 的别名带正则反向引用（'\1'）：输出名是反向引用替换后的名字，静态算不出（#1360）
-      if (o.columns && String(o.alias ?? '').includes('\\')) all = true;
     }
     if (o.type === 'SELECT_NODE' && Array.isArray(o.select_list)) {
-      selects.push({ items: (o.select_list as unknown[]).map(item => ({ output: outputName(item), refs: refNames(item) })) });
+      const items = (o.select_list as unknown[]).map(item => ({ alias: (item as { alias?: unknown } | null)?.alias, output: outputName(item), refs: refNames(item) }));
+      // COLUMNS(...) 的别名带正则反向引用（'\1'）：输出名是反向引用替换后的名字，静态算不出（#1360）。
+      // 别名可能挂在 STAR 上，也可能挂在包住它的外层表达式上（columns('birth(day)')::varchar AS 'x\1'），所以看 select 项本身
+      if (items.some(it => String(it.alias ?? '').includes('\\') && it.refs.includes(ANY))) all = true;
+      selects.push({ items: items.map(({ output, refs }) => ({ output, refs })) });
     } else if (o.type === 'SET_OPERATION_NODE') {
       setops.push({ left: o.left, right: o.right });
     } else if (Array.isArray(o.aliases) && o.aliases.length && o.query) {
