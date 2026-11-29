@@ -4,7 +4,8 @@
 // 审计 workbench.ai_drafted 记 SQL 与是否通过校验，不记需求原文；模型判断做不到时（需要的表不在目录里、要写数据）422 给出它的原因，审计只记 { unsupported: true }；不自动重试。成功时可带模型的口径假设 notes（最多 MAX_NOTES 条）给页面列出，notes 不进审计。
 // 结果解读：成员确认后服务端按 SQL 重新执行（不信客户端传来的行），租户打开「发送脱敏样本」时把前 INTERPRET_ROWS 行发给模型服务，
 // 没打开时只发 SQL、列名与类型、行数和每列统计（按全部结果行算），不发任何行；结果列无法回溯到字段，
-// 所以按列名与取值保守剔除系统列、名字像敏感字段的列与取值里有 64 位十六进制哈希的列，再按解析树算出的派生敏感列（sensitiveOutputs）剔掉起别名躲过列名规则的列（#1318）（统计也只算留下的列）。审计 workbench.result_interpreted 不记取值，记 samples；
+// 所以按列名与取值保守剔除系统列、名字像敏感字段的列与取值里有 64 位十六进制哈希的列，再按解析树算出的派生敏感列（sensitiveOutputs）剔掉起别名躲过列名规则的列（#1318）（统计也只算留下的列）；
+// 算不出输出名的写法（COLUMNS 反向引用别名、星号穿过列别名表）sensitiveOutputs 给全部敏感标记，整份结果的列都剔（#1360）。审计 workbench.result_interpreted 不记取值，记 samples；
 // 两种提示都带 SQL 与服务端按全部返回行算好的数值事实（合计、最大、最小、占比，模型只能引用这些数）；按 isDetail 区分分组汇总（可点名分组，事实带所在行）与明细（不点名、只谈分布，不带所在行），关闭开关时也不带所在行；
 // 模型不一定照做：解读里的数字逐个在发出去的 user 消息里找出处（uncitedNumbers），找不到的只返回给页面标出、不重写，审计只记个数；
 // 解读连同 SQL、行数与发送的列名存进本人的助手对话（appendInterpretation），不存结果行
@@ -20,6 +21,7 @@ import { chatJson, LlmError, resolveProvider, throwIfAborted, withLlmContext, ty
 import { uncitedNumbers } from './interpretation-numbers';
 import { dataOnlyNotice } from './llm-prompts';
 import { normalizeWorkbenchSql, type WorkbenchResult } from './pipeline/workbench-engine';
+import { ALL_SENSITIVE } from './pipeline/sql-refs';
 import { checkDraftedSql, listCatalog, runQuery, WorkbenchError, type CatalogEntry, type QueryOutcome, type WorkbenchCatalog } from './workbench';
 import { SNAPSHOT_TABLE } from './pipeline/task-contracts';
 import { templateOfKind } from './pipeline/templates';
@@ -221,11 +223,13 @@ const NONE = new Set<string>();
 /** 结果列里由敏感源列算出的列名（workbench-engine 校验时按解析树算出，追别名链，#1318） */
 const derivedOf = (result: WorkbenchResult): ReadonlySet<string> => new Set(result.sensitive ?? []);
 
-/** 每列发不发：系统列、名字像敏感字段的列、由敏感源列算出的列（起个别名也躲不过）、前 limit 行里有取值含哈希的列都不发（按位置，重名的列也不会取错） */
+/** 每列发不发：系统列、名字像敏感字段的列、由敏感源列算出的列（起个别名也躲不过）、前 limit 行里有取值含哈希的列都不发（按位置，重名的列也不会取错）；
+ *  derived 里有全部敏感标记（ALL_SENSITIVE，sensitiveOutputs 遇到算不出输出名的写法时给出，#1360）时整份结果的列都不发 */
 const sendable = (result: WorkbenchResult, limit = INTERPRET_ROWS, derived: ReadonlySet<string> = NONE): boolean[] => {
   const rows = result.rows.slice(0, limit);
+  const dropAll = derived.has(ALL_SENSITIVE);
   return result.columns.map(({ name }, i) =>
-    !isSystemColumn(name) && !looksSensitive({ name }) && !derived.has(name.toLowerCase()) && !rows.some(row => HASH.test(cellText(row[i]) ?? '')));
+    !dropAll && !isSystemColumn(name) && !looksSensitive({ name }) && !derived.has(name.toLowerCase()) && !rows.some(row => HASH.test(cellText(row[i]) ?? '')));
 };
 
 /** 列名像标识（customer_id、openid、unionid、mobile）；`(^|_)id$` 不误伤 paid */
@@ -439,7 +443,7 @@ export async function interpretResult(
     const result = await rerun(actor, sql);
     const normalized = normalizeWorkbenchSql(sql);
     const { messages, sent, dropped } = interpretRequest(result, sql, samples);
-    if (!sent.length) throw new WorkbenchAiError('没有可以发送的列：结果里的列都是系统列、敏感列或哈希', 400);
+    if (!sent.length) throw new WorkbenchAiError('没有可以发送的列：结果里的列都是系统列、敏感列或哈希，或用了输出名算不出来的写法（如 COLUMNS 别名带正则反向引用、星号穿过列别名表），整份结果按敏感处理', 400);
     let interpretation: string;
     try {
       ({ interpretation } = await chatJson<{ interpretation: string }>(tenantId, 'workbench_interpret', messages, INTERPRET_SCHEMA, { signal }));

@@ -360,6 +360,23 @@ describe('AI 解读结果', () => {
     expect(JSON.stringify(content.rows)).not.toContain(value);
   });
 
+  // #1360：这两种写法在解析树上静态算不出输出名来自哪个源列，整份结果都按敏感处理
+  it.each([
+    ["COLUMNS 别名带正则反向引用", `${C} SELECT columns('birth(day)') AS 'x\\1', city FROM c`],
+    ['星号穿过列别名表', `${C}, t(b) AS (SELECT * FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
+  ])('算不出输出名的写法（%s）：预览没有可发的列、全部列进 dropped，确认解读 400 不请求模型（#1360）', async (_, sql) => {
+    await setSamples(true);
+    const { f } = modelSays('x');
+
+    const preview = await previewInterpretation(await analyst(), sql);
+    expect(preview.sent).toEqual([]);
+    expect(preview.dropped).toEqual(preview.result.columns.map(c => c.name));
+    // 结果里确实带着生日明文（没有这一步，查询跑空了也会假绿）
+    expect(JSON.stringify(preview.result.rows)).toContain('1990-05-17');
+    expect(await errorOf(interpretResult(await analyst(), sql, true, null))).toMatch(/^400 没有可以发送的列/);
+    expect(f).not.toHaveBeenCalled();
+  });
+
   it('只在 WHERE / GROUP BY 里引用敏感列、结果列本身不含它的照常发送', async () => {
     await setSamples(true);
     const sql = `${C} SELECT city, count(*) n FROM c WHERE birthday IS NOT NULL GROUP BY 1`;
@@ -603,5 +620,18 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     // 回归：EXCLUDE 只去掉列，没有别名的 COLUMNS 展开后就是原列名，都由列名规则覆盖
     await just('SELECT * EXCLUDE (birthday) FROM silver.customer', []);
     await just("SELECT columns('birth.*') FROM silver.customer", []);
+  });
+
+  it("COLUMNS 别名带正则反向引用（'x\\1'）与星号穿过列别名表：算不出输出名，带全部敏感标记 *（#1360）", async () => {
+    expect(await outputs("SELECT columns('birth(day)') AS 'x\\1' FROM silver.customer")).toContain('*');
+    expect(await outputs("WITH t(b) AS (SELECT * FROM (SELECT birthday AS x FROM silver.customer)) SELECT b FROM t")).toContain('*');
+    expect(await outputs("SELECT columns(lambda c: c LIKE '%birth%') AS 'a\\1' FROM silver.customer")).toContain('*');
+    // 回归：count(*) 序列化成 count_star 函数不是 STAR、普通星号与不带反向引用的 COLUMNS 展开后就是原列名、
+    // 外层星号展开成列别名表的名字（星号不在列别名表的作用范围里）由别名链照旧追出来
+    await just('WITH t(b, c) AS (SELECT count(*) AS n, city FROM silver.customer) SELECT b, c FROM t', []);
+    await just('SELECT * FROM silver.customer', []);
+    await just("SELECT columns('birth.*') FROM silver.customer", []);
+    await just('SELECT * FROM (SELECT birthday AS x FROM silver.customer) AS y(b)', ['x', 'b']);
+    await just('WITH t(b) AS (SELECT birthday AS d FROM silver.customer) SELECT b FROM t', ['d', 'b']);
   });
 });
