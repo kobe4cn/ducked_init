@@ -496,19 +496,19 @@ const columnFieldLabel = (t: T, f: ColumnField) =>
  *  字典值是映射配置不是用户数据，照常显示；这些取值不进审计（见 mappings.ts 的 recordGenerationEdit） */
 function ColumnDiffDetails({ column, dictionary, otherwise, expr }: { column: string } & Pick<ColumnChange, 'dictionary' | 'otherwise' | 'expr'>) {
   const t = useT();
-  const value = (v: string) => (v === '' ? t('（空）') : v);
-  const otherwiseValue = (v: string | null | undefined) => (v === undefined ? t('未设兜底') : v === null ? t('空值') : v);
+  const value = (v: string) => <span className="font-mono">{v === '' ? t('（空）') : v}</span>;
+  const otherwiseValue = (v: string | null | undefined) => (v === undefined ? t('未设兜底') : v === null ? t('空值') : value(v));
   const entries = [
-    ...(dictionary?.removed.map(([k, v]) => [k, 'removed', t('删除 {from} → {to}', { from: value(k), to: value(v) })] as const) ?? []),
-    ...(dictionary?.added.map(([k, v]) => [k, 'added', t('新增 {from} → {to}', { from: value(k), to: value(v) })] as const) ?? []),
-    ...(dictionary?.changed.map(({ key, from, to }) => [key, 'changed', t('改动 {key}：{from} → {to}', { key: value(key), from: value(from), to: value(to) })] as const) ?? []),
+    ...(dictionary?.removed.map(([k, v]) => [k, 'removed', <>{t('删除')} {value(k)} → {value(v)}</>] as const) ?? []),
+    ...(dictionary?.added.map(([k, v]) => [k, 'added', <>{t('新增')} {value(k)} → {value(v)}</>] as const) ?? []),
+    ...(dictionary?.changed.map(({ key, from, to }) => [key, 'changed', <>{t('改动')} {value(key)}{t('：')}{value(from)} → {value(to)}</>] as const) ?? []),
   ];
   return (
     <ul className="mt-1 ml-4 list-disc space-y-0.5 text-slate-500">
       {entries.slice(0, 10).map(([key, kind, text]) => <li key={`${kind}-${key}`} data-diff-detail={`${column}:${kind}:${key}`}>{text}</li>)}
       {entries.length > 10 && <li>{t('等 {n} 项', { n: entries.length - 10 })}</li>}
-      {otherwise && <li data-diff-detail={`${column}:otherwise`}>{t('兜底：{from} → {to}', { from: otherwiseValue(otherwise.from), to: otherwiseValue(otherwise.to) })}</li>}
-      {expr && <li data-diff-detail={`${column}:expr`}>{t('表达式：{from} → {to}', { from: expr.from, to: expr.to })}</li>}
+      {otherwise && <li data-diff-detail={`${column}:otherwise`}>{t('兜底：')}{otherwiseValue(otherwise.from)} → {otherwiseValue(otherwise.to)}</li>}
+      {expr && <li data-diff-detail={`${column}:expr`}>{t('表达式：')}{value(expr.from)} → {value(expr.to)}</li>}
     </ul>
   );
 }

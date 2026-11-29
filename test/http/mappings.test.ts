@@ -568,10 +568,10 @@ describe('编写与发布映射', () => {
     expect((await engineer.post(`/mappings/${id}`, { intent: 'save', yaml: v2 })).status).toBe(302);
     const diff = await (await reviewer.get(`/mappings/${id}?tab=edit&version=2`)).text();
     expect(diff).toContain('data-diff-item="changed-status"');
-    expect(diff).toContain('删除 refunded → refunded');
-    expect(diff).toContain('data-diff-detail="status:removed:refunded"');
-    expect(diff).toContain('data-diff-detail="status:otherwise"');
-    expect(diff).toContain('兜底：未设兜底 → cancelled');
+    // 源值、目标值各包一层等宽字体；兜底的「未设兜底」是说明文字，不用等宽
+    const detail = (kind: string) => diff.match(new RegExp(`<li[^>]*data-diff-detail="${kind}"[^>]*>(.*?)</li>`))?.[1].replaceAll('<!-- -->', '');
+    expect(detail('status:removed:refunded')).toMatch(/^删除 ?<span class="font-mono">refunded<\/span> → <span class="font-mono">refunded<\/span>$/);
+    expect(detail('status:otherwise')).toMatch(/^兜底：未设兜底 → <span class="font-mono">cancelled<\/span>$/);
     // 没改的列（order_id、amount）不带明细
     expect(diff).not.toContain('data-diff-detail="order_id:');
     expect(diff).not.toContain('data-diff-detail="amount:');
