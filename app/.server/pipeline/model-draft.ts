@@ -106,7 +106,7 @@ function systemPrompt(entity: string): string {
     ...Object.values(FUNCTIONS).map(f => `  ${f.signature}：${f.label}`),
     '- 字段名用 rulesDraft 与目标实体里的字段名；拿不准的字段不要输出。',
     '- dictionary 只用于枚举字段，to 必须是该字段的标准取值；rulesDraft 里 sensitive: true 的列与敏感字段不要给 dictionary。',
-    '- dedupe 只在去重键不是实体主键时给出，key 与 latest 必须是 fields 里的字段。',
+    '- dedupe 只在去重键不是实体主键时给出，key 与 latest 必须是 fields 里的字段；目标实体的主键字段（如 membership 的 membership_id）映射源表 table.primaryKey 的列，rulesDraft 选的列与源表主键不一致时以源表主键为准；带 ref 的外键字段（如 membership 的 customer_id → customer）映射指向被引用实体的源列，不要留空。',
     ...(customer ? [IDENTITY_RULE] : []),
     `- event 实体的登录事件 event_type 要是 \`${LOGIN_EVENT}\`，设备归属只认它（映射里的 \`login_events\` 可以改成别的取值，起草时不输出这一项）；源表的登录写法不是 \`${LOGIN_EVENT}\` 时，在 event_type 那一项的 reason 里写出源表的登录取值，提醒用户在映射里配置 \`login_events\`。`,
     '- confidence 表示你对这一项的把握，reason 用中文简要说明依据。',

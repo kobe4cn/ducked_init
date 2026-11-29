@@ -136,6 +136,8 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 
 #1395 起与目标同型的转换函数视同裸列名，这份结果文件离线重算过（`pnpm eval:mapping:rescore <结果文件>`，只重判 diff 恰为 `['expr']` 的字段，没有调模型）：总体 64/79 ≈ 81.0%、改动 49 → 16；`product-rename` 0/5 → 5/5，`membership-status` 0/7 → 4/7。下次复跑直接按新口径计分，不用再重算。
 
+- 待复跑（#1396）：要人用 qwen4-max 复跑 1 次映射评测，确认 membership-status 的 membership_id → card_no、customer_id → member_id。
+
 ## 待复跑（#1394）
 
 - #1394 在 `PLAN_MODE_RULE` 加了「口径有歧义用 clarify、口径完全一致才 reuse_result」，起因是 #1383 复跑 qwen4-max 的 `aov-ambiguous` 选了 reuse_result（clarify 类 100% → 88.9%）；下次要人用 `LLM_MODEL=qwen4-max pnpm eval:requirements` 复跑 1 次，看计划模式 clarify 行。
