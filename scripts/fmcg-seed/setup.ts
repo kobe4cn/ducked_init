@@ -37,7 +37,7 @@ const step = (name: string) => (!args.step ? ['sources', 'mappings', 'definition
 const started = Date.now();
 const log = (msg: string) => console.log(`[${((Date.now() - started) / 60000).toFixed(1).padStart(5)} 分] ${msg}`);
 
-/** 跑空任务队列（外面另开着调度器时等本租户没有排队或运行中的任务），列出这期间失败的任务 */
+/** 跑空任务队列（外面另开着调度器时等本租户没有排队或运行中的任务），列出这期间失败的任务，有非预期失败就抛错 */
 async function drain(what: string, expectedFailure?: (error: string) => boolean) {
   const t = Date.now();
   for (;;) {
@@ -54,6 +54,8 @@ async function drain(what: string, expectedFailure?: (error: string) => boolean)
     log(`  ${expectedFailure?.(error) ? '（预期）' : '✘'} 任务 ${f.kind} 失败：${error.slice(0, 300)}`);
   }
   log(`${what}：任务跑完，用时 ${((Date.now() - t) / 1000).toFixed(0)} 秒`);
+  const unexpected = failed.filter(f => !expectedFailure?.(String(f.error)));
+  if (unexpected.length) throw new Error(`${what}：${unexpected.length} 个任务失败，第一条：${String(unexpected[0]!.error).slice(0, 300)}`);
 }
 
 // ---------- 租户与成员 ----------
@@ -62,7 +64,7 @@ if (!tenantId) {
   ({ tenant: { id: tenantId } } = await createTenant({ slug, name: `禾川乳业 ${slug}`, adminEmail: `admin@${slug}.test` }));
   log(`创建了租户 ${slug}`);
 }
-await getDb().update(tenants).set({ threads: 16, memoryLimitMb: 65536, maxConcurrentTasks: 4 }).where(eq(tenants.id, tenantId!));
+await getDb().update(tenants).set({ threads: 16, memoryLimitMb: 65536, maxConcurrentTasks: 4, storageQuotaMb: SET ? 512_000 : 10240 }).where(eq(tenants.id, tenantId!));
 const admin = await memberOf(tenantId!, `admin@${slug}.test`, 'admin');
 const eng = await memberOf(tenantId!, `eng@${slug}.test`, 'data_engineer');
 const an = await memberOf(tenantId!, `an@${slug}.test`, 'analyst');
