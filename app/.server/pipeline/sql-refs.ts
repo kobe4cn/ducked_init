@@ -103,12 +103,14 @@ const refNames = (item: unknown): string[] => {
   return out;
 };
 
-/** 查询的 select_list 里有没有星号 select 项（count(*) 序列化成 count_star 函数，不是 STAR，不会误报）：星号穿过列别名表时展开成哪些源列说不准 */
+/** 查询的 select_list 里有没有星号（count(*) 序列化成 count_star 函数，不是 STAR，不会误报）：星号穿过列别名表时展开成哪些源列说不准。
+ *  星号 select 项本身（*、t.*、顶层的 columns(...)）看 class；COLUMNS(...) 包在表达式里（columns(*)::varchar）时 select 项不是 STAR，
+ *  用 refNames 的 ANY 标记递归找（普通 * 与 t.* 进不了表达式，不用递归找）；递归 CTE 没有 select_list，看锚点与递归两边 */
 const hasStar = (node: unknown): boolean => {
   if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
   const o = node as Record<string, unknown>;
-  if (o.type === 'SET_OPERATION_NODE') return hasStar(o.left) || hasStar(o.right);
-  if (Array.isArray(o.select_list)) return (o.select_list as unknown[]).some(it => (it as { class?: unknown } | null)?.class === 'STAR');
+  if (o.type === 'SET_OPERATION_NODE' || o.type === 'RECURSIVE_CTE_NODE') return hasStar(o.left) || hasStar(o.right);
+  if (Array.isArray(o.select_list)) return (o.select_list as unknown[]).some(it => (it as { class?: unknown } | null)?.class === 'STAR' || refNames(it).includes(ANY));
   return o.node ? hasStar(o.node) : false;
 };
 
@@ -149,7 +151,7 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     } else if (o.type === 'SET_OPERATION_NODE') {
       setops.push({ left: o.left, right: o.right });
     } else if (Array.isArray(o.aliases) && o.aliases.length && o.query) {
-      // CTE 的列别名表：WITH t(a, b) AS (…)；内层查询带星号时别名表对上展开后的哪一列说不准（#1360）
+      // CTE 的列别名表：WITH t(a, b) AS (…)（WITH RECURSIVE 时 query 里是 RECURSIVE_CTE_NODE）；内层查询带星号时别名表对上展开后的哪一列说不准（#1360）
       renames.push({ inner: o.query, names: (o.aliases as unknown[]).map(String) });
       if (hasStar(o.query)) all = true;
     } else if (Array.isArray(o.column_name_alias) && o.column_name_alias.length && o.subquery) {
@@ -163,11 +165,11 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     for (const v of Object.values(o)) visit(v);
   };
   visit(statements);
-  /** 一个查询的输出名：集合运算取左边；{ node, named_param_map } 是语句或子查询的包装 */
+  /** 一个查询的输出名：集合运算取左边，递归 CTE 的输出名也是锚点（left）一边的；{ node, named_param_map } 是语句或子查询的包装 */
   const outputNames = (node: unknown): (string | null)[] => {
     if (!node || typeof node !== 'object' || Array.isArray(node)) return [];
     const o = node as Record<string, unknown>;
-    if (o.type === 'SET_OPERATION_NODE') return outputNames(o.left);
+    if (o.type === 'SET_OPERATION_NODE' || o.type === 'RECURSIVE_CTE_NODE') return outputNames(o.left);
     if (Array.isArray(o.select_list)) return (o.select_list as unknown[]).map(outputName);
     return o.node ? outputNames(o.node) : [];
   };

@@ -98,6 +98,9 @@ describe('run_query', () => {
     ["COLUMNS 别名带正则反向引用", `${C} SELECT columns('birth(day)') AS 'x\\1', city FROM c`, ['xday', 'city']],
     ['星号穿过列别名表', `${C}, t(b) AS (SELECT * FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`, ['b']],
     ['COLUMNS 包在表达式里、别名带反向引用', `${C} SELECT columns('birth(day)')::varchar AS 'x\\1', city FROM c`, ['xday', 'city']],
+    ['COLUMNS(*) 包在表达式里穿过 CTE 列别名表', `${C}, t(b) AS (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`, ['b']],
+    ['COLUMNS(*) 包在表达式里穿过子查询列别名表', `SELECT b FROM (SELECT columns(*)::varchar FROM (${C} SELECT birthday AS x FROM c)) AS y(b)`, ['b']],
+    ['递归 CTE 的星号穿过列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday), t(b) AS (SELECT * FROM (SELECT birthday::varchar AS x FROM c) UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t`, ['b']],
   ])('算不出输出名的写法（%s）：columns 为空、全部列进 dropped，行里没有生日取值（#1360）', async (_, sql, dropped) => {
     const out = await run(await analyst(), sql);
     expect(out.columns).toEqual([]);
