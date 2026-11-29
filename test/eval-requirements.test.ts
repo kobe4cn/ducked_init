@@ -60,6 +60,16 @@ describe('需求评测跑分', () => {
     expect(body.messages[1].content.endsWith(`# 需求\n\n${c.request}`)).toBe(true);
   });
 
+  it('别名需求（pv-7d-alias）：起草目录带别名，发给模型的消息里有别名指向的字段条目与业务说明', async () => {
+    const c = caseNamed('pv-7d-alias');
+    const { f } = fakeLlm(setLlmFetch, () => json({ spec: c.expected, items: [], unknowns: [], unsupported: [] }));
+    expect(await runCase(PROVIDER, c)).toMatchObject({ id: 'pv-7d-alias', kind: 'metric', valid: true, hitRate: 1 });
+    const body = JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
+    // 「PV」是挂在 field:event.event_type 上的别名（retrieval-catalog 的 ALIASES）：别名一路把它排进搜出的条目，业务说明才进得了上下文
+    expect(body.messages[1].content).toContain('## field:event.event_type');
+    expect(body.messages[1].content).toContain('业务说明：浏览是 view');
+  });
+
   it('等价写法不扣分：eq 与单值 in、带基础实体前缀的字段、键的顺序', async () => {
     const c = caseNamed('paid-revenue-by-city');
     fakeLlm(setLlmFetch, () => json({
