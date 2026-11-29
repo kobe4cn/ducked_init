@@ -58,6 +58,40 @@ describe('映射版本差异', () => {
     expect(diffPlans(prev, next)).toMatchObject({ changed: [{ name: 'phone', fields: ['sensitive'] }, { name: 'status', fields: ['otherwise'] }] });
   });
 
+  it('值字典的增删改、兜底与表达式的变化给出取值明细，只在对应属性改了时给', () => {
+    const changed = (prev: MergePlan, next: MergePlan) => {
+      const diff = diffPlans(prev, next);
+      if (diff.first) throw new Error('两边都有计划，不该是首个版本');
+      return diff.changed;
+    };
+    const prev = plan();
+    const next = plan({
+      columns: [
+        { name: 'order_id', type: 'string', expr: 'order_id' },
+        { name: 'status', type: 'string', expr: 'status', dictionary: { zz: 'z', paid: 'paid', refunded: 'cancelled', '': 'unknown' }, otherwise: 'cancelled' },
+        { name: 'email', type: 'string', expr: 'email', sensitive: true },
+      ],
+    });
+    expect(changed(prev, next)).toEqual([
+      { name: 'order_id', fields: ['expr'], expr: { from: 'string(order_id)', to: 'order_id' } },
+      {
+        name: 'status', fields: ['dictionary', 'otherwise'],
+        dictionary: { added: [['', 'unknown'], ['zz', 'z']], removed: [], changed: [{ key: 'refunded', from: 'refunded', to: 'cancelled' }] },
+        otherwise: { from: null, to: 'cancelled' },
+      },
+    ]);
+    // 删掉源值时进 removed；只改字典时其他属性不带明细
+    expect(changed(prev, plan({ columns: prev.columns.map(c => (c.name === 'status' ? { ...c, dictionary: { paid: 'paid' } } : c)) })))
+      .toEqual([{ name: 'status', fields: ['dictionary'], dictionary: { added: [], removed: [['refunded', 'refunded']], changed: [] } }]);
+    // 兜底：没设（undefined）→ 有、有 → 没设、有 → 写成空（null），三种都算改动且给出前后值
+    const bare = plan({ columns: [{ name: 'status', type: 'string', expr: 'status', dictionary: { paid: 'paid' } }] });
+    const withFallback = plan({ columns: [{ name: 'status', type: 'string', expr: 'status', dictionary: { paid: 'paid' }, otherwise: 'cancelled' }] });
+    expect(changed(bare, withFallback)).toEqual([{ name: 'status', fields: ['otherwise'], otherwise: { from: undefined, to: 'cancelled' } }]);
+    expect(changed(withFallback, bare)).toEqual([{ name: 'status', fields: ['otherwise'], otherwise: { from: 'cancelled', to: undefined } }]);
+    expect(changed(withFallback, plan({ columns: [{ name: 'status', type: 'string', expr: 'status', dictionary: { paid: 'paid' }, otherwise: null }] })))
+      .toEqual([{ name: 'status', fields: ['otherwise'], otherwise: { from: 'cancelled', to: null } }]);
+  });
+
   it('去重键、取最新字段、身份打通匹配字段的变化给出前后两边', () => {
     const prev = plan({ identity: { match: ['phone', 'email'] } });
     const next = plan({ key: ['order_id', 'email'], latest: 'updated_at' });

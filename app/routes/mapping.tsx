@@ -26,7 +26,7 @@ import { PublishError, publishReason } from '~/.server/publishing';
 import { fallbackText } from '~/lib/fallback';
 import { functionList } from '~/lib/mapping-expr';
 import { isEnumField } from '~/lib/mapping-form';
-import type { ColumnField, PlanDiff } from '~/lib/mapping-diff';
+import type { ColumnChange, ColumnField, PlanDiff } from '~/lib/mapping-diff';
 import type { AssertionResult } from '~/.server/pipeline/assertions';
 import type { CustomCheck } from '~/.server/pipeline/custom-assertions';
 import type { DryRunResult } from '~/.server/pipeline/dry-run-engine';
@@ -492,6 +492,27 @@ function SourceDrift({ drift, canAdd, submitting }: { drift: NonNullable<LoaderD
 const columnFieldLabel = (t: T, f: ColumnField) =>
   ({ type: t('类型'), expr: t('表达式'), dictionary: t('值字典'), otherwise: t('兜底'), sensitive: t('敏感标记'), keySpace: t('键空间'), customerSource: t('跨源引用的数据源') } satisfies Record<ColumnField, string>)[f];
 
+/** 改动列的差异明细：值字典逐条取值的增删改（每列最多 10 条，超出只计条数）、兜底与表达式的前后值。
+ *  字典值是映射配置不是用户数据，照常显示；这些取值不进审计（见 mappings.ts 的 recordGenerationEdit） */
+function ColumnDiffDetails({ column, dictionary, otherwise, expr }: { column: string } & Pick<ColumnChange, 'dictionary' | 'otherwise' | 'expr'>) {
+  const t = useT();
+  const value = (v: string) => (v === '' ? t('（空）') : v);
+  const otherwiseValue = (v: string | null | undefined) => (v === undefined ? t('未设兜底') : v === null ? t('空值') : v);
+  const entries = [
+    ...(dictionary?.removed.map(([k, v]) => [k, 'removed', t('删除 {from} → {to}', { from: value(k), to: value(v) })] as const) ?? []),
+    ...(dictionary?.added.map(([k, v]) => [k, 'added', t('新增 {from} → {to}', { from: value(k), to: value(v) })] as const) ?? []),
+    ...(dictionary?.changed.map(({ key, from, to }) => [key, 'changed', t('改动 {key}：{from} → {to}', { key: value(key), from: value(from), to: value(to) })] as const) ?? []),
+  ];
+  return (
+    <ul className="mt-1 ml-4 list-disc space-y-0.5 text-slate-500">
+      {entries.slice(0, 10).map(([key, kind, text]) => <li key={`${kind}-${key}`} data-diff-detail={`${column}:${kind}:${key}`}>{text}</li>)}
+      {entries.length > 10 && <li>{t('等 {n} 项', { n: entries.length - 10 })}</li>}
+      {otherwise && <li data-diff-detail={`${column}:otherwise`}>{t('兜底：{from} → {to}', { from: otherwiseValue(otherwise.from), to: otherwiseValue(otherwise.to) })}</li>}
+      {expr && <li data-diff-detail={`${column}:expr`}>{t('表达式：{from} → {to}', { from: expr.from, to: expr.to })}</li>}
+    </ul>
+  );
+}
+
 /** 草稿与最新已发布版本的差异：首个版本、没有差异，或逐项列出列与去重 / 身份打通 / 键空间配置的变化 */
 function DraftDiff({ entity, version, diff }: { entity: string; version: number; diff: PlanDiff & { against: number | null } }) {
   const t = useT();
@@ -516,7 +537,12 @@ function DraftDiff({ entity, version, diff }: { entity: string; version: number;
         <ul className="mt-2 space-y-1 text-sm">
           {diff.added.map(n => <li key={`added-${n}`} data-diff-item={`added-${n}`}>{t('新增列')} {label(n)}</li>)}
           {diff.removed.map(n => <li key={`removed-${n}`} data-diff-item={`removed-${n}`}>{t('删除列')} {label(n)}</li>)}
-          {diff.changed.map(c => <li key={`changed-${c.name}`} data-diff-item={`changed-${c.name}`}>{label(c.name)}{t(' 改了{fields}', { fields: c.fields.map(f => columnFieldLabel(t, f)).join(t('、')) })}</li>)}
+          {diff.changed.map(c => (
+            <li key={`changed-${c.name}`} data-diff-item={`changed-${c.name}`}>
+              {label(c.name)}{t(' 改了{fields}', { fields: c.fields.map(f => columnFieldLabel(t, f)).join(t('、')) })}
+              {(c.dictionary || c.otherwise || c.expr) && <ColumnDiffDetails column={c.name} dictionary={c.dictionary} otherwise={c.otherwise} expr={c.expr} />}
+            </li>
+          ))}
           {diff.key && <li data-diff-item="key">{t('去重键：')}{fieldList(diff.key.from)} → {fieldList(diff.key.to)}</li>}
           {diff.latest && <li data-diff-item="latest">{t('取最新字段：')}{latestText(diff.latest.from)} → {latestText(diff.latest.to)}</li>}
           {diff.identity && <li data-diff-item="identity">{t('身份打通匹配字段：')}{fieldList(diff.identity.from, t('平台默认'))} → {fieldList(diff.identity.to, t('平台默认'))}</li>}

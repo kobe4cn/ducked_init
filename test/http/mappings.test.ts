@@ -556,6 +556,27 @@ describe('编写与发布映射', () => {
     expect(await (await reviewer.get(`/mappings/${id}?version=1`)).text()).not.toContain('data-draft-diff');
   });
 
+  it('草稿差异在改了值字典、兜底的列下面列出取值明细：删除的源值、兜底的前后值', async () => {
+    const { tenantId, sourceId } = await tenantWithSource('acme');
+    const engineer = await loginAs(app, 'de@acme.com');
+    await memberOf(tenantId, 'de2@acme.com', 'data_engineer');
+    const reviewer = await loginAs(app, 'de2@acme.com');
+
+    const id = mappingIdOf(await engineer.post('/mappings', { intent: 'create', sourceId, yaml: ORDERS }));
+    expect((await reviewer.post(`/mappings/${id}`, { intent: 'publish', version: '1' })).status).toBe(302);
+    const v2 = ORDERS.replace('dictionary: { paid: paid, refunded: refunded }', 'dictionary: { paid: paid }, otherwise: cancelled');
+    expect((await engineer.post(`/mappings/${id}`, { intent: 'save', yaml: v2 })).status).toBe(302);
+    const diff = await (await reviewer.get(`/mappings/${id}?tab=edit&version=2`)).text();
+    expect(diff).toContain('data-diff-item="changed-status"');
+    expect(diff).toContain('删除 refunded → refunded');
+    expect(diff).toContain('data-diff-detail="status:removed:refunded"');
+    expect(diff).toContain('data-diff-detail="status:otherwise"');
+    expect(diff).toContain('兜底：未设兜底 → cancelled');
+    // 没改的列（order_id、amount）不带明细
+    expect(diff).not.toContain('data-diff-detail="order_id:');
+    expect(diff).not.toContain('data-diff-detail="amount:');
+  });
+
   it('与当前生效已发布版相同的草稿：编辑页与版本列表标「与 v1 相同」，发布被拒并提示丢弃；改了内容后不再标出', async () => {
     const { tenantId, sourceId } = await tenantWithSource('acme');
     const engineer = await loginAs(app, 'de@acme.com');
