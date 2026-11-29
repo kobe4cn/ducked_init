@@ -80,6 +80,9 @@ const outputName = (item: unknown): string | null => {
 /** COLUMNS(...) 星号在 refNames 里的标记（不是合法的裸标识符，不会撞上真实列名）：输出列由正则 / lambda 选出的列算出 */
 const ANY = '^@columns';
 
+/** sensitiveOutputs 的全部敏感标记（'*' 不是合法的裸标识符，不会撞上真实列名）：见到它整份结果的列都剔，#1360 */
+export const ALL_SENSITIVE = '*';
+
 /** select 项表达式里引用的全部列名（小写，取最后一段），含表达式里的标量子查询；COLUMNS(...) 的星号推 ANY 标记 */
 const refNames = (item: unknown): string[] => {
   const out: string[] = [];
@@ -100,6 +103,15 @@ const refNames = (item: unknown): string[] => {
   return out;
 };
 
+/** 查询的 select_list 里有没有星号 select 项（count(*) 序列化成 count_star 函数，不是 STAR，不会误报）：星号穿过列别名表时展开成哪些源列说不准 */
+const hasStar = (node: unknown): boolean => {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+  const o = node as Record<string, unknown>;
+  if (o.type === 'SET_OPERATION_NODE') return hasStar(o.left) || hasStar(o.right);
+  if (Array.isArray(o.select_list)) return (o.select_list as unknown[]).some(it => (it as { class?: unknown } | null)?.class === 'STAR');
+  return o.node ? hasStar(o.node) : false;
+};
+
 /**
  * 解析树（json_serialize_sql 的 statements）里由敏感源列算出的输出列名（小写）：
  * 结果解读按结果列名剔除敏感列，起个别名（birthday as d）就躲过了，所以在解析树上按「这一列由哪些源列算出来」再剔一遍（#1318）。
@@ -107,14 +119,17 @@ const refNames = (item: unknown): string[] => {
  * 列别名表（CTE 的 aliases、子查询表引用的 column_name_alias）里的查询有一个输出敏感时整张表的名字都算敏感（宁可多剔）；
  * 集合运算的输出名取左边，右边第 i 项敏感时把左边第 i 项也算敏感。
  * 不分作用域；星号展开后就是原列名、由列名规则覆盖，但基表列别名表（FROM t AS x(a, …)）、* RENAME / * REPLACE 的目标名与
- * 带别名的 COLUMNS(...)（正则或 lambda 选列）的输出名静态算不出由哪些源列算出，一律算敏感（宁可多剔）；
- * COLUMNS 的反向引用别名（'\1'）与星号穿过列别名表的名字算不出来，见 #1360
+ * 带别名的 COLUMNS(...)（正则或 lambda 选列）的输出名静态算不出由哪些源列算出，一律算敏感（宁可多剔）。
+ * 还有两种写法连输出名本身都算不出来：COLUMNS(...) 的别名带正则反向引用（columns('birth(day)') as 'x\1' 的输出名是 xday）、
+ * 星号穿过列别名表（WITH t(b) AS (SELECT * FROM …)，别名表对上星号展开后的哪一列说不准）——返回值带上全部敏感标记 '*'（#1360），
+ * 调用方见到它就整份结果都剔
  */
 export function sensitiveOutputs(statements: unknown, isSensitive: (name: string) => boolean): string[] {
   const selects: { items: { output: string | null; refs: string[] }[] }[] = [];
   const renames: { inner: unknown; names: string[] }[] = [];
   const setops: { left: unknown; right: unknown }[] = [];
   const always: string[] = [];
+  let all = false;
   const visit = (node: unknown): void => {
     if (Array.isArray(node)) { node.forEach(visit); return; }
     if (!node || typeof node !== 'object') return;
@@ -124,17 +139,21 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
       // 都不看源列一律算敏感；exclude_list 只去掉列，不用管
       for (const r of (o.rename_list as { value?: unknown }[] | undefined) ?? []) if (r?.value) always.push(String(r.value));
       for (const r of (o.replace_list as { key?: unknown }[] | undefined) ?? []) if (r?.key) always.push(String(r.key));
+      // COLUMNS(...) 的别名带正则反向引用（'\1'）：输出名是反向引用替换后的名字，静态算不出（#1360）
+      if (o.columns && String(o.alias ?? '').includes('\\')) all = true;
     }
     if (o.type === 'SELECT_NODE' && Array.isArray(o.select_list)) {
       selects.push({ items: (o.select_list as unknown[]).map(item => ({ output: outputName(item), refs: refNames(item) })) });
     } else if (o.type === 'SET_OPERATION_NODE') {
       setops.push({ left: o.left, right: o.right });
     } else if (Array.isArray(o.aliases) && o.aliases.length && o.query) {
-      // CTE 的列别名表：WITH t(a, b) AS (…)
+      // CTE 的列别名表：WITH t(a, b) AS (…)；内层查询带星号时别名表对上展开后的哪一列说不准（#1360）
       renames.push({ inner: o.query, names: (o.aliases as unknown[]).map(String) });
+      if (hasStar(o.query)) all = true;
     } else if (Array.isArray(o.column_name_alias) && o.column_name_alias.length && o.subquery) {
-      // 子查询表引用的列别名表：FROM (…) AS x(a, b)
+      // 子查询表引用的列别名表：FROM (…) AS x(a, b)；内层查询带星号时同样算不出（#1360）
       renames.push({ inner: o.subquery, names: (o.column_name_alias as unknown[]).map(String) });
+      if (hasStar(o.subquery)) all = true;
     } else if (Array.isArray(o.column_name_alias) && o.column_name_alias.length) {
       // 基表 / CTE 引用的列别名表：FROM t AS x(a, b, …)（CTE 引用在解析树里也是 BASE_TABLE）——名字对上哪个源列说不准，一律算敏感
       for (const n of o.column_name_alias as unknown[]) always.push(String(n));
@@ -163,5 +182,5 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     }
     if (sensitive.size === before) break;
   }
-  return [...sensitive];
+  return all ? [ALL_SENSITIVE, ...sensitive] : [...sensitive];
 }

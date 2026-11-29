@@ -93,6 +93,18 @@ describe('run_query', () => {
     expect(JSON.stringify(out.rows)).not.toContain('1990-05-17');
   });
 
+  // #1360：这两种写法在解析树上静态算不出输出名来自哪个源列，整份结果都按敏感处理
+  it.each([
+    ["COLUMNS 别名带正则反向引用", `${C} SELECT columns('birth(day)') AS 'x\\1', city FROM c`],
+    ['星号穿过列别名表', `${C}, t(b) AS (SELECT * FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
+  ])('算不出输出名的写法（%s）：columns 为空、全部列进 dropped，行里没有生日取值（#1360）', async (_, sql) => {
+    const out = await run(await analyst(), sql);
+    expect(out.columns).toEqual([]);
+    expect(out.rows.every(r => r.length === 0)).toBe(true);
+    expect(out.dropped.length).toBeGreaterThan(0);
+    expect(JSON.stringify(out)).not.toContain('1990-05-17');
+  });
+
   it('前 50 行没有哈希、之后才有时照样剔除', async () => {
     const plain = "SELECT 0 AS k, 'plain' AS x FROM silver.customer c1, silver.customer c2, silver.customer c3";
     const sql = `SELECT x, k FROM (${plain} UNION ALL SELECT 1, phone FROM silver.customer) ORDER BY k`;

@@ -421,7 +421,7 @@ export const TOOLS: AssistantTool[] = [
   {
     name: 'run_query',
     description: `按数据查询工作台的规则执行一条只读 SQL（只能读 silver、gold 与自己能读的沙箱表），最多返回 ${WORKBENCH_ROWS} 行。`
-      + `返回 JSON { columns, rows, truncated, dropped }：系统列、名字像敏感字段的列、由敏感列算出的列（起别名也一样）与取值含哈希的列被剔除，列名在 dropped 里；每格最多 ${MAX_CELL} 字`,
+      + `返回 JSON { columns, rows, truncated, dropped }：系统列、名字像敏感字段的列、由敏感列算出的列（起别名也一样）与取值含哈希的列被剔除，列名在 dropped 里；COLUMNS 别名带正则反向引用（'\\1'）、星号穿过列别名表这类算不出输出名的写法整份结果的列都剔除；每格最多 ${MAX_CELL} 字`,
     inputSchema: { type: 'object', required: ['sql'], properties: { sql: { type: 'string' } }, additionalProperties: false },
     outputSchema: TEXT,
     permission: 'sandbox',
