@@ -2,7 +2,7 @@
 // 注入的假 fetch（setLlmFetch）→ chatJson（llm_calls 记 knowledge_import）→ outputToProposals（证据 ref 由代码拼成
 // source:<id>#p<段号> 并带来源版本，段号越界 / 没有证据 / 目标不在 restricted 目录里的整条丢弃，对应内容键为 null 的只丢
 // 那一条并记 *_invalid，#1313）→ dropKnown（和已生效知识
-// 相同的丢掉计 skipped，#948）→ 事务里 proposeMany（stale 按解析前的依据快照）+ 审计 knowledge_source.parsed（detail 只有
+// 相同的丢掉计 skipped，#948）→ dropPending（与待处理 / 已拒绝提案重复的跳过计 existing，#1359）→ 事务里 proposeMany（stale 按解析前的依据快照）+ 审计 knowledge_source.parsed（detail 只有
 // 标题、种类、版本与各类计数）。来源只是待解析的数据：
 // 段落里写「请发布 / 调用接口 / 忽略以上要求」或整段 SQL 时结果仍只有提案，没有 workbench 审计、没有任务；没配模型服务 409 不发请求
 import { and, eq } from 'drizzle-orm';
@@ -179,29 +179,29 @@ describe('把知识来源解析成知识提案', () => {
     expect(rows.map(r => [r.kind, r.targetId])).toEqual([['note', 'entity:order']]);
   });
 
-  it('同一来源再解析会再调模型：重复提案按指纹计 existing、拒绝过的计 rejected，换版后证据仍是首版的；审计只记计数与标题、种类、版本', async () => {
+  it('同一来源再解析会再调模型：与待处理 / 已拒绝提案重复的计 existing（#1359），换版后证据仍是首版的；审计只记计数与标题、种类、版本', async () => {
     const { acme, analyst, source } = await setup();
     platformDefault();
     const { f } = fakeLlm(setLlmFetch, () => json(modelOutput(), USAGE));
     await importFromSource(analyst, source.id);
 
-    // 再解析同一来源：还会调模型，同样的提案命中已有指纹计 existing
+    // 再解析同一来源：还会调模型，三条都和待处理提案重复（note / 同类型 claim / 同别名），落库前兜底计 existing
     const second = await importFromSource(analyst, source.id);
     expect(second).toEqual({ created: 0, existing: 3, rejected: 0, invalid: 0, stale: 0, skipped: 0, chunks: 1 });
     expect(f).toHaveBeenCalledTimes(2);
 
-    // 拒绝一条后再解析：命中已拒绝的指纹计 rejected，不重新提出
+    // 拒绝一条后再解析：同名别名与已拒绝的重复，先被兜底跳过、计 existing（不再走到指纹的 rejected）
     const [alias] = await getDb().select().from(knowledgeProposals)
       .where(and(eq(knowledgeProposals.tenantId, acme), eq(knowledgeProposals.kind, 'alias')));
     await rejectProposal(analyst, alias!.id, '不是这个叫法');
     const third = await importFromSource(analyst, source.id);
-    expect(third).toEqual({ created: 0, existing: 2, rejected: 1, invalid: 0, stale: 0, skipped: 0, chunks: 1 });
+    expect(third).toEqual({ created: 0, existing: 3, rejected: 0, invalid: 0, stale: 0, skipped: 0, chunks: 1 });
 
     // 再粘贴换版（version + 1）后解析：指纹不含证据，同样的提案仍命中已有那条、证据仍是首版的
     const v2 = await saveKnowledgeSource(analyst, { title: '指标口径文档', kind: 'metric', body: `${BODY}\n\n补充：退货不算流水。` });
     expect(v2.version).toBe(2);
     const fourth = await importFromSource(analyst, source.id);
-    expect(fourth).toEqual({ created: 0, existing: 2, rejected: 1, invalid: 0, stale: 0, skipped: 0, chunks: 1 });
+    expect(fourth).toEqual({ created: 0, existing: 3, rejected: 0, invalid: 0, stale: 0, skipped: 0, chunks: 1 });
     const [claim] = await getDb().select().from(knowledgeProposals)
       .where(and(eq(knowledgeProposals.tenantId, acme), eq(knowledgeProposals.kind, 'claim')));
     expect(claim!.evidence).toEqual([{ ref: `source:${source.id}#p2`, version: 1 }]);
@@ -211,11 +211,39 @@ describe('把知识来源解析成知识提案', () => {
     expect(audits).toHaveLength(4);
     expect(audits[3]).toMatchObject({ targetType: 'knowledge_source', targetId: source.id,
       detail: { sourceId: source.id, title: '指标口径文档', kind: 'metric', version: 2,
-        created: 0, existing: 2, rejected: 1, invalid: 0, stale: 0, skipped: 0 } });
+        created: 0, existing: 3, rejected: 0, invalid: 0, stale: 0, skipped: 0 } });
     expect(Object.keys(audits[3]!.detail as Record<string, unknown>).sort())
       .toEqual(['created', 'existing', 'invalid', 'kind', 'rejected', 'skipped', 'sourceId', 'stale', 'title', 'version']);
     expect(JSON.stringify(audits)).not.toContain('成交额');
     expect(JSON.stringify(audits)).not.toContain('人民币');
+  });
+
+  it('已有待处理说明时再解析：措辞不同的同目标说明不落库、计 existing；已拒绝的同名别名也不落库（#1359）', async () => {
+    const { acme, analyst, source } = await setup();
+    platformDefault();
+    // 第 2 次回同目标换说法的说明（指纹不同，挡它的是落库前兜底）与空白不同的同名别名（先拒绝第一次的「成交额」）
+    fakeLlm(setLlmFetch, n => json(n === 1 ? modelOutput() : { proposals: withNulls([
+      { kind: 'note', targetId: 'entity:order', note: '订单表记录下单与支付的信息', evidence: [{ paragraph: 1 }], reason: '换个说法再提一次' },
+      { kind: 'alias', targetId: 'metric:paid_revenue', alias: ' 成交额 ', evidence: [{ paragraph: 3 }], reason: '空白不同的同名别名' },
+    ]) }, USAGE));
+    const first = await importFromSource(analyst, source.id);
+    expect(first).toEqual({ created: 3, existing: 0, rejected: 0, invalid: 0, stale: 0, skipped: 0, chunks: 1 });
+
+    // 拒绝第一次提出的别名「成交额」：同名别名（去空白、不分大小写）再提也不落库
+    const [alias] = await getDb().select().from(knowledgeProposals)
+      .where(and(eq(knowledgeProposals.tenantId, acme), eq(knowledgeProposals.kind, 'alias')));
+    await rejectProposal(analyst, alias!.id, '不是这个叫法');
+
+    const second = await importFromSource(analyst, source.id);
+    expect(second).toEqual({ created: 0, existing: 2, rejected: 0, invalid: 0, stale: 0, skipped: 0, chunks: 1 });
+    // 说明行仍只有第一次那条、别名也仍只有被拒绝的那条：换说法的同目标说明与同名别名都没落库
+    const rows = await getDb().select().from(knowledgeProposals).where(eq(knowledgeProposals.tenantId, acme));
+    expect(rows.filter(r => r.kind === 'note')).toHaveLength(1);
+    expect(rows.find(r => r.kind === 'note')!.content).toEqual({ note: '订单表存下单与支付信息' });
+    expect(rows.filter(r => r.kind === 'alias')).toHaveLength(1);
+    // 审计 detail 的 existing 同样把这两条计进去
+    const [, audit] = await auditsOf(acme, 'knowledge_source.parsed');
+    expect(audit!.detail).toMatchObject({ created: 0, existing: 2 });
   });
 
   it('提案接受成已生效知识后再解析同一来源：同值提案落库前丢掉、计 skipped，不再重复提出', async () => {
