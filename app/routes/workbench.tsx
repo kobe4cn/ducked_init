@@ -114,6 +114,9 @@ export async function action({ request }: Route.ActionArgs) {
 }
 
 const dateTime = (d: Date | string) => new Date(d).toLocaleString('zh-CN', { hour12: false });
+// 列表里用的短格式：沙箱表 7 天就过期，不需要年份（形如 11/29 14:03）
+const shortDateTime = (d: Date | string) =>
+  new Date(d).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 
 const ERROR_TITLES: Record<string, string> = {
   draft: 'AI 没有起草 SQL', interpret_preview: 'AI 没有解读结果', interpret: 'AI 没有解读结果',
@@ -420,10 +423,9 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>表名</TableHead>
+                    <TableHead className="min-w-[16rem]">表名</TableHead>
                     <TableHead>行数</TableHead>
-                    <TableHead>保存时间</TableHead>
-                    <TableHead>过期时间</TableHead>
+                    <TableHead>{t('保存 / 过期')}</TableHead>
                     <TableHead>分享给</TableHead>
                     <TableHead className="text-right">{t('操作')}</TableHead>
                   </TableRow>
@@ -431,15 +433,19 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
                 <TableBody>
                   {sandboxTables.map(table => (
                     <TableRow key={table.name}>
-                      {/* 单元格默认不换行，整串全名太长会把表名左侧截掉：一行认表用的表名、一行查询里要用的全名，都允许换行 */}
-                      <TableCell className="whitespace-normal">
+                      {/* 单元格默认不换行，整串全名太长会把表名左侧截掉：一行认表用的表名、一行查询里要用的全名，都允许换行；列给足宽度，长表名一行放下 */}
+                      <TableCell className="min-w-[16rem] whitespace-normal">
                         <div className="break-all font-mono">{table.name}</div>
                         <div className="break-all font-mono text-xs text-slate-400">{`${sandbox}.${table.name}`}</div>
                       </TableCell>
                       <TableCell>{table.rowCount.toLocaleString('zh-CN')}</TableCell>
-                      <TableCell>{dateTime(table.createdAt)}</TableCell>
-                      <TableCell>{dateTime(table.expiresAt)}</TableCell>
-                      <TableCell className="space-y-2">
+                      {/* 保存与过期合成一格上下两行（表头标明先后，第二行灰色是过期），给表名列腾宽度。
+                          1200px 时这一格只有约 97px：时间后面不再带「保存」「过期」字样，否则要么拆词折行、要么挤压表名列 */}
+                      <TableCell>
+                        <div>{shortDateTime(table.createdAt)}</div>
+                        <div className="text-slate-500">{shortDateTime(table.expiresAt)}</div>
+                      </TableCell>
+                      <TableCell className="space-y-2 whitespace-normal">
                         {table.sharedWith.map(member => (
                           <Form method="post" action="/workbench" key={member} className="flex items-center gap-2">
                             <input type="hidden" name="name" value={table.name} />
@@ -449,10 +455,10 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
                           </Form>
                         ))}
                         {/* 分享成功（shareId 每次都不同）时换 key 重新挂载、清空邮箱；失败时 key 回到 'share'，defaultValue 把刚填的邮箱填回去（不开 JS 整页刷新时同样成立） */}
-                        <Form method="post" action="/workbench" key={shareId ?? 'share'} className="flex items-center gap-2">
+                        <Form method="post" action="/workbench" key={shareId ?? 'share'} className="flex flex-wrap items-center gap-2">
                           <input type="hidden" name="name" value={table.name} />
                           <Input
-                            name="email" type="email" required placeholder="成员邮箱" aria-label={`把 ${table.name} 分享给`} className="h-8 w-48"
+                            name="email" type="email" required placeholder="成员邮箱" aria-label={`把 ${table.name} 分享给`} className="h-8 w-40"
                             defaultValue={actionData && 'error' in actionData && actionData.intent === 'share' && actionData.name === table.name ? actionData.email : ''}
                           />
                           <Button type="submit" name="intent" value="share" variant="outline" size="sm">分享</Button>
@@ -485,7 +491,7 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
                 <TableHeader>
                   <TableRow>
                     <TableHead>主人</TableHead>
-                    <TableHead>表名</TableHead>
+                    <TableHead className="min-w-[16rem]">表名</TableHead>
                     <TableHead>过期时间</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -493,12 +499,12 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
                   {sharedWithMe.map(t => (
                     <TableRow key={`${t.schema}.${t.name}`}>
                       <TableCell>{t.owner}</TableCell>
-                      {/* 与「我的沙箱表」同样处理：一行表名、一行查询里要用的全名，都允许换行 */}
-                      <TableCell className="whitespace-normal">
+                      {/* 与「我的沙箱表」同样处理：一行表名、一行查询里要用的全名，都允许换行；列给足宽度，过期时间用短格式 */}
+                      <TableCell className="min-w-[16rem] whitespace-normal">
                         <div className="break-all font-mono">{t.name}</div>
                         <div className="break-all font-mono text-xs text-slate-400">{`${t.schema}.${t.name}`}</div>
                       </TableCell>
-                      <TableCell>{dateTime(t.expiresAt)}</TableCell>
+                      <TableCell>{shortDateTime(t.expiresAt)}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

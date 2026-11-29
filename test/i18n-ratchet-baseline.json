@@ -187,6 +187,6 @@
     "app/routes/source.tsx": 4,
     "app/routes/sources.tsx": 4,
     "app/routes/tasks.tsx": 1,
-    "app/routes/workbench.tsx": 64
+    "app/routes/workbench.tsx": 62
   }
 }
