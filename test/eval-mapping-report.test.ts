@@ -1,6 +1,7 @@
 // test/eval-mapping-report.test.ts —— 映射评测结果文件（#218，ADR-0035）：toReport 只记模型、主机、提示词哈希与各例得分（失败于映射校验的带问题清单），不带 Key 与完整 URL；
-// 部分采用的样例带 dropped、总体带整份通过 / 部分采用 / 失败的样例数（#1266）；compareReports 按样例名对齐算差值、列出只在一边的样例、标出模型 / 主机 / 提示词是否相同，
-// 两边都有计数时带 counts、旧结果文件没有计数时不带；换一份 Schema 或不带目录时提示词哈希会变（纯函数）
+// 部分采用的样例带 dropped、总体带整份通过 / 部分采用 / 失败的样例数（#1266）；逐字段的期望 / 实际与判定跟着各例走（#1371）；
+// compareReports 按样例名对齐算差值、列出只在一边的样例、标出模型 / 主机 / 提示词是否相同，
+// 两边都有计数时带 counts、旧结果文件没有计数（或没有逐字段数据）时不带、fields 也不进差值；换一份 Schema 或不带目录时提示词哈希会变（纯函数）
 import { describe, expect, it } from 'vitest';
 import { MODEL_DRAFT_SCHEMA } from '../app/.server/pipeline/model-draft';
 import { compareReports, promptHash, reportFileName, toReport, type EvalReport } from '../scripts/eval-mapping/report';
@@ -21,9 +22,15 @@ const report = (over: Partial<EvalReport> = {}): EvalReport => ({
 
 describe('toReport', () => {
   const PROBLEMS = [{ path: 'fields.status.dictionary.<值>', message: '<值> 不是标准枚举值（可选：created、paid）' }];
+  const FIELDS = [
+    { field: 'order_id', verdict: 'ok' as const },
+    { field: 'amount', verdict: 'changed' as const, expected: 'pay_amount / 100', actual: 'pay_amount', diff: ['expr' as const] },
+    { field: 'status', verdict: 'changed' as const, expected: 'status', actual: 'status', diff: ['dictionary' as const, 'otherwise' as const] },
+    { field: 'paid_at', verdict: 'missing' as const, expected: 'pay_paid_at' },
+  ];
   const results = [
     result('rename', 4, 4, 0),
-    result('paid', 6, 7, 1, { partial: true, dropped: ['fields.x'] }),
+    result('paid', 6, 7, 1, { partial: true, dropped: ['fields.x'], fields: FIELDS }),
     result('cents', 0, 6, 7, { failed: { stage: 'mapping', message: '映射校验不过：2 个问题', issues: 2, problems: PROBLEMS } }),
     result('bad', 0, 5, 5, { failed: { stage: 'model', message: '不符合 Schema：sk-secret' } }),
   ];
@@ -33,7 +40,7 @@ describe('toReport', () => {
     startedAt: new Date('2026-10-18T01:02:03.456Z'),
   });
 
-  it('只记主机、提示词哈希与各例得分，部分采用的带去掉项的路径，总体带整份通过 / 部分采用 / 失败的样例数；失败的带阶段；失败于映射校验的带问题清单，不含 Key、完整 URL 与模型调用的失败信息', () => {
+  it('只记主机、提示词哈希与各例得分，部分采用的带去掉项的路径、带逐字段数据的带上 fields（#1371），总体带整份通过 / 部分采用 / 失败的样例数；失败的带阶段；失败于映射校验的带问题清单，不含 Key、完整 URL 与模型调用的失败信息', () => {
     expect(r).toEqual({
       model: 'org/model-1',
       host: 'llm.example.com:8443',
@@ -41,7 +48,7 @@ describe('toReport', () => {
       startedAt: '2026-10-18T01:02:03.456Z',
       cases: [
         { name: 'rename', accuracy: 1, edits: 0 },
-        { name: 'paid', accuracy: 6 / 7, edits: 1, dropped: ['fields.x'] },
+        { name: 'paid', accuracy: 6 / 7, edits: 1, dropped: ['fields.x'], fields: FIELDS },
         { name: 'cents', accuracy: 0, edits: 7, stage: 'mapping', problems: PROBLEMS },
         { name: 'bad', accuracy: 0, edits: 5, stage: 'model' },
       ],
@@ -91,6 +98,21 @@ describe('compareReports', () => {
     const old = compareReports(report(), report({ total: { accuracy: 0.5, edits: 2, full: 1, partial: 0, failed: 1 } }));
     expect(old).not.toHaveProperty('counts');
     expect(old.total.delta).toEqual({ accuracy: -0.5, edits: 2 });
+  });
+
+  it('一边是旧结果文件（没有逐字段数据）：不报错，fields 不进差值（#1371）', () => {
+    const withFields = report({
+      cases: [{ name: 'rename', accuracy: 0.5, edits: 1, fields: [
+        { field: 'amount', verdict: 'changed', expected: 'a', actual: 'string(a)', diff: ['expr'] },
+      ] }],
+    });
+    const without = report({ cases: [{ name: 'rename', accuracy: 1, edits: 0 }] });
+    expect(compareReports(withFields, without).cases).toEqual([
+      { name: 'rename', a: { accuracy: 0.5, edits: 1 }, b: { accuracy: 1, edits: 0 }, delta: { accuracy: 0.5, edits: -1 } },
+    ]);
+    expect(compareReports(without, withFields).cases).toEqual([
+      { name: 'rename', a: { accuracy: 1, edits: 0 }, b: { accuracy: 0.5, edits: 1 }, delta: { accuracy: -0.5, edits: 1 } },
+    ]);
   });
 
   it('两边都有计数时带上两边的整份通过 / 部分采用 / 失败数', () => {

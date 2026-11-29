@@ -1,17 +1,18 @@
 // scripts/eval-mapping/report.ts —— 映射评测的结果文件（ADR-0035）：一次评测记成 { 模型、端点主机、提示词哈希、开始时间、各例与总体的准确率和改动数 }，
-// 总体另带整份通过 / 部分采用 / 失败的样例数，部分采用的样例带去掉项的路径；提示词哈希按带固定目录的 system 消息算（ADR-0041）。
-// 用来在换模型或改提示词前后对比两次；旧结果文件没有这几个计数，对比时照常算准确率与改动。只记主机，不记 Key、完整 URL、请求与模型原文；
+// 总体另带整份通过 / 部分采用 / 失败的样例数，部分采用的样例带去掉项的路径，成功的样例带逐字段的期望 / 实际与判定（#1371，值字典、兜底只记哪项不同）；
+// 提示词哈希按带固定目录的 system 消息算（ADR-0041）。
+// 用来在换模型或改提示词前后对比两次；旧结果文件没有这几个计数或逐字段数据，对比时照常算准确率与改动。只记主机，不记 Key、完整 URL 与请求，表达式只记采用的映射与期望里的，不记模型回复原文；
 // 失败于映射校验时带脱敏后的问题清单（路径 + 消息，不含样本原文）（纯函数）
 import { createHash } from 'node:crypto';
 import type { Catalog } from '../../app/.server/catalog';
 import type { TableContext } from '../../app/.server/pipeline/llm-context';
 import { MODEL_DRAFT_SCHEMA, modelDraftMessages } from '../../app/.server/pipeline/model-draft';
 import { CATALOG } from './golden';
-import type { CaseCounts, CaseResult, FailStage, Problem, Score } from './score';
+import type { CaseCounts, CaseResult, FailStage, FieldResult, Problem, Score } from './score';
 
 export interface ReportScore { accuracy: number; edits: number; stage?: FailStage }
-/** dropped：部分采用时去掉的项的路径（如 fields.x），不含样本值 */
-export interface ReportCase extends ReportScore { name: string; problems?: Problem[]; dropped?: string[] }
+/** dropped：部分采用时去掉的项的路径（如 fields.x），不含样本值；fields：逐字段的期望 / 实际与判定（#1371） */
+export interface ReportCase extends ReportScore { name: string; problems?: Problem[]; dropped?: string[]; fields?: FieldResult[] }
 
 export interface EvalReport {
   model: string;
@@ -49,6 +50,7 @@ export function toReport(results: CaseResult[], total: Score & CaseCounts, meta:
       ...(r.failed && { stage: r.failed.stage }),
       ...(r.failed?.stage === 'mapping' && r.failed.problems && { problems: r.failed.problems }),
       ...(r.partial && r.dropped && { dropped: r.dropped }),
+      ...(r.fields && { fields: r.fields }),
     })),
     total: { accuracy: total.accuracy, edits: total.edits, full: total.full, partial: total.partial, failed: total.failed },
   };
@@ -78,7 +80,7 @@ export interface Comparison {
 }
 
 const metaOf = (r: EvalReport): ReportMeta => ({ model: r.model, host: r.host, promptHash: r.promptHash, startedAt: r.startedAt });
-const score = ({ name: _, problems: __, dropped: ___, ...s }: ReportCase): ReportScore => s;
+const score = ({ name: _, problems: __, dropped: ___, fields: ____, ...s }: ReportCase): ReportScore => s;
 const totalScore = ({ accuracy, edits }: EvalReport['total']): ReportScore => ({ accuracy, edits });
 const countsOf = ({ full, partial, failed }: EvalReport['total']): CaseCounts | null =>
   full === undefined || partial === undefined || failed === undefined ? null : { full, partial, failed };
