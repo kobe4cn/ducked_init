@@ -233,12 +233,13 @@ function mysql(sql: string) {
   execFileSync('container', ['exec', '-i', 'mysql', 'mysql', ...MYSQL_ROOT], { input: sql, stdio: ['pipe', 'inherit', 'ignore'] });
 }
 
-/** 由真值查询生成 CSV（\N 为空），再 LOAD DATA 进 MySQL 的表 */
-async function loadMysql(con: DuckDBConnection, db: string, table: string, query: string) {
+/** 由真值查询生成 CSV（\N 为空，按主键 orderBy 排好序，主键 B 树才是顺序写），再 LOAD DATA 进 MySQL 的表 */
+async function loadMysql(con: DuckDBConnection, db: string, table: string, query: string, orderBy: string) {
   const file = join(OUT, `${db}.${table}.csv`);
-  await con.run(`COPY (${query}) TO ${lit(file)} (FORMAT csv, HEADER false, NULLSTR '\\N', QUOTE '"', ESCAPE '"')`);
+  await con.run(`COPY (${query} ORDER BY ${orderBy}) TO ${lit(file)} (FORMAT csv, HEADER false, NULLSTR '\\N', QUOTE '"', ESCAPE '"')`);
+  // SET 与 LOAD 写在同一条 -e 里才是同一个会话；二级索引由调用方灌完后统一 ADD KEY
   await pipeInto(file, ['mysql', 'mysql', '--local-infile=1', ...MYSQL_ROOT, '-e',
-    `LOAD DATA LOCAL INFILE '/dev/stdin' INTO TABLE ${db}.${table} CHARACTER SET utf8mb4 FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' LINES TERMINATED BY '\\n'`]);
+    `SET SESSION sql_log_bin=0, unique_checks=0, foreign_key_checks=0; LOAD DATA LOCAL INFILE '/dev/stdin' INTO TABLE ${db}.${table} CHARACTER SET utf8mb4 FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' LINES TERMINATED BY '\\n'`]);
   rmSync(file);
 }
 
@@ -254,26 +255,27 @@ async function scan() {
   mysqlDb(SCAN, `
     CREATE TABLE ${SCAN}.scan_users (
       openid VARCHAR(32) PRIMARY KEY, unionid VARCHAR(32), phone VARCHAR(20), nickname VARCHAR(64), city VARCHAR(16),
-      first_scan_at DATETIME, updated_at DATETIME NOT NULL, KEY (updated_at));
+      first_scan_at DATETIME, updated_at DATETIME NOT NULL);
     CREATE TABLE ${SCAN}.sku_points (sku VARCHAR(8) PRIMARY KEY, product_name VARCHAR(64), brand VARCHAR(16), points_per_scan INT NOT NULL, updated_at DATETIME NOT NULL);
     CREATE TABLE ${SCAN}.codes (
       code VARCHAR(20) PRIMARY KEY, sku VARCHAR(8) NOT NULL, batch_no VARCHAR(8) NOT NULL, produced_at DATETIME NOT NULL, sales_region VARCHAR(4) NOT NULL,
-      created_at DATETIME NOT NULL, KEY (created_at));
+      created_at DATETIME NOT NULL);
     CREATE TABLE ${SCAN}.scans (
       scan_id BIGINT PRIMARY KEY, code VARCHAR(20) NOT NULL, openid VARCHAR(32) NOT NULL, sku VARCHAR(8), batch_no VARCHAR(8), scan_time DATETIME NOT NULL,
-      scan_region VARCHAR(4), result VARCHAR(8) NOT NULL, reward_type VARCHAR(4) NOT NULL, reward_value DECIMAL(8,2) NOT NULL, created_at DATETIME NOT NULL,
-      KEY (created_at));`);
+      scan_region VARCHAR(4), result VARCHAR(8) NOT NULL, reward_type VARCHAR(4) NOT NULL, reward_value DECIMAL(8,2) NOT NULL, created_at DATETIME NOT NULL);`);
   await withTruth(async con => {
     await loadMysql(con, SCAN, 'scan_users', `
       SELECT r.customer_id, r.unionid_raw, r.phone_raw, '微信用户' || right(r.customer_id, 4), r.city,
         (SELECT ${bj('min(s.scan_utc)')} FROM t.scan s WHERE s.openid = r.customer_id), ${bj('r.updated_utc')}
-      FROM t.rec r WHERE r.src = 'scan'`);
-    await loadMysql(con, SCAN, 'sku_points', `SELECT product_id, name, brand, scan_points, ${bj(`TIMESTAMP '2025-06-01'`)} FROM t.product`);
-    await loadMysql(con, SCAN, 'codes', `SELECT code, product_id, batch_no, ${bj('produced_utc')}, sales_region, ${bj('produced_utc + INTERVAL 1 DAY')} FROM t.code`);
+      FROM t.rec r WHERE r.src = 'scan'`, 'r.customer_id');
+    await loadMysql(con, SCAN, 'sku_points', `SELECT product_id, name, brand, scan_points, ${bj(`TIMESTAMP '2025-06-01'`)} FROM t.product`, 'product_id');
+    await loadMysql(con, SCAN, 'codes', `SELECT code, product_id, batch_no, ${bj('produced_utc')}, sales_region, ${bj('produced_utc + INTERVAL 1 DAY')} FROM t.code`, 'code');
     await loadMysql(con, SCAN, 'scans', `
       SELECT s.scan_id, s.code, s.openid, CASE WHEN s.result <> '无效码' THEN s.product_id END, c.batch_no, ${bj('s.scan_utc')}, s.scan_region,
         s.result, s.reward_type, s.reward_value, ${bj('s.scan_utc + INTERVAL 2 SECOND')}
-      FROM t.scan s LEFT JOIN t.code c USING (code)`);
+      FROM t.scan s LEFT JOIN t.code c USING (code)`, 's.scan_id');
+    // 二级索引等灌完再统一建：建表时就带上，LOAD DATA 的索引 B 树全是随机写（千万档灌不完）
+    mysql(`ALTER TABLE ${SCAN}.scan_users ADD KEY (updated_at); ALTER TABLE ${SCAN}.codes ADD KEY (created_at); ALTER TABLE ${SCAN}.scans ADD KEY (created_at);`);
   });
   log(`MySQL ${SCAN} 写好了`);
 }
@@ -283,20 +285,22 @@ async function station() {
     CREATE TABLE ${STATION}.stations (station_id VARCHAR(8) PRIMARY KEY, station_name VARCHAR(32) NOT NULL, city VARCHAR(16), region_id VARCHAR(4) NOT NULL);
     CREATE TABLE ${STATION}.members (
       member_id INT PRIMARY KEY, name VARCHAR(32), phone VARCHAR(20), address_city VARCHAR(16), station_id VARCHAR(8),
-      sms_notify TINYINT NOT NULL, notify_updated_at DATETIME, updated_at DATETIME NOT NULL, KEY (updated_at));
+      sms_notify TINYINT NOT NULL, notify_updated_at DATETIME, updated_at DATETIME NOT NULL);
     CREATE TABLE ${STATION}.bills (
       bill_id INT PRIMARY KEY, member_id INT NOT NULL, station_id VARCHAR(8) NOT NULL, bill_month CHAR(7) NOT NULL, amount DECIMAL(12,2) NOT NULL,
-      status VARCHAR(8) NOT NULL, created_at DATETIME NOT NULL, paid_at DATETIME, updated_at DATETIME NOT NULL, KEY (updated_at));`);
+      status VARCHAR(8) NOT NULL, created_at DATETIME NOT NULL, paid_at DATETIME, updated_at DATETIME NOT NULL);`);
   await withTruth(async con => {
-    await loadMysql(con, STATION, 'stations', `SELECT station_id, name, city, region_id FROM t.station`);
+    await loadMysql(con, STATION, 'stations', `SELECT station_id, name, city, region_id FROM t.station`, 'station_id');
     await loadMysql(con, STATION, 'members', `
       SELECT r.customer_id::INT, p.name, r.phone_raw, r.city, (SELECT min(store_id) FROM t.ord o WHERE o.src = 'station' AND o.customer_id = r.customer_id AND NOT o.test_store),
         CASE WHEN c.status = 'granted' THEN 1 ELSE 0 END, ${bj('coalesce(c.revoked_utc, c.granted_utc)')}, ${bj('r.updated_utc')}
-      FROM t.rec r JOIN t.person p USING (pid) LEFT JOIN t.consent c ON c.src = 'station' AND c.customer_id = r.customer_id WHERE r.src = 'station'`);
+      FROM t.rec r JOIN t.person p USING (pid) LEFT JOIN t.consent c ON c.src = 'station' AND c.customer_id = r.customer_id WHERE r.src = 'station'`, 'r.customer_id::INT');
     await loadMysql(con, STATION, 'bills', `
       SELECT order_id::INT, customer_id::INT, store_id, ${bj('created_utc', '%Y-%m')}, amount, ${caseMap('status', ORDER_STATUS.station)},
         ${bj('created_utc')}, ${bj('paid_utc')}, ${bj('touched_utc')}
-      FROM t.ord WHERE src = 'station'`);
+      FROM t.ord WHERE src = 'station'`, 'order_id::INT');
+    // 同 scan：二级索引灌完再建
+    mysql(`ALTER TABLE ${STATION}.members ADD KEY (updated_at); ALTER TABLE ${STATION}.bills ADD KEY (updated_at);`);
   });
   log(`MySQL ${STATION} 写好了`);
 }
@@ -305,14 +309,16 @@ async function erp() {
   mysqlDb(ERP, `
     CREATE TABLE ${ERP}.products (
       sku_code VARCHAR(8) PRIMARY KEY, name VARCHAR(64) NOT NULL, category VARCHAR(16) NOT NULL, brand VARCHAR(16), spec VARCHAR(16),
-      list_price DECIMAL(12,2), barcode VARCHAR(13), updated_at DATETIME NOT NULL, KEY (updated_at));
+      list_price DECIMAL(12,2), barcode VARCHAR(13), updated_at DATETIME NOT NULL);
     CREATE TABLE ${ERP}.regions (region_id VARCHAR(4) PRIMARY KEY, region_name VARCHAR(16) NOT NULL);`);
   await withTruth(async con => {
     await loadMysql(con, ERP, 'products', `
       SELECT product_id, name, category, CASE WHEN NOT erp_brand_missing THEN brand END, regexp_extract(name, ' (\\S+)（', 1), price,
         '69' || lpad((i * 7919)::VARCHAR, 11, '0'), ${bj(`TIMESTAMP '2025-01-01'`)}
-      FROM t.product WHERE in_erp`);
-    await loadMysql(con, ERP, 'regions', `SELECT region_id, name FROM t.region`);
+      FROM t.product WHERE in_erp`, 'product_id');
+    await loadMysql(con, ERP, 'regions', `SELECT region_id, name FROM t.region`, 'region_id');
+    // 同 scan：二级索引灌完再建
+    mysql(`ALTER TABLE ${ERP}.products ADD KEY (updated_at);`);
   });
   log(`MySQL ${ERP} 写好了`);
 }
@@ -565,16 +571,16 @@ async function round2() {
     const [{ bjNow }] = await rows<{ bjNow: string }>(con, `SELECT ${bj(NOW)} AS bjNow`);
     const bind = await one(con, `SELECT customer_id, phone FROM t.r2_bind`);
     mysql(`UPDATE ${SCAN}.scan_users SET phone = ${lit(bind.phone!)}, updated_at = '${bjNow}' WHERE openid = ${lit(bind.customer_id!)};`);
-    await loadMysql(con, SCAN, 'codes', `SELECT code, product_id, 'B' || strftime(scan_utc - INTERVAL 20 DAY, '%Y%m'), ${bj('scan_utc - INTERVAL 20 DAY')}, scan_region, '${bjNow}' FROM t.r2_scans`);
+    await loadMysql(con, SCAN, 'codes', `SELECT code, product_id, 'B' || strftime(scan_utc - INTERVAL 20 DAY, '%Y%m'), ${bj('scan_utc - INTERVAL 20 DAY')}, scan_region, '${bjNow}' FROM t.r2_scans`, 'code');
     await loadMysql(con, SCAN, 'scans', `
       SELECT s.scan_id, s.code, s.openid, s.product_id, 'B' || strftime(s.scan_utc - INTERVAL 20 DAY, '%Y%m'), ${bj('s.scan_utc')}, s.scan_region, s.result,
         s.reward_type, s.reward_value, '${bjNow}'
-      FROM t.scan s WHERE s.sk IN (SELECT sk FROM t.r2_scans)`);
+      FROM t.scan s WHERE s.sk IN (SELECT sk FROM t.r2_scans)`, 's.scan_id');
     const brand = await one(con, `SELECT product_id, brand FROM t.r2_product`);
     mysql(`UPDATE ${ERP}.products SET brand = ${lit(brand.brand!)}, updated_at = '${bjNow}' WHERE sku_code = ${lit(brand.product_id!)};`);
     await loadMysql(con, ERP, 'products', `
       SELECT product_id, name, category, brand, regexp_extract(name, ' (\\S+)（', 1), price, '69' || lpad((i * 7919)::VARCHAR, 11, '0'), '${bjNow}'
-      FROM t.product WHERE product_id = 'HC0061'`);
+      FROM t.product WHERE product_id = 'HC0061'`, 'product_id');
     log(`扫码平台：P03 绑手机、${(await one(con, 'SELECT count(*) AS n FROM t.r2_scans')).n} 次新扫码；ERP：${brand.product_id} 补品牌、HC0061 建档`);
     // 订单中台：5 笔天猫订单退款（modified 是现在）
     const refunds = (await rows<{ order_id: string }>(con, `SELECT order_id FROM t.r2_oms_refund`)).map(r => r.order_id);
