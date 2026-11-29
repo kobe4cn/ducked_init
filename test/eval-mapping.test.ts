@@ -1,6 +1,7 @@
 // test/eval-mapping.test.ts —— 映射评测（#217，ADR-0035）：黄金集的期望 YAML 都能对着自己的表统计过校验（自定义样例带登记）、规则草稿都能生成、六类样例都有；
 // runCase 用假 fetch 跑出的准确率与人工改动项数：与期望一致、改一个表达式少一列、不合 Schema、不过校验时的问题清单（脱敏）；
-// 提示词带固定目录，个别项不过校验时与产品同样部分采用（带 partial 与 dropped）；自定义实体样例与产品一样不调模型，按规则草稿打分、带 rules: true（#1268）（纯函数，不读库）
+// 提示词带固定目录，个别项不过校验时与产品同样部分采用（带 partial 与 dropped）；自定义实体样例与产品一样不调模型，按规则草稿打分、带 rules: true（#1268）；
+// 比较前先归一化表达式（#1371）：等价写法不扣分，结果带逐字段的期望 / 实际与判定，normalizeExpr 统一 CAST / :: 与函数写法（纯函数，不读库）
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { entityOf } from '../app/lib/canonical-model';
@@ -9,6 +10,7 @@ import { draftCustomMapping, draftMapping } from '../app/.server/pipeline/mappin
 import { checkMapping, type FieldSpec } from '../app/.server/pipeline/mapping-spec';
 import type { ModelDraft, ModelField } from '../app/.server/pipeline/model-draft';
 import { GOLDEN, type GoldenCase } from '../scripts/eval-mapping/golden';
+import { normalizeExpr } from '../scripts/eval-mapping/normalize';
 import { redactIssues, runCase, summarize } from '../scripts/eval-mapping/score';
 import { fakeLlm, json } from './pipeline/llm-fixtures';
 
@@ -49,7 +51,10 @@ describe('映射评测跑分', () => {
     const c = caseNamed('dedupe-orders');
     const { f } = fakeLlm(setLlmFetch, () => json(perfectDraft(c)));
     const r = await runCase(c, PROVIDER);
-    expect(r).toEqual({ name: 'dedupe-orders', accuracy: 1, correct: 7, expected: 7, edits: 0 });
+    expect(r).toEqual({
+      name: 'dedupe-orders', accuracy: 1, correct: 7, expected: 7, edits: 0,
+      fields: ['order_id', 'customer_id', 'status', 'amount', 'created_at', 'paid_at', 'updated_at'].map(f => ({ field: f, verdict: 'ok' })),
+    });
     // 不带样本行；带固定目录：system 有目录说明，user 是目录各段加起草输入
     const body = JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
     expect(body.messages[0].content).toContain('字段口径以目录为准');
@@ -63,7 +68,51 @@ describe('映射评测跑分', () => {
     delete draft.dedupe;
     fakeLlm(setLlmFetch, () => json(draft));
     // 7 列里 paid_at 删了、amount 改了 → 5/7；改动 = 删 1 + 改 1 + 取最新字段 1（去重键回落到实体主键 order_id，与期望相同）
-    expect(await runCase(c, PROVIDER)).toEqual({ name: 'dedupe-orders', accuracy: 5 / 7, correct: 5, expected: 7, edits: 3 });
+    expect(await runCase(c, PROVIDER)).toEqual({
+      name: 'dedupe-orders', accuracy: 5 / 7, correct: 5, expected: 7, edits: 3,
+      fields: [
+        { field: 'order_id', verdict: 'ok' },
+        { field: 'customer_id', verdict: 'ok' },
+        { field: 'status', verdict: 'ok' },
+        { field: 'amount', verdict: 'changed', expected: 'pay_amount', actual: 'pay_amount / 100', diff: ['expr'] },
+        { field: 'created_at', verdict: 'ok' },
+        { field: 'paid_at', verdict: 'missing', expected: 'pay_paid_at' },
+        { field: 'updated_at', verdict: 'ok' },
+      ],
+    });
+  });
+
+  it('等价写法不扣分（#1371）：归一化后相同的列算对并只记 ok，真改了的列与没给的列在 fields 里带期望 / 实际', async () => {
+    const c = caseNamed('rename-customers');
+    const draft = perfectDraft(c);
+    // customer_id 写成大写加空格、name 多包一层括号：与期望等价不算改；phone 多包一层 string() 与裸列名不等价；updated_at 没给
+    draft.fields = draft.fields
+      .filter(f => f.field !== 'updated_at')
+      .map(f => (f.field === 'customer_id' ? { ...f, expr: 'STRING( customer_id )' }
+        : f.field === 'name' ? { ...f, expr: '( nick_name )' }
+        : f.field === 'phone' ? { ...f, expr: 'string(mobile)' }
+        : f));
+    fakeLlm(setLlmFetch, () => json(draft));
+    const r = await runCase(c, PROVIDER);
+    // 9 列里 phone 改了、updated_at 没给 → 7/9；改动 = 改 1 + 补回 1
+    expect(r).toMatchObject({ name: 'rename-customers', accuracy: 7 / 9, correct: 7, expected: 9, edits: 2 });
+    expect(r.fields).toHaveLength(9);
+    expect(r.fields).toContainEqual({ field: 'customer_id', verdict: 'ok' });
+    expect(r.fields).toContainEqual({ field: 'name', verdict: 'ok' });
+    expect(r.fields).toContainEqual({ field: 'email', verdict: 'ok' });
+    expect(r.fields).toContainEqual({ field: 'phone', verdict: 'changed', expected: 'mobile', actual: 'string(mobile)', diff: ['expr'] });
+    expect(r.fields).toContainEqual({ field: 'updated_at', verdict: 'missing', expected: 'updated_at' });
+    // 判对的列不带期望与实际表达式
+    expect(r.fields!.find(f => f.field === 'customer_id')).not.toHaveProperty('expected');
+  });
+
+  it('normalizeExpr（#1371）：CAST、:: 与函数写法归一成同一个值；空白、括号、大小写不影响；多包一层转换、列名大小写不同不算相同', () => {
+    const forms = ['CAST(x AS VARCHAR)', 'x::varchar', 'STRING( x )', 'string(x)', '((string(x)))'];
+    for (const a of forms) for (const b of forms) expect(normalizeExpr(a), `${a} vs ${b}`).toBe(normalizeExpr(b));
+    expect(normalizeExpr('CAST(x AS BIGINT)')).toBe(normalizeExpr('integer(x)'));
+    expect(normalizeExpr('x::decimal')).toBe(normalizeExpr('decimal(x)'));
+    expect(normalizeExpr('x')).not.toBe(normalizeExpr('string(x)'));
+    expect(normalizeExpr('X')).not.toBe(normalizeExpr('x'));
   });
 
   it('模型返回不合 Schema：失败于模型调用，准确率 0，改动是期望的全部列加去重', async () => {
@@ -89,7 +138,10 @@ describe('映射评测跑分', () => {
     const { f } = fakeLlm(setLlmFetch, () => json({ fields: [{ field: 'store_name', expr: 'store_name', confidence: 0.9, reason: 'x' }] }));
     const r = await runCase(c, PROVIDER);
     expect(f).not.toHaveBeenCalled();
-    expect(r).toEqual({ name: 'custom-store', accuracy: 1, correct: 3, expected: 3, edits: 0, rules: true });
+    expect(r).toEqual({
+      name: 'custom-store', accuracy: 1, correct: 3, expected: 3, edits: 0, rules: true,
+      fields: ['store_id', 'store_name', 'region_id'].map(f => ({ field: f, verdict: 'ok' })),
+    });
     expect(r).not.toHaveProperty('partial');
   });
 
@@ -122,7 +174,18 @@ describe('映射评测跑分', () => {
     // 采用的 YAML 里 paid_at 退回规则草稿：规则草稿没有它，于是删掉 → 期望 7 列里错 1 列、改动 1 项（加回 paid_at）
     const rulesYaml = draftMapping(c.profile, entityOf(c.entity)!);
     expect(parse(rulesYaml).fields).not.toHaveProperty('paid_at');
-    expect(r).toEqual({ name: 'dedupe-orders', accuracy: 6 / 7, correct: 6, expected: 7, edits: 1, partial: true, dropped: ['fields.paid_at'] });
+    expect(r).toEqual({
+      name: 'dedupe-orders', accuracy: 6 / 7, correct: 6, expected: 7, edits: 1, partial: true, dropped: ['fields.paid_at'],
+      fields: [
+        { field: 'order_id', verdict: 'ok' },
+        { field: 'customer_id', verdict: 'ok' },
+        { field: 'status', verdict: 'ok' },
+        { field: 'amount', verdict: 'ok' },
+        { field: 'created_at', verdict: 'ok' },
+        { field: 'paid_at', verdict: 'missing', expected: 'pay_paid_at' },
+        { field: 'updated_at', verdict: 'ok' },
+      ],
+    });
     expect(r).not.toHaveProperty('failed');
   });
 

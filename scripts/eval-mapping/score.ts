@@ -1,15 +1,17 @@
 // scripts/eval-mapping/score.ts —— 映射评测的跑分（ADR-0035）：对一个黄金样例走与产品相同的规则草稿、表上下文（不带样本）、提示词（带固定目录，ADR-0041）
-// 与模型输出转 YAML，并与产品同样部分采用（adoptModelDraft），再拿实际采用的映射与期望映射的合并计划逐字段比较。不读库、不写调用日志（用 callModel 而不是 chatJson）。
+// 与模型输出转 YAML，并与产品同样部分采用（adoptModelDraft），再拿实际采用的映射与期望映射的合并计划逐字段比较。比较前先归一化表达式（#1371）：
+// 归一化后相同的列不算改、表达式换成期望的再交给 diffPlans，只在评测里这么做，产品的发布审查仍按原文比。不读库、不写调用日志（用 callModel 而不是 chatJson）。
 // 自定义实体样例与产品一样不调模型（#1268）：按规则草稿打分，结果带 rules: true
 import { parseDocument } from 'yaml';
 import { entityOf } from '../../app/lib/canonical-model';
-import { diffPlans, type PlanDiff } from '../../app/lib/mapping-diff';
+import { diffPlans, type ColumnField, type PlanDiff } from '../../app/lib/mapping-diff';
 import { callModel, LlmError, type LlmProvider } from '../../app/.server/llm';
 import { buildTableContext } from '../../app/.server/pipeline/llm-context';
 import { draftCustomMapping, draftMapping } from '../../app/.server/pipeline/mapping-draft';
-import { checkMapping, type MappingIssue, type MappingSpec, type MergePlan } from '../../app/.server/pipeline/mapping-spec';
+import { checkMapping, type MappingIssue, type MappingSpec, type MergePlan, type PlanColumn } from '../../app/.server/pipeline/mapping-spec';
 import { adoptModelDraft, MODEL_DRAFT_SCHEMA, modelDraftMessages, type ModelDraft } from '../../app/.server/pipeline/model-draft';
 import { CATALOG, type GoldenCase } from './golden';
+import { normalizeExpr } from './normalize';
 
 /** 失败在哪一步：模型调用（含输出不合 Schema）或映射校验 */
 export type FailStage = 'model' | 'mapping';
@@ -29,6 +31,18 @@ export interface CaseResult {
   dropped?: string[];
   /** 自定义实体样例：不调模型（#1268），按规则草稿打分，计入整份通过 */
   rules?: true;
+  /** 逐字段的期望 / 实际与判定（#1371）：判对的只记 ok，失分的记表达式；失败的样例不带 */
+  fields?: FieldResult[];
+}
+
+/** 一列的判定（#1371）：ok 判对；changed 改了（diff 列出改了哪些属性）；missing 期望有实际没有；extra 实际多出。expected / actual 是表达式原文 */
+export interface FieldResult {
+  field: string;
+  expected?: string;
+  actual?: string;
+  verdict: 'ok' | 'changed' | 'missing' | 'extra';
+  /** 改了哪些属性；值字典、兜底只在这里记名字，不存取值（同 redactIssues 的口径） */
+  diff?: ColumnField[];
 }
 
 /** 映射校验的一个问题：路径与消息，样本原文已换成 <值> */
@@ -78,6 +92,33 @@ function withoutExtensions(text: string) {
   return doc.toString({ nullStr: 'null', lineWidth: 0 });
 }
 
+/** 实际计划里与期望同名、归一化后表达式相同的列换成期望表达式：等价写法（大小写、空白、多余括号，#1371）不算改动 */
+function normalizePlan(want: MergePlan, got: MergePlan): MergePlan {
+  const byName = new Map(want.columns.map(c => [c.name, c]));
+  return { ...got, columns: got.columns.map(c => {
+    const w = byName.get(c.name);
+    return w && normalizeExpr(w.expr) === normalizeExpr(c.expr) ? { ...c, expr: w.expr } : c;
+  }) };
+}
+
+/** 逐字段的期望 / 实际与判定（#1371）：判对的只记 ok；失分的记表达式（missing 只有期望、extra 只有实际）；diff 列出改了哪些属性，不存取值 */
+function fieldResults(want: MergePlan, got: MergePlan, diff: PlanDiff): FieldResult[] {
+  if (diff.first) return want.columns.map(c => ({ field: c.name, verdict: 'missing' as const, expected: c.expr }));
+  const gotByName = new Map(got.columns.map(c => [c.name, c]));
+  const removed = new Set(diff.removed);
+  const changed = new Map(diff.changed.map(c => [c.name, c]));
+  const verdictOf = (c: PlanColumn): FieldResult => {
+    if (removed.has(c.name)) return { field: c.name, verdict: 'missing', expected: c.expr };
+    const change = changed.get(c.name);
+    if (change) return { field: c.name, verdict: 'changed', expected: c.expr, actual: gotByName.get(c.name)!.expr, diff: change.fields };
+    return { field: c.name, verdict: 'ok' };
+  };
+  return [
+    ...want.columns.map(verdictOf),
+    ...diff.added.map((name): FieldResult => ({ field: name, verdict: 'extra', actual: gotByName.get(name)!.expr })),
+  ];
+}
+
 /**
  * 跑一个样例；期望 YAML 本身不过校验、实体不存在时直接抛错（黄金集写错了）。
  * 自定义实体样例与产品一样：规则草稿用 draftCustomMapping，校验带登记，不删 extensions（自定义实体只有 extensions）
@@ -101,12 +142,17 @@ export async function runCase(c: GoldenCase, provider: LlmProvider): Promise<Cas
   const base = { name: c.name, expected: want.plan.columns.length };
   const fail = (stage: FailStage, message: string, issues?: readonly MappingIssue[]): CaseResult =>
     ({ ...base, ...failedScore(want.spec, want.plan), failed: { stage, message, ...(issues && { issues: issues.length, problems: redactIssues(issues) }) } });
+  /** 成功样例：等价写法不算改动，另拼出逐字段结果（#1371） */
+  const scoreCase = (got: MergePlan): Score & { fields: FieldResult[] } => {
+    const diff = diffPlans(want.plan, normalizePlan(want.plan, got));
+    return { ...scoreDiff(want.plan, diff), fields: fieldResults(want.plan, got, diff) };
+  };
 
   // 自定义实体不调模型（#1268）：产品退回规则草稿，这里同样按规则草稿打分
   if (reg) {
     const got = check(rulesYaml);
     if (!got.ok) return fail('mapping', `映射校验不过：${got.issues.length} 个问题`, got.issues);
-    return { ...base, ...scoreDiff(want.plan, diffPlans(want.plan, got.plan)), rules: true };
+    return { ...base, ...scoreCase(got.plan), rules: true };
   }
   let out: ModelDraft;
   try {
@@ -124,7 +170,7 @@ export async function runCase(c: GoldenCase, provider: LlmProvider): Promise<Cas
   const got = check(r.yaml);
   if (!got.ok) throw new Error(`样例 ${c.name} 采用的映射不过校验`);
   return {
-    ...base, ...scoreDiff(want.plan, diffPlans(want.plan, got.plan)),
+    ...base, ...scoreCase(got.plan),
     ...(r.status === 'partial' && { partial: true as const, dropped: r.dropped }),
   };
 }
