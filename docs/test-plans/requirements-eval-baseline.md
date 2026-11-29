@@ -128,6 +128,14 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 - `fields` 项也收过滤条件的字段，一处过滤偏差扣两项。#367 起只由 `filter` 项评。
 - `pv-7d-alias` 漏过滤（检索问题，未修）。#1370 起评测起草目录带别名，复跑见 #1385。
 
+## 映射
+
+### 映射（qwen4-max，1 次，#1387）
+
+2026-11-29 复跑（`pnpm eval:mapping`，#1371 的归一化与逐字段结果之后）：准确率 39.2%（31/79），改动 49，整份通过 12/12。失分里 33 个字段是列选对了、只多包了一层与目标同型的类型转换函数（`string(sku)`、`decimal(list_price)`、`timestamp(created_at)` 等）——`product-rename` 0/5 全是这种情况；`membership-status` 0/7 里 `membership_id` 选了 `member_id`（应为 `card_no`）、`customer_id` 漏映射、`status` 的 otherwise 不同，其余 4 个字段也是多包转换。
+
+#1395 起与目标同型的转换函数视同裸列名，这份结果文件离线重算过（`pnpm eval:mapping:rescore <结果文件>`，只重判 diff 恰为 `['expr']` 的字段，没有调模型）：总体 64/79 ≈ 81.0%、改动 49 → 16；`product-rename` 0/5 → 5/5，`membership-status` 0/7 → 4/7。下次复跑直接按新口径计分，不用再重算。
+
 ## 待复跑（#1394）
 
 - #1394 在 `PLAN_MODE_RULE` 加了「口径有歧义用 clarify、口径完全一致才 reuse_result」，起因是 #1383 复跑 qwen4-max 的 `aov-ambiguous` 选了 reuse_result（clarify 类 100% → 88.9%）；下次要人用 `LLM_MODEL=qwen4-max pnpm eval:requirements` 复跑 1 次，看计划模式 clarify 行。

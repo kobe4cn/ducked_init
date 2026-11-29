@@ -1,16 +1,17 @@
 // test/eval-mapping.test.ts —— 映射评测（#217，ADR-0035）：黄金集的期望 YAML 都能对着自己的表统计过校验（自定义样例带登记）、规则草稿都能生成、六类样例都有；
 // runCase 用假 fetch 跑出的准确率与人工改动项数：与期望一致、改一个表达式少一列、不合 Schema、不过校验时的问题清单（脱敏）；
 // 提示词带固定目录，个别项不过校验时与产品同样部分采用（带 partial 与 dropped）；自定义实体样例与产品一样不调模型，按规则草稿打分、带 rules: true（#1268）；
-// 比较前先归一化表达式（#1371）：等价写法不扣分，结果带逐字段的期望 / 实际与判定，normalizeExpr 统一 CAST / :: 与函数写法（纯函数，不读库）
+// 比较前先归一化表达式（#1371）：等价写法不扣分，结果带逐字段的期望 / 实际与判定，normalizeExpr 统一 CAST / :: 与函数写法（纯函数，不读库）；
+// #1395 起带类型上下文比较：与目标同型的转换函数视同裸列名，类型不一致仍算改
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
-import { entityOf } from '../app/lib/canonical-model';
+import { entityOf, type FieldType } from '../app/lib/canonical-model';
 import { setLlmFetch } from '../app/.server/llm';
 import { draftCustomMapping, draftMapping } from '../app/.server/pipeline/mapping-draft';
 import { checkMapping, type FieldSpec } from '../app/.server/pipeline/mapping-spec';
 import type { ModelDraft, ModelField } from '../app/.server/pipeline/model-draft';
 import { GOLDEN, type GoldenCase } from '../scripts/eval-mapping/golden';
-import { normalizeExpr } from '../scripts/eval-mapping/normalize';
+import { normalizeExpr, type ExprTypes } from '../scripts/eval-mapping/normalize';
 import { redactIssues, runCase, summarize } from '../scripts/eval-mapping/score';
 import { fakeLlm, json } from './pipeline/llm-fixtures';
 
@@ -85,8 +86,8 @@ describe('映射评测跑分', () => {
   it('等价写法不扣分（#1371）：归一化后相同的列算对并只记 ok，真改了的列与没给的列在 fields 里带期望 / 实际', async () => {
     const c = caseNamed('rename-customers');
     const draft = perfectDraft(c);
-    // customer_id 写成大写加空格、name 多包一层括号：与期望等价不算改；phone 多包一层 string() 与裸列名不等价；updated_at 没给
-    const exprs: Record<string, string> = { customer_id: 'STRING( customer_id )', name: '( nick_name )', phone: 'string(mobile)' };
+    // customer_id 写成大写加空格、name 多包一层括号：与期望等价不算改；phone 换成 decimal(mobile)（mobile 是 VARCHAR，转 decimal 与目标 string 不同型，仍算改）；updated_at 没给
+    const exprs: Record<string, string> = { customer_id: 'STRING( customer_id )', name: '( nick_name )', phone: 'decimal(mobile)' };
     draft.fields = draft.fields
       .filter(f => f.field !== 'updated_at')
       .map(f => (f.field in exprs ? { ...f, expr: exprs[f.field] } : f));
@@ -98,7 +99,7 @@ describe('映射评测跑分', () => {
     expect(r.fields).toContainEqual({ field: 'customer_id', verdict: 'ok' });
     expect(r.fields).toContainEqual({ field: 'name', verdict: 'ok' });
     expect(r.fields).toContainEqual({ field: 'email', verdict: 'ok' });
-    expect(r.fields).toContainEqual({ field: 'phone', verdict: 'changed', expected: 'mobile', actual: 'string(mobile)', diff: ['expr'] });
+    expect(r.fields).toContainEqual({ field: 'phone', verdict: 'changed', expected: 'mobile', actual: 'decimal(mobile)', diff: ['expr'] });
     expect(r.fields).toContainEqual({ field: 'updated_at', verdict: 'missing', expected: 'updated_at' });
     // 判对的列不带期望与实际表达式
     expect(r.fields!.find(f => f.field === 'customer_id')).not.toHaveProperty('expected');
@@ -111,6 +112,26 @@ describe('映射评测跑分', () => {
     expect(normalizeExpr('x::decimal')).toBe(normalizeExpr('decimal(x)'));
     expect(normalizeExpr('x')).not.toBe(normalizeExpr('string(x)'));
     expect(normalizeExpr('X')).not.toBe(normalizeExpr('x'));
+  });
+
+  it('normalizeExpr 带 types（#1395）：与目标同型的转换函数视同裸列名（CAST、:: 先改写再判）；类型不一致不剥；integer→decimal 放行', () => {
+    const types = (target: FieldType, columns: Record<string, string>): ExprTypes =>
+      ({ target, columnType: name => columns[name] });
+    // 同型：sku 是 VARCHAR、目标是 string → string(sku) 视同裸列 sku
+    const sku = types('string', { sku: 'VARCHAR' });
+    for (const form of ['string(sku)', 'CAST(sku AS VARCHAR)', 'sku::varchar', 'STRING( sku )', '((string(sku)))']) {
+      expect(normalizeExpr(form, sku), form).toBe(normalizeExpr('sku'));
+    }
+    // 类型不一致：VARCHAR 列转 decimal（目标是 decimal）不剥
+    const varcharToDecimal = types('decimal', { sku: 'VARCHAR' });
+    expect(normalizeExpr('decimal(sku)', varcharToDecimal)).not.toBe(normalizeExpr('sku', varcharToDecimal));
+    // 源列类型认不出（kindOf 是 other）不剥
+    expect(normalizeExpr('string(x)', types('string', { x: 'JSONB' }))).not.toBe(normalizeExpr('x'));
+    // integer→decimal 放行：BIGINT 列转 decimal（目标是 decimal）视同裸列
+    expect(normalizeExpr('decimal(points)', types('decimal', { points: 'BIGINT' }))).toBe(normalizeExpr('points'));
+    // 两个参数的写法（带格式的 timestamp）不剥
+    expect(normalizeExpr("timestamp(sold_at, '%Y-%m-%d')", types('timestamp', { sold_at: 'VARCHAR' })))
+      .not.toBe(normalizeExpr('sold_at'));
   });
 
   it('模型返回不合 Schema：失败于模型调用，准确率 0，改动是期望的全部列加去重', async () => {

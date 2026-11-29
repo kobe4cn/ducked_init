@@ -24,6 +24,7 @@
     "bench:serving": "node --import tsx scripts/bench-serving.ts",
     "eval:mapping": "node --env-file-if-exists=.env --import tsx scripts/eval-mapping.ts",
     "eval:mapping:compare": "node --import tsx scripts/eval-mapping-compare.ts",
+    "eval:mapping:rescore": "node --import tsx scripts/eval-mapping-rescore.ts",
     "eval:requirements": "node --env-file-if-exists=.env --import tsx scripts/eval-requirements.ts",
     "eval:assertions": "node --env-file-if-exists=.env --import tsx scripts/eval-assertions.ts",
     "eval:workbench-draft": "node --env-file-if-exists=.env --import tsx scripts/eval-workbench-draft.ts",
