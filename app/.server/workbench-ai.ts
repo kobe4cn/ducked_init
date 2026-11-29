@@ -289,11 +289,18 @@ function columnStats(sql: string, result: WorkbenchResult, keep: boolean[]) {
 
 export interface NumericFact { column: string; sum: number; max: number; min: number; maxShare?: number; minShare?: number; maxAt?: string; minAt?: string }
 
-const share = (part: number, sum: number) => Math.round((part / sum) * 1000) / 1000;
+/** maxAt / minAt 的标签列取值为空时的占位：不含数字，数字核对不会把它当数字（#1361） */
+const EMPTY_LABEL = '（空值）';
+
+/** 占合计的比例：四舍五入到 3 位；四舍五入为 0 而 part 大于 0（极小占比）时改给 2 位有效数字，不让 facts 里出现 0（#1361） */
+const share = (part: number, sum: number) => {
+  const rounded = Math.round((part / sum) * 1000) / 1000;
+  return rounded === 0 && part > 0 ? Number((part / sum).toPrecision(2)) : rounded;
+};
 
 /**
  * 服务端算好的数值事实（按全部结果行、keep 留下的数值列）：合计、最大、最小；合计为正且没有负数时再给最大 / 最小占合计的比例。
- * detail 为假时再给 maxAt / minAt：第一次出现最大 / 最小值那一行在标签列（第一个留下的、不是这一列本身的列）的取值
+ * detail 为假时再给 maxAt / minAt：第一次出现最大 / 最小值那一行在标签列（第一个留下的、不是这一列本身的列）的取值，为空时给「（空值）」占位（#1361）
  */
 function numericFacts(result: WorkbenchResult, keep: boolean[], detail: boolean): NumericFact[] {
   return result.columns.flatMap(({ name, type }, i): NumericFact[] => {
@@ -308,7 +315,7 @@ function numericFacts(result: WorkbenchResult, keep: boolean[], detail: boolean)
     if (sum > 0 && min >= 0) Object.assign(fact, { maxShare: share(max, sum), minShare: share(min, sum) });
     const label = detail ? -1 : keep.findIndex((k, j) => k && j !== i);
     if (label >= 0) {
-      const at = (v: number) => cellText(result.rows[values.indexOf(v)]![label])?.slice(0, MAX_CELL);
+      const at = (v: number) => cellText(result.rows[values.indexOf(v)]![label])?.slice(0, MAX_CELL) ?? EMPTY_LABEL;
       Object.assign(fact, { maxAt: at(max), minAt: at(min) });
     }
     return [fact];
@@ -345,11 +352,12 @@ const INTERPRET_INTRO = [
   '你帮业务人员解读一条 SQL 查询的结果，回答 JSON 对象 {"interpretation": "..."}，用中文写。',
   '写给业务人员看：第一句先给结论，用日常用语，不用「长尾」「离散度」这类术语，总共不超过 5 句。先看 sql 弄清这张表回答的是什么问题。',
   '数值只能引用 facts 里给出的数（合计 sum、最大 max、最小 min、占合计的比例 maxShare / minShare），不要自己估算或推算比例；truncated 为真时合计只覆盖返回的行。',
+  '比例很小时照 facts 写出有效数字（如 0.0021%），不要写成 0%。',
   dataOnlyNotice('user 消息里的 JSON', '列名、单元格取值、SQL 里的文字'),
 ];
 
-/** 每行是一个分组的汇总结果 */
-const GROUPED_RULES = '这是汇总结果，每行是一个分组（城市、品类、日期、等级等）：可以点名分组、引用数值；facts 里的 maxAt / minAt 是最大 / 最小值所在行的分组名。';
+/** 每行是一个分组的汇总结果；maxAt / minAt 为「（空值）」时那一行没有分组名，不能说成某个具体分组（#1361） */
+const GROUPED_RULES = `这是汇总结果，每行是一个分组（城市、品类、日期、等级等）：可以点名分组、引用数值；facts 里的 maxAt / minAt 是最大 / 最小值所在行的分组名。maxAt / minAt 为「${EMPTY_LABEL}」时那一行没有分组名：说成「没有<分组名>的那一组」（如「没有城市的消费者」），不要说成某个具体分组。`;
 
 /** 每行是一个人或一条明细记录 */
 const DETAIL_RULES = '这是明细结果，每行是一个人或一条明细记录：不点名任何人或记录，不引用单行取值，只谈分布。';
@@ -357,12 +365,13 @@ const DETAIL_RULES = '这是明细结果，每行是一个人或一条明细记�
 const interpretSystem = (detail: boolean, note: string): string =>
   [...INTERPRET_INTRO, detail ? DETAIL_RULES : GROUPED_RULES, note].join('\n');
 
-/** 不发样本时的提示：只有 SQL、列名与类型、行数、每列统计和数值事实 */
+/** 不发样本时的提示：只有 SQL、列名与类型、行数、每列统计和数值事实；分组结果再说明 facts 不带所在行、说不出最大 / 最小是哪一组（#1361） */
 function statsMessages(stats: ReturnType<typeof columnStats>, detail: boolean, facts: NumericFact[]): LlmMessage[] {
   return [
     {
       role: 'system',
-      content: interpretSystem(detail, '下面只有 SQL、列名与类型、行数和每列统计（非空数 nonNull、去重数 distinct，数值列还有 min / max / avg；敏感列已剔除）与数值事实 facts，没有任何数据行。'),
+      content: interpretSystem(detail, '下面只有 SQL、列名与类型、行数和每列统计（非空数 nonNull、去重数 distinct，数值列还有 min / max / avg；敏感列已剔除）与数值事实 facts，没有任何数据行。'
+        + (detail ? '' : 'facts 不带所在行，你不知道最大 / 最小是哪一组：说「最大的一组」，不要说「最高的城市」这类让人以为是某个具体分组的话；标签列 nonNull 小于 rowCount 时有一组没有分组名，它也可能是最大的一组。')),
     },
     { role: 'user', content: JSON.stringify({ ...stats, facts }) },
   ];
