@@ -186,11 +186,11 @@ describe('AI 助手的工具注册表', () => {
     expect(tool.description).toContain(`最小合法示例（draft_query）：${JSON.stringify(PLAN_EXAMPLE)}`);
   });
 
-  it('validate_plan 说明在最小示例之前写明怎么选模式：消费者粒度、可复用口径优先 draft_definition，跨粒度汇总或一次性查询才用 draft_query（#1227）', async () => {
+  it('validate_plan 说明在最小示例之前写明怎么选模式：能写成指标（带维度）的消费者口径是 draft_definition，数人数并分组、看源表血缘、一次性查询才用 draft_query，小时粒度做不到用 unsupported（#1227）', async () => {
     const { acme } = await publishedIdentitySources();
     const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
     const { description } = toolsFor(analyst).find(t => t.name === 'validate_plan')!;
-    for (const k of ['draft_definition', 'draft_query', '消费者粒度', '一次性']) expect(PLAN_MODE_RULE).toContain(k);
+    for (const k of ['draft_definition', 'draft_query', '消费者粒度', '一次性', 'dimensions', 'unsupported', '小时']) expect(PLAN_MODE_RULE).toContain(k);
     expect(description).toContain(PLAN_MODE_RULE);
     expect(description.indexOf(PLAN_MODE_RULE)).toBeLessThan(description.indexOf('最小合法示例'));
   });
@@ -221,7 +221,7 @@ describe('AI 助手的工具注册表', () => {
     expect(result.text).toContain('status: invalid');
     expect(result.text).toContain('最多 1 项');
     // 非 aggregate 步骤带 agg：报中文原因而不是 must NOT be valid
-    const fetchWithAgg = { ...PLAN_EXAMPLE, steps: [{ id: 's1', action: 'fetch', agg: 'count', inputs: ['metric:order_count'] }] };
+    const fetchWithAgg = { ...PLAN_EXAMPLE, steps: [{ id: 's1', action: 'fetch', agg: 'count', inputs: [PLAN_EXAMPLE.selected[0].id] }] };
     const rejected = await invokeTool(analyst, 'validate_plan', { plan: fetchWithAgg }, {}, { retrieved: new Set() });
     expect(rejected.text).toContain('只有 aggregate 步骤能写 agg');
     expect(rejected.text).not.toContain('must NOT');
