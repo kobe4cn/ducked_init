@@ -2,7 +2,7 @@
 // 总体另带整份通过 / 部分采用 / 失败的样例数，部分采用的样例带去掉项的路径，成功的样例带逐字段的期望 / 实际与判定（#1371，值字典、兜底只记哪项不同）；
 // 提示词哈希按带固定目录的 system 消息算（ADR-0041）。
 // 用来在换模型或改提示词前后对比两次；旧结果文件没有这几个计数或逐字段数据，对比时照常算准确率与改动。只记主机，不记 Key、完整 URL 与请求，表达式只记采用的映射与期望里的，不记模型回复原文；
-// 失败于映射校验时带脱敏后的问题清单（路径 + 消息，不含样本原文）（纯函数）
+// 失败于映射校验时带脱敏后的问题清单（路径 + 消息，不含样本原文）；fieldLines 把失分的字段排成终端输出的行（纯函数）
 import { createHash } from 'node:crypto';
 import type { Catalog } from '../../app/.server/catalog';
 import type { TableContext } from '../../app/.server/pipeline/llm-context';
@@ -59,6 +59,17 @@ export function toReport(results: CaseResult[], total: Score & CaseCounts, meta:
 /** 结果文件名：<时间戳>-<模型>.json，时间戳去掉冒号与点，模型名里的路径分隔符换成 _ */
 export function reportFileName(report: Pick<EvalReport, 'startedAt' | 'model'>): string {
   return `${report.startedAt.replace(/[:.]/g, '-')}-${report.model.replace(/[/\\]/g, '_')}.json`;
+}
+
+/** 终端输出里一个样例下失分字段的行（#1371）：跳过判对的，每行 `    <字段>  期望 <x>  实际 <y>  改了 <a、b>`，没有的部分不输出 */
+export function fieldLines(fields?: FieldResult[]): string[] {
+  return (fields ?? []).filter(f => f.verdict !== 'ok').map(f => {
+    const parts = [`    ${f.field}`];
+    if (f.expected !== undefined) parts.push(`期望 ${f.expected}`);
+    if (f.actual !== undefined) parts.push(`实际 ${f.actual}`);
+    if (f.diff?.length) parts.push(`改了 ${f.diff.join('、')}`);
+    return parts.join('  ');
+  });
 }
 
 /** 一次评测是在什么条件下跑的 */
