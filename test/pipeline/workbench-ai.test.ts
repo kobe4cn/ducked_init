@@ -364,6 +364,7 @@ describe('AI 解读结果', () => {
   it.each([
     ["COLUMNS 别名带正则反向引用", `${C} SELECT columns('birth(day)') AS 'x\\1', city FROM c`],
     ['星号穿过列别名表', `${C}, t(b) AS (SELECT * FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
+    ['COLUMNS 包在表达式里、别名带反向引用', `${C} SELECT columns('birth(day)')::varchar AS 'x\\1', city FROM c`],
   ])('算不出输出名的写法（%s）：预览没有可发的列、全部列进 dropped，确认解读 400 不请求模型（#1360）', async (_, sql) => {
     await setSamples(true);
     const { f } = modelSays('x');
@@ -626,6 +627,9 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     expect(await outputs("SELECT columns('birth(day)') AS 'x\\1' FROM silver.customer")).toContain('*');
     expect(await outputs("WITH t(b) AS (SELECT * FROM (SELECT birthday AS x FROM silver.customer)) SELECT b FROM t")).toContain('*');
     expect(await outputs("SELECT columns(lambda c: c LIKE '%birth%') AS 'a\\1' FROM silver.customer")).toContain('*');
+    // 别名挂在包住 COLUMNS 的外层表达式上、不在 STAR 上
+    expect(await outputs("SELECT columns('birth(day)')::varchar AS 'x\\1' FROM silver.customer")).toContain('*');
+    expect(await outputs("SELECT upper(columns('birth(day)')::varchar) AS 'x\\1' FROM silver.customer")).toContain('*');
     // 回归：count(*) 序列化成 count_star 函数不是 STAR、普通星号与不带反向引用的 COLUMNS 展开后就是原列名、
     // 外层星号展开成列别名表的名字（星号不在列别名表的作用范围里）由别名链照旧追出来
     await just('WITH t(b, c) AS (SELECT count(*) AS n, city FROM silver.customer) SELECT b, c FROM t', []);
