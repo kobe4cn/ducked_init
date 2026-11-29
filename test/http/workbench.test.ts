@@ -310,12 +310,18 @@ describe('分享', () => {
     expect(shareInput(sharedHtml, 'shared_top')).not.toMatch(/value="[^"]/);
     expect(await (await owner.get('/workbench')).text()).toMatch(/shared_top<\/div>(?:(?!<\/tr>).)*de@acme\.com/s);
     expect((await shareAudits('sandbox.share')).at(-1)).toMatchObject({ actorEmail: 'an@acme.com', detail: { name: 'shared_top', member: 'de@acme.com' } });
+    // 表名列有最小宽度，「保存时间」「过期时间」合成一列「保存 / 过期」（验收标准 1）
+    expect(minePanel(sharedHtml)).toContain('min-w-[16rem]');
+    expect(minePanel(sharedHtml)).toContain('保存 / 过期');
+    expect(minePanel(sharedHtml)).not.toContain('保存时间');
 
     const panel = sharedPanel(await (await engineer.get('/workbench')).text());
     expect(panel).toContain('an@acme.com');
     // 「分享给我的」同样一行不带前缀的表名、一行全名（验收标准 1）
     expect(panel).toContain('>shared_top</div>');
     expect(panel).toContain(`${schema}.shared_top`);
+    // 「分享给我的」表名列同样有最小宽度（验收标准 2）
+    expect(panel).toContain('min-w-[16rem]');
     const read = await engineer.post('/workbench', { sql: `SELECT count(*) AS n FROM ${schema}.shared_top` });
     expect(read.status).toBe(200);
     expect(await read.text()).toMatch(/<td[^>]*>2<\/td>/);

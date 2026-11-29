@@ -364,6 +364,7 @@
   "依据：{basis}": "Basis: {basis}",
   "依赖": "Depends on",
   "保存": "Save",
+  "保存 / 过期": "Saved / Expires",
   "保存为新草稿": "Save as a new draft",
   "保存前重新校验连接与只读。凭据留空表示沿用已保存的；主机、库名、用户名或路径变了时须重新填写。": "The connection and read-only access are revalidated before saving. An empty credential field keeps the stored one; if the host, database name, username, or path has changed, the credential must be entered again.",
   "保存同步范围": "Save sync scope",
