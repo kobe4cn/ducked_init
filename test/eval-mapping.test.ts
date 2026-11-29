@@ -86,12 +86,10 @@ describe('映射评测跑分', () => {
     const c = caseNamed('rename-customers');
     const draft = perfectDraft(c);
     // customer_id 写成大写加空格、name 多包一层括号：与期望等价不算改；phone 多包一层 string() 与裸列名不等价；updated_at 没给
+    const exprs: Record<string, string> = { customer_id: 'STRING( customer_id )', name: '( nick_name )', phone: 'string(mobile)' };
     draft.fields = draft.fields
       .filter(f => f.field !== 'updated_at')
-      .map(f => (f.field === 'customer_id' ? { ...f, expr: 'STRING( customer_id )' }
-        : f.field === 'name' ? { ...f, expr: '( nick_name )' }
-        : f.field === 'phone' ? { ...f, expr: 'string(mobile)' }
-        : f));
+      .map(f => (f.field in exprs ? { ...f, expr: exprs[f.field] } : f));
     fakeLlm(setLlmFetch, () => json(draft));
     const r = await runCase(c, PROVIDER);
     // 9 列里 phone 改了、updated_at 没给 → 7/9；改动 = 改 1 + 补回 1
