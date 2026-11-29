@@ -11,6 +11,7 @@ import { deriveProjection } from '../../app/.server/catalog/projection';
 import { rank } from '../../app/.server/catalog/rank';
 import { knowledgeKey } from '../../app/.server/knowledge/catalog';
 import { saveBusinessNote } from '../../app/.server/business-notes';
+import { addAlias } from '../../app/.server/knowledge/aliases';
 import { createDefinition, DslError, modelDraftForDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
 import { definitionDraftMessages, SEARCH_LIMIT } from '../../app/.server/pipeline/dsl/model-draft';
 import { checkMetric, type DslContext } from '../../app/.server/pipeline/dsl/metric-spec';
@@ -106,6 +107,21 @@ describe('用模型生成指标定义草稿', () => {
     const searchPart = received[0]!.body.messages[1]!.content.split('# 与需求相关的条目')[1]!.split('# 需求')[0]!;
     expect(searchPart).toContain('## field:order.status');
     expect(searchPart).toContain('业务说明：退款单也算一笔订单，状态记为 refunded');
+  });
+
+  it('需求里的别名能检索到指向的字段条目：别名与业务说明都进起草上下文（近 7 天的 PV）', async () => {
+    const { acme, author } = await publishedIdentitySources({ orders: true });
+    await saveBusinessNote(author, { entity: 'event', field: 'event_type', note: '浏览是 view，加购是 add_to_cart' });
+    await addAlias(author, { targetId: 'field:event.event_type', alias: 'PV' });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json({ base: 'event', measure: { agg: 'count' }, filter: [{ field: 'event_type', op: 'eq', value: 'view' }], window: { field: 'occurred_at', days: 7 } }, USAGE));
+
+    await modelDraftForDefinition(analyst, 'metric', '近 7 天的 PV');
+    const searchPart = received[0]!.body.messages[1]!.content.split('# 与需求相关的条目')[1]!.split('# 需求')[0]!;
+    expect(searchPart).toContain('## field:event.event_type');
+    expect(searchPart).toContain('- 别名：PV');
+    expect(searchPart).toContain('业务说明：浏览是 view');
   });
 
   it('带 -> 路径的品类过滤与时间窗口原样保留在 YAML 里并过指标校验（奶粉消费金额 近 90 天）', async () => {

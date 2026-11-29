@@ -3,7 +3,7 @@
 // 另有计划模式的评测（#423，ADR-0050）：runPlanCase 让模型对一条需求在五种模式里选一个并给出计划 JSON，validatePlan 解析出 mode，
 // 与 plan-modes.ts 的期望比对。提示里带与助手共用的 validate_plan 说明（含 PLAN_EXAMPLE）与完整 PLAN_SCHEMA，不合格时把同样的校验文本回给模型修正（#1226）
 import { stringify } from 'yaml';
-import { expand, layeredContext, OVERVIEW_TOKENS, toMarkdown, type Catalog, type CatalogEntry } from '../../app/.server/catalog';
+import { buildCatalog, expand, layeredContext, OVERVIEW_TOKENS, toMarkdown, type Catalog, type CatalogEntry } from '../../app/.server/catalog';
 import { deriveProjection } from '../../app/.server/catalog/projection';
 import { rank } from '../../app/.server/catalog/rank';
 import { AGGREGATE_FNS, PLAN_MODES, PLAN_SCHEMA, semanticHash, validatePlan, type PlanCheck, type PlanMode } from '../../app/.server/catalog/plan';
@@ -15,10 +15,11 @@ import { DSL_KINDS, type DslKind } from '../../app/.server/pipeline/dsl';
 import type { MetricSpec, RatioPart } from '../../app/.server/pipeline/dsl/metric-spec';
 import { completeDraftPaths, definitionDraftMessages, definitionDraftSchema, definitionOutputToYaml, METRIC_PARSE_SCHEMA, normalizeParseOutput, SEARCH_LIMIT, wholeUnsupported } from '../../app/.server/pipeline/dsl/model-draft';
 import { tagMetrics, type TagSpec } from '../../app/.server/pipeline/dsl/tag-spec';
-import { CATALOG, CONTEXT, type GoldenCase, type GoldenEntry } from './golden';
+import { knowledgeKey } from '../../app/.server/knowledge/catalog';
+import { CATALOG_INPUT, CONTEXT, type GoldenCase, type GoldenEntry } from './golden';
 import { expectedMode } from './plan-modes';
 import { retrieve, viewerView } from './retrieval';
-import { RETRIEVAL_CATALOG } from './retrieval-catalog';
+import { ALIASES, RETRIEVAL_CATALOG } from './retrieval-catalog';
 
 /**
  * 逐项比较的结构：指标比种类、实体（base、consumer_via 与 device_attribution）、度量（agg、字段与 ratio 的分子分母）、用到的字段、过滤条件（含时间窗口）与维度路径；
@@ -133,6 +134,13 @@ function scoreStructure(kind: DslKind, expected: object, got: object | null): Pi
 const rankedEntries = (catalog: Catalog, request: string): CatalogEntry[] =>
   rank(deriveProjection(catalog, 'full').filter(r => !r.entryId.startsWith('capability:')), catalog, request, {}, SEARCH_LIMIT).map(r => r.entry);
 
+/** 起草用的目录（#1370）：CATALOG_INPUT 挂上检索黄金集的别名知识（ADR-0046），需求里的别名（如「PV」）才检索得到指向的字段条目、带得上业务说明——
+ *  对齐产品侧 draftSearch 读租户别名的做法。不直接用 RETRIEVAL_CATALOG：它还多了近义指标、数据源与源表，会改变起草上下文 */
+const DRAFT_CATALOG = buildCatalog({
+  ...CATALOG_INPUT,
+  knowledge: { byTarget: new Map(Object.entries(ALIASES).map(([id, aliases]) => [knowledgeKey(id), { aliases }])) },
+});
+
 /** 期望做不到的样例没有期望结构：结构项给空，items 为 0，不进命中率 */
 const NO_STRUCTURE = { structure: {}, hits: 0, items: 0, hitRate: 1 };
 
@@ -146,7 +154,7 @@ export async function runCase(provider: LlmProvider, c: GoldenCase): Promise<Cas
     const want = DSL_KINDS[c.kind].check(stringify(c.expected), CONTEXT);
     if (!want.ok) throw new Error(`黄金样例 ${c.id} 的期望不过校验：${want.issues.map(i => i.message).join('；')}`);
   }
-  const messages = definitionDraftMessages(c.kind, c.request, CATALOG, rankedEntries(CATALOG, c.request));
+  const messages = definitionDraftMessages(c.kind, c.request, DRAFT_CATALOG, rankedEntries(DRAFT_CATALOG, c.request));
   if (!Array.isArray(messages)) throw new Error(`黄金样例 ${c.id} 无法起草：${messages.unavailable}`);
 
   const base = { id: c.id, kind: c.kind, ...(expectedUnsupported && { expectedUnsupported }) };

@@ -126,4 +126,4 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 - 路径首段漏写实体名（`customer_id -> customer.city`），`paid-revenue-by-city`、`distinct-products-180d` 时有校验不过。#367 起模型输出按 `base` 补全。
 - `item-revenue-30d` 的期望不带订单状态过滤，而本租户的营收口径带，模型每次都加。#367 起期望加上过滤。
 - `fields` 项也收过滤条件的字段，一处过滤偏差扣两项。#367 起只由 `filter` 项评。
-- `pv-7d-alias` 漏过滤（检索问题，未修）。
+- `pv-7d-alias` 漏过滤（检索问题，未修）。#1370 起评测起草目录带别名，复跑见 #1385。
