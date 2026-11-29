@@ -64,8 +64,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     latest: {
       /** 「最近一次」统计覆盖的结果层任务数（每个任务键各取最近一次运行） */
       tasks: check?.tasks ?? 0,
-      /** 有失败断言的任务里最近完成的一个：提示链到它的 ?task= 筛选 */
-      failedTaskId: check?.failedTaskId,
+      /** 有 error / warn 级失败断言的任务里各自最近完成的一个：两格提示各链到它的 ?task= 筛选（#1363） */
+      failedErrorTaskId: check?.failedErrorTaskId,
+      failedWarnTaskId: check?.failedWarnTaskId,
       errors: failedChecks(latest, 'error'),
       warns: failedChecks(latest, 'warn'),
     },
@@ -144,11 +145,12 @@ export default function Quality({ loaderData, actionData }: Route.ComponentProps
   const t = useT();
   const label = (name: string) => labels[name] ?? name;
   const isExcluded = (hash: string) => excluded.some(e => e.hash === hash);
-  // 「最近一次」两个统计共用的提示：写统计覆盖了几个结果层任务；有失败时链到其中一个失败任务，只看它的断言与隔离区
-  const latestHint = latest.tasks ? (
+  // 「最近一次」两个统计各自的提示：写统计覆盖了几个结果层任务；该级别有失败任务时链到其中最新的一个，只看它的断言与隔离区（#1363，
+  // 两格不能共用同一个元素：失败数为 0 的一格只写任务数、不带链到另一级别失败任务的「查看样本」）
+  const latestHint = (failedTaskId?: string) => latest.tasks ? (
     <>
       {t('{tasks, plural, other {覆盖 # 个结果层任务}}', { tasks: latest.tasks })}
-      {latest.failedTaskId && <>，<Link className="underline" to={`/quality?task=${latest.failedTaskId}`}>{t('查看样本')}</Link></>}
+      {failedTaskId && <>，<Link className="underline" to={`/quality?task=${failedTaskId}`}>{t('查看样本')}</Link></>}
     </>
   ) : t('还没有运行记录');
   return (
@@ -162,8 +164,8 @@ export default function Quality({ loaderData, actionData }: Route.ComponentProps
       )}
 
       <div className="grid gap-4 sm:grid-cols-3">
-        <StatTile label="最近一次阻断失败" value={latest.errors} tone={latest.errors ? 'text-red-600' : undefined} hint={latestHint} />
-        <StatTile label="最近一次告警" value={latest.warns} tone={latest.warns ? 'text-amber-600' : undefined} hint={latestHint} />
+        <StatTile label="最近一次阻断失败" value={latest.errors} tone={latest.errors ? 'text-red-600' : undefined} hint={latestHint(latest.failedErrorTaskId)} />
+        <StatTile label="最近一次告警" value={latest.warns} tone={latest.warns ? 'text-amber-600' : undefined} hint={latestHint(latest.failedWarnTaskId)} />
         <StatTile label="隔离区样本" value={quarantine.length} hint={`最近 ${limits.quarantine} 行`} />
       </div>
 
