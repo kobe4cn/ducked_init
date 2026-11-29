@@ -365,6 +365,9 @@ describe('AI 解读结果', () => {
     ["COLUMNS 别名带正则反向引用", `${C} SELECT columns('birth(day)') AS 'x\\1', city FROM c`],
     ['星号穿过列别名表', `${C}, t(b) AS (SELECT * FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
     ['COLUMNS 包在表达式里、别名带反向引用', `${C} SELECT columns('birth(day)')::varchar AS 'x\\1', city FROM c`],
+    ['COLUMNS(*) 包在表达式里穿过 CTE 列别名表', `${C}, t(b) AS (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
+    ['COLUMNS(*) 包在表达式里穿过子查询列别名表', `SELECT b FROM (SELECT columns(*)::varchar FROM (${C} SELECT birthday AS x FROM c)) AS y(b)`],
+    ['递归 CTE 的星号穿过列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday), t(b) AS (SELECT * FROM (SELECT birthday::varchar AS x FROM c) UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t`],
   ])('算不出输出名的写法（%s）：预览没有可发的列、全部列进 dropped，确认解读 400 不请求模型（#1360）', async (_, sql) => {
     await setSamples(true);
     const { f } = modelSays('x');
@@ -632,6 +635,10 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     // 别名挂在包住 COLUMNS 的外层表达式上、不在 STAR 上
     expect(await outputs("SELECT columns('birth(day)')::varchar AS 'x\\1' FROM silver.customer")).toContain('*');
     expect(await outputs("SELECT upper(columns('birth(day)')::varchar) AS 'x\\1' FROM silver.customer")).toContain('*');
+    // PR #1376 打回的两种写法：COLUMNS(*) 包在表达式里（::varchar）时 select 项不是 STAR；递归 CTE 的节点是 RECURSIVE_CTE_NODE（left/right）
+    expect(await outputs('WITH t(b) AS (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM silver.customer)) SELECT b FROM t')).toContain('*');
+    expect(await outputs('SELECT b FROM (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM silver.customer)) AS y(b)')).toContain('*');
+    expect(await outputs("WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday), t(b) AS (SELECT * FROM (SELECT birthday::varchar AS x FROM c) UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t")).toContain('*');
     // 回归：count(*) 序列化成 count_star 函数不是 STAR、普通星号与不带反向引用的 COLUMNS 展开后就是原列名、
     // 外层星号展开成列别名表的名字（星号不在列别名表的作用范围里）由别名链照旧追出来
     await just('WITH t(b, c) AS (SELECT count(*) AS n, city FROM silver.customer) SELECT b, c FROM t', []);
@@ -639,5 +646,7 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     await just("SELECT columns('birth.*') FROM silver.customer", []);
     await just('SELECT * FROM (SELECT birthday AS x FROM silver.customer) AS y(b)', ['x', 'b']);
     await just('WITH t(b) AS (SELECT birthday AS d FROM silver.customer) SELECT b FROM t', ['d', 'b']);
+    // 递归 CTE 没有星号、别名不带反向引用：输出名取锚点（left），别名链照旧追出来
+    await just('WITH RECURSIVE t(b) AS (SELECT birthday::varchar AS x FROM silver.customer UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t', ['x', 'b']);
   });
 });
