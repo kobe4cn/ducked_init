@@ -95,14 +95,14 @@ describe('run_query', () => {
 
   // #1360：这两种写法在解析树上静态算不出输出名来自哪个源列，整份结果都按敏感处理
   it.each([
-    ["COLUMNS 别名带正则反向引用", `${C} SELECT columns('birth(day)') AS 'x\\1', city FROM c`],
-    ['星号穿过列别名表', `${C}, t(b) AS (SELECT * FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
-    ['COLUMNS 包在表达式里、别名带反向引用', `${C} SELECT columns('birth(day)')::varchar AS 'x\\1', city FROM c`],
-  ])('算不出输出名的写法（%s）：columns 为空、全部列进 dropped，行里没有生日取值（#1360）', async (_, sql) => {
+    ["COLUMNS 别名带正则反向引用", `${C} SELECT columns('birth(day)') AS 'x\\1', city FROM c`, ['xday', 'city']],
+    ['星号穿过列别名表', `${C}, t(b) AS (SELECT * FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`, ['b']],
+    ['COLUMNS 包在表达式里、别名带反向引用', `${C} SELECT columns('birth(day)')::varchar AS 'x\\1', city FROM c`, ['xday', 'city']],
+  ])('算不出输出名的写法（%s）：columns 为空、全部列进 dropped，行里没有生日取值（#1360）', async (_, sql, dropped) => {
     const out = await run(await analyst(), sql);
     expect(out.columns).toEqual([]);
     expect(out.rows.every(r => r.length === 0)).toBe(true);
-    expect(out.dropped.length).toBeGreaterThan(0);
+    expect(out.dropped).toEqual(dropped);
     expect(JSON.stringify(out)).not.toContain('1990-05-17');
   });
 
