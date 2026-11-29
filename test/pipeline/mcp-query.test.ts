@@ -85,6 +85,7 @@ describe('run_query', () => {
   it.each([
     ['结果列直接起别名', `${C} SELECT birthday AS d, city FROM c`],
     ['CTE 里的别名再被外层引用', `${C}, t AS (SELECT birthday AS d, city FROM c) SELECT d, city FROM t`],
+    ['基表 / CTE 引用带列别名表', `${C} SELECT d, city FROM c AS x(d)`],
   ])('明文敏感字段起了别名（%s）也剔除：dropped 含别名，行里没有生日取值', async (_, sql) => {
     const out = await run(await analyst(), sql);
     expect(out.columns).toEqual(['city']);

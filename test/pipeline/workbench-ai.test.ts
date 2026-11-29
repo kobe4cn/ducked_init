@@ -524,7 +524,8 @@ describe('AI 解读结果', () => {
 
 describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', () => {
   // 纯函数用例：开一个 :memory: DuckDB 拿 json_serialize_sql 的解析树（与 checkWorkbenchSql 同一来源；
-  // 按 DuckDB 1.5.5 的解析树核对过：select 项的 alias / column_names、CTE 的 aliases、子查询表引用的 column_name_alias）
+  // 按 DuckDB 1.5.5 的解析树核对过：select 项的 alias / column_names、CTE 的 aliases、子查询表引用的 column_name_alias、
+  // 基表 column_name_alias、STAR 的 columns / rename_list / replace_list）
   let instance: DuckDBInstance;
   let con: DuckDBConnection;
   beforeAll(async () => { instance = await DuckDBInstance.create(':memory:'); con = await instance.connect(); });
@@ -552,5 +553,16 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
   it('别名表里有一个输出敏感时整张表的名字都算敏感（宁可多剔）', async () => {
     // 集合不分作用域：CTE 内部的输出名 birthday 也在集合里（sendable 只拿它对结果列名，多剔无害）
     await just('SELECT b, c FROM (SELECT birthday, city FROM silver.customer) AS x(b, c)', ['birthday', 'b', 'c']);
+  });
+
+  it('基表列别名表、COLUMNS 与 * RENAME/REPLACE 按敏感处理（宁可多剔，#1358）', async () => {
+    await just('SELECT a, h FROM silver.customer t(a,b,c,d,e,f,h)', ['a', 'b', 'c', 'd', 'e', 'f', 'h']);
+    await just("SELECT columns('birth.*') AS d, city FROM silver.customer", ['d']);
+    await just("SELECT columns(lambda c: c LIKE '%birth%') AS d FROM silver.customer", ['d']);
+    await just('SELECT * RENAME (birthday AS d) FROM silver.customer', ['d']);
+    await just('SELECT * REPLACE (phone AS city) FROM silver.customer', ['city']);
+    // 回归：EXCLUDE 只去掉列，没有别名的 COLUMNS 展开后就是原列名，都由列名规则覆盖
+    await just('SELECT * EXCLUDE (birthday) FROM silver.customer', []);
+    await just("SELECT columns('birth.*') FROM silver.customer", []);
   });
 });

@@ -77,7 +77,10 @@ const outputName = (item: unknown): string | null => {
   return null;
 };
 
-/** select 项表达式里引用的全部列名（小写，取最后一段），含表达式里的标量子查询 */
+/** COLUMNS(...) 星号在 refNames 里的标记（不是合法的裸标识符，不会撞上真实列名）：输出列由正则 / lambda 选出的列算出 */
+const ANY = '^@columns';
+
+/** select 项表达式里引用的全部列名（小写，取最后一段），含表达式里的标量子查询；COLUMNS(...) 的星号推 ANY 标记 */
 const refNames = (item: unknown): string[] => {
   const out: string[] = [];
   const walk = (node: unknown): void => {
@@ -87,6 +90,9 @@ const refNames = (item: unknown): string[] => {
     if (o.class === 'COLUMN_REF') {
       const names = o.column_names as unknown[] | undefined;
       if (Array.isArray(names) && names.length) out.push(String(names.at(-1)).toLowerCase());
+    } else if (o.class === 'STAR' && o.columns) {
+      // COLUMNS(...) 与 * 同为 STAR，靠 columns: true 区分
+      out.push(ANY);
     }
     for (const v of Object.values(o)) walk(v);
   };
@@ -100,16 +106,25 @@ const refNames = (item: unknown): string[] => {
  * 一个输出列只要引用了名字命中 isSensitive 的列、或引用了已在集合里的输出名就算敏感，算到不动点，CTE、FROM 子查询与多层别名链都能追上；
  * 列别名表（CTE 的 aliases、子查询表引用的 column_name_alias）里的查询有一个输出敏感时整张表的名字都算敏感（宁可多剔）；
  * 集合运算的输出名取左边，右边第 i 项敏感时把左边第 i 项也算敏感。
- * 不分作用域、不展开星号（星号展开后就是原列名，已由列名规则覆盖）
+ * 不分作用域；星号展开后就是原列名、由列名规则覆盖，但基表列别名表（FROM t AS x(a, …)）、* RENAME / * REPLACE 的目标名与
+ * 带别名的 COLUMNS(...)（正则或 lambda 选列）的输出名静态算不出由哪些源列算出，一律算敏感（宁可多剔）；
+ * COLUMNS 的反向引用别名（'\1'）与星号穿过列别名表的名字算不出来，见 #1360
  */
 export function sensitiveOutputs(statements: unknown, isSensitive: (name: string) => boolean): string[] {
   const selects: { items: { output: string | null; refs: string[] }[] }[] = [];
   const renames: { inner: unknown; names: string[] }[] = [];
   const setops: { left: unknown; right: unknown }[] = [];
+  const always: string[] = [];
   const visit = (node: unknown): void => {
     if (Array.isArray(node)) { node.forEach(visit); return; }
     if (!node || typeof node !== 'object') return;
     const o = node as Record<string, unknown>;
+    if (o.class === 'STAR') {
+      // 星号出现在 select_list 里，visit 会递归进来；* RENAME 的输出名换成 value，* REPLACE (phone AS city) 的输出名 key 值却来自 phone，
+      // 都不看源列一律算敏感；exclude_list 只去掉列，不用管
+      for (const r of (o.rename_list as { value?: unknown }[] | undefined) ?? []) if (r?.value) always.push(String(r.value));
+      for (const r of (o.replace_list as { key?: unknown }[] | undefined) ?? []) if (r?.key) always.push(String(r.key));
+    }
     if (o.type === 'SELECT_NODE' && Array.isArray(o.select_list)) {
       selects.push({ items: (o.select_list as unknown[]).map(item => ({ output: outputName(item), refs: refNames(item) })) });
     } else if (o.type === 'SET_OPERATION_NODE') {
@@ -120,6 +135,9 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     } else if (Array.isArray(o.column_name_alias) && o.column_name_alias.length && o.subquery) {
       // 子查询表引用的列别名表：FROM (…) AS x(a, b)
       renames.push({ inner: o.subquery, names: (o.column_name_alias as unknown[]).map(String) });
+    } else if (Array.isArray(o.column_name_alias) && o.column_name_alias.length) {
+      // 基表 / CTE 引用的列别名表：FROM t AS x(a, b, …)（CTE 引用在解析树里也是 BASE_TABLE）——名字对上哪个源列说不准，一律算敏感
+      for (const n of o.column_name_alias as unknown[]) always.push(String(n));
     }
     for (const v of Object.values(o)) visit(v);
   };
@@ -133,7 +151,8 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     return o.node ? outputNames(o.node) : [];
   };
   const sensitive = new Set<string>();
-  for (const s of selects) for (const it of s.items) if (it.output !== null && it.refs.some(isSensitive)) sensitive.add(it.output);
+  for (const n of always) sensitive.add(n.toLowerCase());
+  for (const s of selects) for (const it of s.items) if (it.output !== null && it.refs.some(r => r === ANY || isSensitive(r))) sensitive.add(it.output);
   for (;;) {
     const before = sensitive.size;
     for (const s of selects) for (const it of s.items) if (it.output !== null && it.refs.some(r => sensitive.has(r))) sensitive.add(it.output);
