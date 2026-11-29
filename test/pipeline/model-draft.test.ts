@@ -1,6 +1,7 @@
 // test/pipeline/model-draft.test.ts —— 模型输出转映射 YAML（纯函数，ADR-0035）：以规则草稿为底换掉 fields / dedupe / identity，字典数组转对象，理由成行尾注释；
 // 个别项不过校验时去掉这些项（退回规则草稿里的同名项，没有就删掉）；模型建议的断言只换 assertions 块；
-// 起草提示词（#1321）：非 customer 实体不列 identity 的输出格式与规则，模型多写的 identity 忽略
+// 起草提示词（#1321）：非 customer 实体不列 identity 的输出格式与规则，模型多写的 identity 忽略；
+// 主键字段映射源表主键（优先于 rulesDraft）、外键字段不留空（#1396）
 import { parse, parseDocument } from 'yaml';
 import { describe, expect, it } from 'vitest';
 import { dropAssertions, ruleAssertions } from '../../app/.server/pipeline/assertion-fallback';
@@ -60,6 +61,19 @@ describe('起草提示词', () => {
     expect(customer).toContain('identity 只用于 customer');
     // customer 的 dedupe 行以逗号结尾，下一行是 identity 的输出格式
     expect(customer).toContain(`${DEDUPE},\n  "identity"?: { "match": [字段名，按优先级], "confidence", "reason" } }`);
+  });
+
+  it('system 写明主键字段映射源表主键、外键字段不留空（#1396）', () => {
+    for (const entity of ['order', 'event', 'membership']) {
+      const system = modelDraftMessages(CTX, entity, '').find(m => m.role === 'system')!.content;
+      // 主键字段映射源表 table.primaryKey 的列，rulesDraft 选的列与源表主键不一致时以源表主键为准
+      expect(system).toContain('目标实体的主键字段');
+      expect(system).toContain('table.primaryKey');
+      expect(system).toContain('以源表主键为准');
+      // 外键字段映射指向被引用实体的源列，不要留空
+      expect(system).toContain('带 ref 的外键字段');
+      expect(system).toContain('不要留空');
+    }
   });
 });
 
