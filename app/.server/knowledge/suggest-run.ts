@@ -7,20 +7,21 @@
 // 事务里 proposeMany、写 knowledge_generations 与审计。
 // 模型失败记 generate_failed 审计（只记阶段与错误摘要，不放提示词与输出原文）后 422；失败不记代次行，再点还会调模型。
 // 本票只提供服务，路由与页面在之后的票接
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { assertCan } from '../access';
 import { recordAudit } from '../audit';
 import type { CurrentMember } from '../auth';
 import { tenantCatalog } from '../catalog/load';
 import { getDb } from '../db/client';
-import { knowledgeGenerations, knowledgeProposals } from '../db/schema';
+import { knowledgeGenerations } from '../db/schema';
 import { chatJson, LlmError, resolveProvider, withLlmContext } from '../llm';
 import { currentBases, KnowledgeError } from './basis';
 import { dropKnown } from './known';
+import { pendingByTarget } from './pending';
 import { proposeMany } from './proposals';
 import {
   dropPending, outputToProposals, subjectInput, suggestMessages, SUGGEST_GENERATOR_VERSION, SUGGEST_SCHEMA,
-  type ProposalBrief, type SuggestOutput,
+  type SuggestOutput,
 } from './suggest';
 import { listSubjects } from './subjects';
 
@@ -52,30 +53,9 @@ export async function suggestForSubject(actor: CurrentMember, subjectId: string)
 
     const bases = await currentBases(getDb(), tenantId);
     const catalog = await tenantCatalog(tenantId);
-    // 条目 id 再算一次纯函数拿（无妨）：按它查出待处理与已拒绝的提案，既进输入（模型看得到）也做落库前兜底；
-    // 不用 listProposals，它一次只能按单个 status / targetId 过滤
+    // 条目 id 再算一次纯函数拿（无妨）：按它查出待处理与已拒绝的提案，既进输入（模型看得到）也做落库前兜底
     const entryIds = subjectInput(catalog, { id: subject.id, name: subject.name }).entries.map(e => e.id);
-    const byTarget = new Map<string, ProposalBrief[]>();
-    if (entryIds.length) {
-      const rows = await getDb().select({
-        targetId: knowledgeProposals.targetId, kind: knowledgeProposals.kind, content: knowledgeProposals.content,
-        status: knowledgeProposals.status, rejectedReason: knowledgeProposals.rejectedReason, reviewedAt: knowledgeProposals.reviewedAt,
-      }).from(knowledgeProposals).where(and(
-        eq(knowledgeProposals.tenantId, tenantId),
-        inArray(knowledgeProposals.targetId, entryIds),
-        isNull(knowledgeProposals.mappingId),
-        inArray(knowledgeProposals.status, ['proposed', 'rejected']),
-      ));
-      for (const row of rows) {
-        if (row.status !== 'proposed' && row.status !== 'rejected') continue; // 查询已限，这里只为收窄类型
-        const list = byTarget.get(row.targetId) ?? [];
-        list.push({
-          targetId: row.targetId, kind: row.kind, content: row.content,
-          status: row.status, rejectedReason: row.rejectedReason, reviewedAt: row.reviewedAt,
-        });
-        byTarget.set(row.targetId, list);
-      }
-    }
+    const byTarget = await pendingByTarget(tenantId, entryIds);
     const input = subjectInput(catalog, { id: subject.id, name: subject.name }, byTarget);
     const [generated] = await getDb().select({ id: knowledgeGenerations.id }).from(knowledgeGenerations)
       .where(and(

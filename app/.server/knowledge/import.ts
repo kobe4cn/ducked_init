@@ -2,7 +2,8 @@
 // 顺序定死：查权限 → 读来源 → 查模型服务（没配 409、不发请求）→ 取依据快照（必须在调模型前，解析期间依据变了的目标落成 stale
 // 而不是脏提案）→ 事务外调 chatJson（llm_calls 由它自己记，调用方回滚时调用记录也留下；长来源按段落分块逐块调、合并去重，任何一块
 // 失败都按整次失败处理，被截断且不止一段的块对半拆块重试 #1275）→ 模型失败时事务外记 knowledge_source.parse_failed 审计再 422（detail 只有标题、种类、版本、stage 与
-// 错误摘要，不记原文）→ dropKnown 丢掉和调模型前已生效知识相同的提案（#948）→ 事务里 proposeMany 与审计
+// 错误摘要，不记原文）→ dropKnown 丢掉和调模型前已生效知识相同的提案（#948）→ dropPending 丢掉和落库前待处理 / 已拒绝的提案重复的（#1359：待处理 note /
+// 同类型 claim / 同别名，跳过的计进 existing，规则同按主题生成 #953）→ 事务里 proposeMany 与审计
 // knowledge_source.parsed（detail 只有标题、种类、版本、各类计数与被丢条目的目标与原因，不记段落原文、提示词与提案内容）。
 // 客户端中止（外部 signal，#1251）：422「解析来源失败：请求已取消」，不写提案与任何审计（含 parse_failed——中止不是模型失败），
 // 分块时中止后不再发后续块的请求（已发出的那次照常记 llm_calls，已经计费）；来源在调模型之前就已保存，中止不影响。
@@ -17,7 +18,9 @@ import { chatJson, LlmError, resolveProvider, throwIfAborted } from '../llm';
 import { currentBases } from './basis';
 import { chunkParagraphs, IMPORT_SCHEMA, importInput, importMessages, mergeOutputs, outputToProposals, type ImportOutput } from './import-draft';
 import { dropKnown } from './known';
+import { pendingByTarget } from './pending';
 import { proposeMany } from './proposals';
+import { dropPending } from './suggest';
 import { getKnowledgeSource, type SourceParagraph } from './sources';
 
 /** 可以展示给成员的错误：未配置模型服务 409，模型失败 422 */
@@ -44,7 +47,8 @@ export interface ImportResult {
  * 逐块调用、各块输出合并去重（#1274），任何一块失败都按整次失败处理（某块输出被截断且不止一段时对半拆块重试，
  * 只有单段一块仍被截断才算整次失败，#1275）；不合 IMPORT_SCHEMA 的输出整次 422 并在
  * 事务外记 parse_failed 审计（只记 stage 与错误摘要），合 Schema 但不合法的单条丢弃、计入 invalid 并把目标与
- * 原因记进审计（#955），与调模型前已生效知识相同的丢掉、计入 skipped（#948），剩下的经 proposeMany 写进提案
+ * 原因记进审计（#955），与调模型前已生效知识相同的丢掉、计入 skipped（#948），与落库前待处理 / 已拒绝的提案重复的
+ * 跳过、计入 existing（#1359），剩下的经 proposeMany 写进提案
  * （按解析前的依据快照跳过已变的目标），审计只记计数。signal 是外部中止（#1251）：中止时 422「解析来源失败：请求已取消」，
  * 不写提案与任何审计（含 parse_failed），分块时中止后不再发后续块的请求
  */
@@ -103,19 +107,26 @@ export async function importFromSource(actor: CurrentMember, sourceId: unknown, 
   // proposeMany 的 invalid 只是库里再拦下的
   const { inputs, dropped } = outputToProposals(output, input, source);
   // invalid 按丢已知之前的条数算（被丢掉的不再同时计进 invalid），已知部分不再交给 proposeMany
-  const { inputs: toPropose, skipped } = dropKnown(inputs, catalog.entries);
+  const { inputs: notKnown, skipped } = dropKnown(inputs, catalog.entries);
+  // 落库前兜底（#1359，规则同按主题生成 #953）：目标已有待处理 note、同类型待处理 claim、与待处理 / 已拒绝相同的别名（去空白、
+  // 不分大小写）就跳过，跳过的条数计进 existing（集中页「跳过」的一部分）；快照在事务外、调模型之后查
+  const byTarget = await pendingByTarget(tenantId, [...new Set(notKnown.map(p => p.targetId))]);
+  const { kept: toPropose, skipped: pendingSkipped } = dropPending(notKnown, byTarget);
   return getDb().transaction(async tx => {
     const r = await proposeMany(tx, tenantId, toPropose, { expectedBases: bases });
     const invalid = output.proposals.length - inputs.length + r.invalid.length;
     // 被丢条目只记目标与原因（最多前 20 条），不记提案内容；没有丢弃时不写 dropped 这个键
     const detail: Record<string, unknown> = {
       sourceId: source.id, title: source.title, kind: source.kind, version: source.version,
-      created: r.created.length, existing: r.existing, rejected: r.rejected, invalid, stale: r.stale, skipped,
+      created: r.created.length, existing: r.existing + pendingSkipped, rejected: r.rejected, invalid, stale: r.stale, skipped,
     };
     if (dropped.length > 0) detail.dropped = dropped.slice(0, 20);
     await recordAudit(tx, {
       tenantId, actor, action: 'knowledge_source.parsed', targetType: 'knowledge_source', targetId: source.id, detail,
     });
-    return { created: r.created.length, existing: r.existing, rejected: r.rejected, invalid, stale: r.stale, skipped, chunks: outputs.length };
+    return {
+      created: r.created.length, existing: r.existing + pendingSkipped, rejected: r.rejected, invalid, stale: r.stale, skipped,
+      chunks: outputs.length,
+    };
   });
 }
