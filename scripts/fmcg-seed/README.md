@@ -28,7 +28,7 @@ node --env-file=.env --import tsx scripts/fmcg-seed/seed.ts --persons 50000
 node --env-file=.env --import tsx scripts/fmcg-seed/seed.ts --round 2
 ```
 
-5 万人档造数约 20 秒；可以重复跑（每个源先删后建，探针数值不随规模变化）。规模档：`--persons 10000000 --set 10m`（库、schema 加 `_10m`，S3 前缀多一级 `10m/`）。
+5 万人档造数约 20 秒；可以重复跑（每个源先删后建，探针数值不随规模变化）。规模档：`--persons 10000000 --set 10m`（库、schema 加 `_10m`，S3 前缀多一级 `10m/`）。大档（`--set`）由 `setup.ts` 把租户存储配额设为 512,000 MB（默认档 10,240 MB）。
 
 ## 二、冒烟（我已经跑过，你也可以随时用它确认环境）
 
@@ -38,7 +38,7 @@ node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab-sm
 node --env-file=.env --import tsx scripts/fmcg-seed/verify.ts fmcglab-smoke   # 期望：没有 ✘
 ```
 
-`setup.ts` 另有两步：`--step sync`（重新同步全部数据源、合并、重算；第二轮造数之后用）、`--step recompute`（以今天为 asOf 重新计算全部指标、标签与模板）。改过 `mappings/` 里的文件再跑 `--step mappings`，会把改过的映射起草并发布新的一版。
+`setup.ts` 另有两步：`--step sync`（重新同步全部数据源、合并、重算；第二轮造数之后用）、`--step recompute`（以今天为 asOf 重新计算全部指标、标签与模板）。改过 `mappings/` 里的文件再跑 `--step mappings`，会把改过的映射起草并发布新的一版。任一同步 / 合并 / 计算任务非预期失败时 `setup.ts` 立即抛错退出，错误信息里带第一条失败原因。
 冒烟租户 `fmcglab-smoke` 两轮都已通过（62 项 ✔）。
 
 ## 三、手工测试
