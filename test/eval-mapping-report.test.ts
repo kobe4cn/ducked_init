@@ -1,10 +1,10 @@
 // test/eval-mapping-report.test.ts —— 映射评测结果文件（#218，ADR-0035）：toReport 只记模型、主机、提示词哈希与各例得分（失败于映射校验的带问题清单），不带 Key 与完整 URL；
 // 部分采用的样例带 dropped、总体带整份通过 / 部分采用 / 失败的样例数（#1266）；逐字段的期望 / 实际与判定跟着各例走（#1371）；
-// compareReports 按样例名对齐算差值、列出只在一边的样例、标出模型 / 主机 / 提示词是否相同，
+// fieldLines 把失分的字段排成终端输出的行（#1371）；compareReports 按样例名对齐算差值、列出只在一边的样例、标出模型 / 主机 / 提示词是否相同，
 // 两边都有计数时带 counts、旧结果文件没有计数（或没有逐字段数据）时不带、fields 也不进差值；换一份 Schema 或不带目录时提示词哈希会变（纯函数）
 import { describe, expect, it } from 'vitest';
 import { MODEL_DRAFT_SCHEMA } from '../app/.server/pipeline/model-draft';
-import { compareReports, promptHash, reportFileName, toReport, type EvalReport } from '../scripts/eval-mapping/report';
+import { compareReports, fieldLines, promptHash, reportFileName, toReport, type EvalReport } from '../scripts/eval-mapping/report';
 import { summarize, type CaseResult } from '../scripts/eval-mapping/score';
 
 const result = (name: string, correct: number, expected: number, edits: number, over: Partial<CaseResult> = {}): CaseResult =>
@@ -134,5 +134,23 @@ describe('promptHash', () => {
 
   it('按带固定目录的 system 消息算：不带目录时哈希不同', () => {
     expect(promptHash(MODEL_DRAFT_SCHEMA, null)).not.toBe(promptHash());
+  });
+});
+
+describe('fieldLines（#1371）', () => {
+  it('跳过判对的字段；changed 带期望、实际和改了哪些属性，missing 只有期望，extra 只有实际；没有 fields 时为空', () => {
+    const lines = fieldLines([
+      { field: 'member_id', verdict: 'ok' },
+      { field: 'card_no', verdict: 'changed', expected: 'string(card_no)', actual: 'card_id', diff: ['expr'] },
+      { field: 'level', verdict: 'missing', expected: 'tier' },
+      { field: 'note', verdict: 'extra', actual: 'remark' },
+    ]);
+    expect(lines).toEqual([
+      '    card_no  期望 string(card_no)  实际 card_id  改了 expr',
+      '    level  期望 tier',
+      '    note  实际 remark',
+    ]);
+    expect(lines.join('\n')).not.toContain('member_id');
+    expect(fieldLines(undefined)).toEqual([]);
   });
 });

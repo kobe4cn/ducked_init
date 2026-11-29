@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { platformProvider } from '../app/.server/llm';
 import { GOLDEN } from './eval-mapping/golden';
-import { reportFileName, toReport } from './eval-mapping/report';
+import { fieldLines, reportFileName, toReport } from './eval-mapping/report';
 import { runCase, summarize, type CaseResult } from './eval-mapping/score';
 
 const VARS = ['LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY'] as const;
@@ -29,14 +29,7 @@ for (const c of GOLDEN) {
   const failed = r.failed ? `  失败于${r.failed.stage === 'model' ? '模型调用' : '映射校验'}：${r.failed.message}` : '';
   const partial = r.partial ? `  部分采用，去掉 ${(r.dropped ?? []).join('、')}` : '';
   console.log(`${r.name.padEnd(28)} 准确率 ${pct(r.accuracy).padStart(6)}（${r.correct}/${r.expected}）  改动 ${String(r.edits).padStart(2)}${failed}${partial}`);
-  for (const f of r.fields ?? []) {
-    if (f.verdict === 'ok') continue;
-    const parts = [`    ${f.field}`];
-    if (f.expected !== undefined) parts.push(`期望 ${f.expected}`);
-    if (f.actual !== undefined) parts.push(`实际 ${f.actual}`);
-    if (f.diff?.length) parts.push(`改了 ${f.diff.join('、')}`);
-    console.log(parts.join('  '));
-  }
+  for (const line of fieldLines(r.fields)) console.log(line);
   for (const p of r.failed?.problems ?? []) console.log(`    ${p.path}  ${p.message}`);
 }
 const total = summarize(results);
