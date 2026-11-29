@@ -626,6 +626,8 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
   it("COLUMNS 别名带正则反向引用（'x\\1'）与星号穿过列别名表：算不出输出名，带全部敏感标记 *（#1360）", async () => {
     expect(await outputs("SELECT columns('birth(day)') AS 'x\\1' FROM silver.customer")).toContain('*');
     expect(await outputs("WITH t(b) AS (SELECT * FROM (SELECT birthday AS x FROM silver.customer)) SELECT b FROM t")).toContain('*');
+    // 子查询表引用的列别名表（FROM (…) AS y(b)）里的查询带星号
+    expect(await outputs('SELECT b FROM (SELECT * FROM (SELECT birthday AS x FROM silver.customer)) AS y(b)')).toContain('*');
     expect(await outputs("SELECT columns(lambda c: c LIKE '%birth%') AS 'a\\1' FROM silver.customer")).toContain('*');
     // 别名挂在包住 COLUMNS 的外层表达式上、不在 STAR 上
     expect(await outputs("SELECT columns('birth(day)')::varchar AS 'x\\1' FROM silver.customer")).toContain('*');
