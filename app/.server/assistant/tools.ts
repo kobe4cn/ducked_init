@@ -16,6 +16,7 @@ import { Ajv, type ValidateFunction } from 'ajv';
 import { and, eq } from 'drizzle-orm';
 import { data } from 'react-router';
 import { parse } from 'yaml';
+import { MAX_DIMENSIONS } from '../../lib/metric-vocab';
 import { assertCan, can, type Permission } from '../access';
 import type { CurrentMember } from '../auth';
 import { expand, groupItems, groupOverview, toMarkdown, type Catalog, type CatalogEntry } from '../catalog';
@@ -197,19 +198,19 @@ function mappingTable(yaml: string): unknown {
 /** prefill_workbench 接受的 SQL 上限：工作台路由 ?sql= 超过这个字数会被忽略（app/routes/workbench.tsx 的 MAX_SQL_PARAM 同值，不从路由文件导入） */
 const MAX_PREFILL_SQL = 20_000;
 
-/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
+/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：按城市数消费者人数——PLAN_MODE_RULE 里 draft_query 的第一种情形；字段没有 version；fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
 export const PLAN_EXAMPLE: AnalysisPlan = {
   schemaVersion: 1,
   mode: 'draft_query',
-  selected: [{ id: 'metric:order_count', version: 1, semanticHash: '<从 catalog_search 或 catalog_expand 的输出里抄>' }],
+  selected: [{ id: 'field:customer.city', semanticHash: '<从 catalog_search 或 catalog_expand 的输出里抄>' }],
   request: { dimensions: ['consumer.city'] },
-  steps: [{ id: 's1', action: 'fetch', inputs: ['metric:order_count'] }, { id: 's2', action: 'aggregate', agg: 'count', inputs: ['s1'] }],
-  assumptions: [{ text: '按下单时间统计', confirmed: false }],
+  steps: [{ id: 's1', action: 'fetch', inputs: ['field:customer.city'] }, { id: 's2', action: 'aggregate', agg: 'count', inputs: ['s1'] }],
+  assumptions: [{ text: '按统一消费者计人数', confirmed: false }],
   questions: [],
 };
 
 /** 选计划模式的规则（#1227）：validate_plan 说明与能起草定义的角色的助手系统提示共用 */
-export const PLAN_MODE_RULE = '怎么选模式：消费者粒度、可复用的口径（时间窗口加过滤条件，如「每个消费者近 180 天在京东渠道的消费金额」）优先用 draft_definition 起草指标或标签定义；只有按消费者以外的粒度汇总（如按城市、按天）或一次性的查询才用 draft_query 写工作台 SQL。';
+export const PLAN_MODE_RULE = `怎么选模式：能写成一个指标（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度，如「近 30 天各下单渠道的订单数」「近 30 天每个城市已支付订单金额合计」）的需求，即使带「各渠道 / 每个城市」，也仍是消费者粒度的口径，用 draft_definition 起草指标或标签定义，渠道 / 城市这类维度写进指标的 dimensions；draft_query 写工作台 SQL，只留给三种情形：数消费者人数并按属性分组（如「各地区的消费者人数」）、看源表或血缘、指标 DSL 写不出的一次性查询；小时粒度（如「今天每小时的下单量」）这类 DSL 和工作台都做不到的，用 unsupported 并写明原因。`;
 
 /** validate_plan 的工具说明（附 PLAN_MODE_RULE 与 PLAN_EXAMPLE）：助手工具与计划模式评测（scripts/eval-requirements/score.ts）共用 */
 export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：结构、步骤与选中的目录条目、口径可加性与平台能力。计划只能引用本轮 catalog_search / catalog_expand 返回过的条目或对话里最近一份计划引用过的条目，'
