@@ -818,7 +818,7 @@ describe('模板升级', () => {
     const [task] = await getDb().select().from(tasks).where(and(eq(tasks.tenantId, acme), eq(tasks.kind, 'gold.rfm'), eq(tasks.status, 'queued')));
     expect(task!.params).toMatchObject({ definitionVersion: 2, templateVersion: 2 });
     expect(await (await de.get('/analytics/templates/rfm')).text()).not.toContain('有新的模板版本');
-  });
+  }, 300_000); // 每个用例都跑 publishedIdentitySources（平均 26.8 s，docs/test-plans/test-duration-report.md），加上默认模板的 gold 任务和多次 v1/v2 预览对比，沙箱 8 worker 高负载下超过全局 180 s（#1399）
 
   it('预览页有「下游影响」：RFM 列出服务库表与两个对外接口；查看者点迁移矩阵的一格或输出列的「换了取值」展开样例消费者（两版输出列并排）；churn 没有下游使用', async () => {
     const { acme } = await publishedIdentitySources({ orders: true });
@@ -868,7 +868,7 @@ describe('模板升级', () => {
     expect(churnSampled).toContain('v2 at_risk');
     // 每个人都换了取值：同一行里 v1 与 v2 的 at_risk 相反（是 / 否）
     expect(churnSampled).toMatch(/<td[^>]*>(是|否)<\/td><td[^>]*>(否|是)<\/td>/);
-  });
+  }, 300_000); // 每个用例都跑 publishedIdentitySources（平均 26.8 s，docs/test-plans/test-duration-report.md），加上默认模板的 gold 任务和多次 v1/v2 预览对比，沙箱 8 worker 高负载下超过全局 180 s（#1399）
 
   it('下游影响按 API Key 列出最近 30 个 UTC 日的调用次数（#921）：名字与两个点查合计次数、次数从多到少、次数相同按名字排（拼音）、吊销的标「已吊销」；只列本租户，没有前缀与哈希；30 天内没人调用不出这一小节，churn 仍没有下游使用', async () => {
     const { acme } = await publishedIdentitySources({ orders: true });
@@ -929,7 +929,7 @@ describe('模板升级', () => {
     const churn = await (await viewer.post('/analytics/templates/churn', { intent: 'preview-upgrade', asOf: '2024-10-15' })).text();
     expect(churn).toContain('没有下游使用');
     expect(churn).not.toContain('data-downstream-keys');
-  });
+  }, 300_000); // 前半段和「下游影响」用例一样重（publishedIdentitySources + gold 任务 + v1/v2 对比），沙箱 8 worker 高负载下同样可能超过全局 180 s（#1399）
 });
 
 /** 在湖上按同一口径算出这张快照的汇总（总数、有风险数）与两个口径下按沉默比排序的 consumer_id（表名来自快照登记） */
