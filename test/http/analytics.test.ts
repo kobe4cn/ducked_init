@@ -120,7 +120,7 @@ describe('分析页', () => {
 describe('分析页', () => {
   // 只读用例共用一次 RFM 快照：不改快照、不跑任务、不写库，也不断言条数
   let shared: Awaited<ReturnType<typeof sharedSnapshot>>;
-  beforeAll(async () => { shared = await sharedSnapshot(); });
+  beforeAll(async () => { shared = await sharedSnapshot(); }, 180_000); // 共用的夹具要跑一次 publishedIdentitySources，超过默认 hookTimeout
 
   it('查看者在分析页看到本租户的快照，打开看各人群人数与金额、分页的消费者明细，页面上没有明文', async () => {
     const { snapshot, browser } = shared;
@@ -1281,7 +1281,7 @@ async function publishedMetricAndTagSnapshots() {
 describe('指标与标签快照详情', () => {
   // 只读用例共用一次夹具：发布一个带维度的指标与一个标签并跑完，不逐用例重造（#816）
   let shared: Awaited<ReturnType<typeof publishedMetricAndTagSnapshots>>;
-  beforeAll(async () => { shared = await publishedMetricAndTagSnapshots(); });
+  beforeAll(async () => { shared = await publishedMetricAndTagSnapshots(); }, 180_000); // 共用的夹具要跑一次 publishedIdentitySources，超过默认 hookTimeout
 
   it('查看者从定义页「快照」区的统计日打开指标快照：页头有类型、键、版本、统计日与来源，明细按行分页列出全部列，页面没有明文也没有取值汇总', async () => {
     const { metric, browser } = shared;
