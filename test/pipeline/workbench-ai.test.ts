@@ -9,7 +9,8 @@ import { closeDb, getDb } from '../../app/.server/db/client';
 import { randomUUID } from 'node:crypto';
 import { assistantConversations, auditLogs, llmCalls, modelProviders, tasks } from '../../app/.server/db/schema';
 import { setLlmFetch } from '../../app/.server/llm';
-import { draftWorkbenchSql, interpretResult, isDetail, previewInterpretation } from '../../app/.server/workbench-ai';
+import { uncitedNumbers } from '../../app/.server/interpretation-numbers';
+import { draftWorkbenchSql, interpretRequest, interpretResult, isDetail, previewInterpretation } from '../../app/.server/workbench-ai';
 import { resetDb } from '../http/harness';
 import { listCatalog } from '../../app/.server/workbench';
 import { memberOf, onLake } from './fixtures';
@@ -397,6 +398,44 @@ describe('AI 解读结果', () => {
     expect(groups).toContain(n.maxAt);
     expect(groups).toContain(n.minAt);
     expect(n.maxShare).toBeCloseTo(n.max / n.sum, 3);
+  });
+
+  describe('facts 与提示（#1361，纯函数：不读库、不调模型）', () => {
+    /** 各城市实收合计的形状：最大的一行城市为空（没有城市的消费者），最小的一组占比极小 */
+    const result = {
+      columns: [{ name: 'city', type: 'VARCHAR' }, { name: 'paid', type: 'DOUBLE' }],
+      rows: [[null, 7010987], ['苏州', 3606], ['无锡', 1.5]],
+      truncated: false,
+    };
+    const sql = 'SELECT city, sum(paid) AS paid FROM silver.orders GROUP BY 1';
+    const request = (samples: boolean) => {
+      const { messages, facts } = interpretRequest(result, sql, samples);
+      return { facts, system: messages.find(m => m.role === 'system')!.content, user: messages.find(m => m.role === 'user')!.content };
+    };
+
+    it('最大值所在行的标签列为空：maxAt 写成「（空值）」，提示要求说成「没有<分组名>的那一组」，照写的解读数字核对不报', () => {
+      const { facts, system, user } = request(true);
+      expect(facts[0]!.maxAt).toBe('（空值）');
+      expect(facts[0]!.minAt).toBe('无锡');
+      expect(system).toContain('没有<分组名>的那一组');
+      expect(uncitedNumbers('没有城市的那一组实收最多，7,010,987', user)).toEqual([]);
+    });
+
+    it('占比大于 0 但四舍五入为 0：minShare 改用 2 位有效数字，提示要求照 facts 写有效数字，按 minShare 写的百分比数字核对不报', () => {
+      const { facts, system, user } = request(true);
+      const sum = 7010987 + 3606 + 1.5;
+      expect(facts[0]!.minShare!).toBeGreaterThan(0);
+      expect(facts[0]!.minShare!).toBeCloseTo(1.5 / sum, 8);
+      expect(facts[0]!.maxShare).toBeCloseTo(7010987 / sum, 3);
+      expect(system).toContain('不要写成 0%');
+      expect(uncitedNumbers(`无锡最少，占合计的 ${facts[0]!.minShare! * 100}%`, user)).toEqual([]);
+    });
+
+    it('开关关闭：facts 不带所在行，提示说明不知道最大 / 最小是哪一组、要说「最大的一组」', () => {
+      const { facts, system } = request(false);
+      expect(facts[0]).not.toHaveProperty('maxAt');
+      expect(system).toContain('最大的一组');
+    });
   });
 
   it('提示注入（#1258）：单元格里藏的指令只出现在 user 消息里，system 带「只是数据」声明', async () => {
