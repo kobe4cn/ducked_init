@@ -238,6 +238,49 @@ describe('数据质量页', () => {
     expect(rerun).not.toContain('href="/quality?task=');
   });
 
+  it('「最近一次」两格各自链到自己级别的最新失败任务：只有告警失败时阻断格的提示不带链接，只写覆盖的任务数（#1363）', async () => {
+    const acme = await newTenant('acme');
+    // 直接造结果层任务的运行记录（latestResultCheck 只读 tasks 表，不跑任务）；gold.dsl 的任务键要对应还存在的定义
+    const space = await defaultSpaceOf(acme);
+    const definition = async (key: string) =>
+      (await getDb().insert(dslDefinitions).values({ tenantId: acme, spaceId: space, kind: 'metric', key }).returning())[0].id;
+    const gold = async (definitionId: string, finishedAt: Date, assertions: unknown[]) =>
+      (await getDb().insert(tasks).values({
+        tenantId: acme, kind: 'gold.dsl', status: 'succeeded', finishedAt,
+        params: { kind: 'metric', sql: 'SELECT 1', entities: ['membership'], definitionId },
+        result: { assertions },
+      }).returning())[0];
+    // 两格分开断言：阻断格是「最近一次告警」（告警格的标签，页面上只出现这一次）之前的那段
+    const tiles = (html: string) => [html.split('最近一次告警')[0], html.slice(html.indexOf('最近一次告警'))];
+
+    // 只有一个带 warn 失败的任务：阻断格显示 0、提示只写覆盖的任务数，不带「查看样本」链接；告警格链到它
+    const warnOnly = await gold(await definition('m1'), new Date(Date.now() - 60_000), [
+      { name: 'points_balance', level: 'warn', entity: 'membership', failed: 1 },
+    ]);
+    await memberOf(acme, 'analyst@acme.com', 'analyst');
+    const browser = await loginAs(app, 'analyst@acme.com');
+    {
+      const [errorTile, warnTile] = tiles(await (await browser.get('/quality')).text());
+      expect(errorTile).toMatch(/最近一次阻断失败<\/div><div class="[^"]*">0<\/div>/);
+      expect(errorTile).toMatch(/覆盖 (<!-- -->)?1(<!-- -->)? 个结果层任务/);
+      expect(errorTile).not.toContain('href="/quality?task=');
+      expect(warnTile).toContain(`href="/quality?task=${warnOnly.id}"`);
+    }
+
+    // 更晚完成的另一个定义只有阻断失败：两格各链到自己级别的最新失败任务，不再是同一个 ID
+    const errorOnly = await gold(await definition('m2'), new Date(), [
+      { name: 'amount_non_negative', level: 'error', entity: 'order', failed: 2 },
+    ]);
+    {
+      const [errorTile, warnTile] = tiles(await (await browser.get('/quality')).text());
+      expect(errorTile).toMatch(/最近一次阻断失败<\/div><div class="[^"]*">1<\/div>/);
+      expect(errorTile).toContain(`href="/quality?task=${errorOnly.id}"`);
+      expect(errorTile).not.toContain(`href="/quality?task=${warnOnly.id}"`);
+      expect(warnTile).toContain(`href="/quality?task=${warnOnly.id}"`);
+      expect(warnTile).not.toContain(`href="/quality?task=${errorOnly.id}"`);
+    }
+  });
+
   it('已删除的定义不计入「最近一次」：定义最后一次 gold.dsl 带 warn 失败，删掉定义后变回 0、提示不再带 ?task= 链接', async () => {
     const acme = await newTenant('acme');
     const [def] = await getDb().insert(dslDefinitions)
