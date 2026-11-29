@@ -1,5 +1,6 @@
 // 映射空跑的流水线接缝：同步到原始层 → 保存映射草稿 → dryRunMapping 在只读挂载的数据湖上转换原始层样本 → 返回的样例行与基础断言；
 // 空跑不写标准层，也不记合并日志 silver._merges
+import { DuckDBTimestampTZValue } from '@duckdb/node-api';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb } from '../../app/.server/db/client';
 import { lakeRow, lakeSpecOf } from '../../app/.server/lake';
@@ -147,6 +148,23 @@ describe('映射空跑', () => {
     expect(result.sampled).toBe(3);
     expect(result.assertions).toMatchObject({ keyNulls: 0, keyDuplicates: 1 });
     expect(result.assertions.unknownValues).toEqual([{ column: 'status', values: [{ value: '已退款', rows: 1 }], distinct: 1, rows: 1, fallback: true }]);
+  });
+
+  it('样例行的时间戳一律按 UTC 序列化，与进程本地时区无关', async () => {
+    const { author, id } = await syncedSource();
+    const log = await createMapping(author, id, ORDER_LOG_MAPPING);
+    // @duckdb/node-api 在模块加载时按进程本地时区算好 TIMESTAMPTZ 的字符串化偏移（静态字段），连接上 SET TimeZone 改不到它。
+    // 这里把偏移设成 +13（Auckland）模拟本机不在 UTC 的机器；openTenantLake 里会把它固定回 0
+    const previous = DuckDBTimestampTZValue.timezoneOffsetInMinutes;
+    DuckDBTimestampTZValue.timezoneOffsetInMinutes = 780;
+    try {
+      const result = await dryRunMapping(author, log.id, 1);
+      expect(result.rows.map(r => r.updated_at).sort()).toEqual([
+        '2024-06-01 10:00:00+00', '2024-06-02 10:00:00+00', '2024-06-03 10:00:00+00',
+      ]);
+    } finally {
+      DuckDBTimestampTZValue.timezoneOffsetInMinutes = previous;
+    }
   });
 
   it('映射里的自定义断言逐条给出样例里的不合格行数，结果不带取值与 min / max / values', async () => {

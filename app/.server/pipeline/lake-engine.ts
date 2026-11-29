@@ -5,7 +5,7 @@ import { copyFile, mkdir, rename, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
-import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
+import { DuckDBInstance, DuckDBTimestampTZValue, type DuckDBConnection } from '@duckdb/node-api';
 import { putObject } from '../s3-client';
 import { attachSource, listTables, lockConfiguration, type MongoAccess, type SourceSpec, type SourceTable } from './source-engine';
 
@@ -130,6 +130,10 @@ export async function openTenantLake(
     }
     // 源端不带时区的时间一律按 UTC 解读，不随工作进程所在机器的时区变化；GLOBAL 让之后 connect() 开的连接同样按 UTC
     await con.run(`USE lake; SET GLOBAL TimeZone = 'UTC'`);
+    // JS 端把 TIMESTAMPTZ 字符串化（getRowObjectsJson）用的偏移是这个静态字段，模块加载时按进程本地时区算好就不再变，
+    // 与连接的 TimeZone 无关：固定成 0（UTC），不然空跑样例行、lake-sql 的输出会随机器时区漂移（#1367）。
+    // 写在函数体里而不是模块顶层：测试把它设成非 UTC 后，下一次 openTenantLake 能改回来
+    DuckDBTimestampTZValue.timezoneOffsetInMinutes = 0;
     const attached = source ? await attachSource(con, source) : { allowed: [], mongo: undefined };
     await lockConfiguration(con, [spec.dataPath, spill, ...attached.allowed]);
     const connect = async () => {
