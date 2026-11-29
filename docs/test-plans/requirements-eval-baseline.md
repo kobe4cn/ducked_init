@@ -127,3 +127,7 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 - `item-revenue-30d` 的期望不带订单状态过滤，而本租户的营收口径带，模型每次都加。#367 起期望加上过滤。
 - `fields` 项也收过滤条件的字段，一处过滤偏差扣两项。#367 起只由 `filter` 项评。
 - `pv-7d-alias` 漏过滤（检索问题，未修）。#1370 起评测起草目录带别名，复跑见 #1385。
+
+## 待复跑（#1394）
+
+- #1394 在 `PLAN_MODE_RULE` 加了「口径有歧义用 clarify、口径完全一致才 reuse_result」，起因是 #1383 复跑 qwen4-max 的 `aov-ambiguous` 选了 reuse_result（clarify 类 100% → 88.9%）；下次要人用 `LLM_MODEL=qwen4-max pnpm eval:requirements` 复跑 1 次，看计划模式 clarify 行。
