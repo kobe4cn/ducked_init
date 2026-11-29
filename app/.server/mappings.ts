@@ -547,7 +547,8 @@ export class GenerationMismatchError extends MappingError {}
 /**
  * 保存从生成草稿开始改过的映射时（ADR-0003、ADR-0035）：核对生成记录属于本租户、源表与实体和映射一致（不符抛 400，整个保存回滚），
  * 回填它的 mapping_id；用同样的登记求生成稿的计划，与保存的计划有差异时记审计 mapping.generation_edited。
- * 只记字段名、改了哪些属性与去重键等是否改了，不记 YAML、表达式与字典取值。生成稿已过不了校验时（例如源表结构变了）按全部重写记
+ * 只记字段名、改了哪些属性与去重键等是否改了，不记 YAML、表达式与字典取值（差异里带的 expr / dictionary / otherwise 明细要在这里剥掉，
+ * 直接把 diff.changed 放进审计就会把取值泄进去）。生成稿已过不了校验时（例如源表结构变了）按全部重写记
  */
 async function recordGenerationEdit(
   tx: Tx, actor: CurrentMember, generationId: string,
@@ -573,7 +574,7 @@ async function recordGenerationEdit(
     detail: {
       generationId, origin: generation.origin, mappingId: mapping.id, version: saved.version,
       source: source.name, table: mapping.tableName, entity: mapping.entity, generationValid: checked.ok,
-      added: diff.added, removed: diff.removed, changed: diff.changed,
+      added: diff.added, removed: diff.removed, changed: diff.changed.map(({ name, fields }) => ({ name, fields })),
       key: !!diff.key, latest: !!diff.latest, identity: !!diff.identity, keySpace: !!diff.keySpace, survivorship: !!diff.survivorship, where: !!diff.where,
       assertions: diff.assertions,
     },

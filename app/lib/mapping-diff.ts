@@ -1,8 +1,9 @@
 // app/lib/mapping-diff.ts —— 映射两个版本合并计划的结构化差异（发布前审阅草稿用）：列的新增、删除与改动，去重键、取最新字段、身份打通匹配字段、键空间、属性取舍名次、行过滤的变化，自定义断言的增删改。
-// 只比用户写的部分：标准枚举（enum）来自标准模型，不算改动；值字典按内容比较，不看键的顺序。
+// 只比用户写的部分：标准枚举（enum）来自标准模型，不算改动；值字典按内容比较，不看键的顺序，差异带每条取值的增删改明细。
 // 自定义断言按断言名（custom:<字段>:<检查>）对齐，结果只有断言名，不带 values / min / max
 import type { CustomAssertion } from '~/.server/pipeline/custom-assertions';
 import type { MergePlan, PlanColumn } from '~/.server/pipeline/mapping-spec';
+import { cmp } from './compare';
 
 /** 列上可能改动的属性 */
 export type ColumnField = 'type' | 'expr' | 'dictionary' | 'otherwise' | 'sensitive' | 'keySpace' | 'customerSource';
@@ -10,13 +11,26 @@ export type ColumnField = 'type' | 'expr' | 'dictionary' | 'otherwise' | 'sensit
 /** 一项配置前后的值，没变化时整项为 null */
 export type Change<T> = { from: T; to: T } | null;
 
+/** 值字典差异的明细：added / removed 是 [源值, 目标值]，changed 是同一个源值的目标值变化 */
+export type DictionaryDelta = { added: [string, string][]; removed: [string, string][]; changed: { key: string; from: string; to: string }[] };
+
+/** 一列的改动：改了哪些属性，以及值字典、兜底、表达式的取值明细（只在对应属性改了时给） */
+export type ColumnChange = {
+  name: string;
+  fields: ColumnField[];
+  dictionary?: DictionaryDelta;
+  /** otherwise 的前后值：undefined 没设兜底，null 兜底写成空，两者含义不同 */
+  otherwise?: { from: string | null | undefined; to: string | null | undefined };
+  expr?: Change<string>;
+};
+
 export type PlanDiff =
   | { first: true }
   | {
     first: false;
     added: string[];
     removed: string[];
-    changed: { name: string; fields: ColumnField[] }[];
+    changed: ColumnChange[];
     key: Change<string[]>;
     latest: Change<string | null>;
     identity: Change<string[] | null>;
@@ -35,6 +49,19 @@ export type PlanDiff =
 const sameDictionary = (a: Record<string, string> | undefined, b: Record<string, string> | undefined) => {
   const ka = Object.keys(a ?? {});
   return ka.length === Object.keys(b ?? {}).length && ka.every(k => b?.[k] === a?.[k]);
+};
+
+/** 值字典的增删改明细：两边都按没有字典时为空算，结果按源值排序（sameDictionary 为假时至少有一条） */
+const dictionaryDelta = (a: Record<string, string> | undefined, b: Record<string, string> | undefined): DictionaryDelta => {
+  const before = a ?? {};
+  const after = b ?? {};
+  const out: DictionaryDelta = { added: [], removed: [], changed: [] };
+  for (const key of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort(cmp)) {
+    if (!(key in before)) out.added.push([key, after[key]!]);
+    else if (!(key in after)) out.removed.push([key, before[key]!]);
+    else if (before[key] !== after[key]) out.changed.push({ key, from: before[key]!, to: after[key]! });
+  }
+  return out;
 };
 
 const sameList = (a: readonly string[] | null, b: readonly string[] | null) =>
@@ -79,8 +106,15 @@ export function diffPlans(prev: MergePlan | null, next: MergePlan): PlanDiff {
   const removed = prev.columns.filter(c => !after.has(c.name)).map(c => c.name);
   const changed = next.columns.flatMap(c => {
     const old = before.get(c.name);
-    const fields = old ? columnChanges(old, c) : [];
-    return fields.length ? [{ name: c.name, fields }] : [];
+    if (!old) return [];
+    const fields = columnChanges(old, c);
+    if (!fields.length) return [];
+    return [{
+      name: c.name, fields,
+      ...(fields.includes('dictionary') ? { dictionary: dictionaryDelta(old.dictionary, c.dictionary) } : {}),
+      ...(fields.includes('otherwise') ? { otherwise: { from: old.otherwise, to: c.otherwise } } : {}),
+      ...(fields.includes('expr') ? { expr: { from: old.expr, to: c.expr } } : {}),
+    }];
   });
   const change = <T extends readonly string[] | string | number | null>(from: T, to: T, same: (a: T, b: T) => boolean): Change<T> => (same(from, to) ? null : { from, to });
   const key = change(prev.key, next.key, sameList);
