@@ -5,7 +5,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Tx } from '../../app/.server/audit';
 import { closeDb, getDb, type Db } from '../../app/.server/db/client';
-import { auditLogs, sourceViews, sourceViewVersions } from '../../app/.server/db/schema';
+import { auditLogs, catalogVersions, sourceViews, sourceViewVersions } from '../../app/.server/db/schema';
 import { discard, publish, PublishError, saveDraft } from '../../app/.server/publishing';
 import { syncSource } from '../../app/.server/source-sync';
 import {
@@ -64,6 +64,29 @@ describe('可发布项的发布流程', () => {
     expect(view.draft).toBeNull();
     expect(view.versions.map(v => v.version)).toEqual([1]);
     expect((await listSourceViews(author, id)).views).toEqual([{ id: viewId, name: 'customer_orders', published: 1, draft: null }]);
+  });
+
+  it('同一版草稿保存两次记两条 *.drafted，第二条 detail 带 updated: true，也不新增目录版本', async () => {
+    const { author, reviewer, id } = await syncedSource();
+    const viewId = await createSourceView(author, id, { name: 'customer_orders', sql: CUSTOMER_ORDERS });
+    const ctx = await sourceViewCtx(reviewer, id, viewId);
+    await publish(sourceViewAdapter, reviewer, ctx, 1);
+    const catalogCount = async () => (await getDb().select({ n: sql<number>`count(*)::int` }).from(catalogVersions)
+      .where(eq(catalogVersions.tenantId, ctx.tenantId)))[0].n;
+    const before = await catalogCount();
+    // 第一次保存新建 v2 草稿，第二次改的还是这一版
+    expect(await saveDraft(sourceViewAdapter, reviewer, ctx, CITY_ONLY)).toBe(2);
+    expect(await saveDraft(sourceViewAdapter, author, ctx, CITY_NOT_NULL)).toBe(2);
+    const drafts = await getDb().select().from(auditLogs).where(and(
+      eq(auditLogs.tenantId, ctx.tenantId),
+      eq(auditLogs.action, 'source_view.drafted'),
+      eq(auditLogs.targetId, ctx.parentId),
+      sql`${auditLogs.detail}->>'version' = '2'`,
+    )).orderBy(auditLogs.createdAt);
+    expect(drafts).toHaveLength(2);
+    expect(drafts.map(d => d.detail.updated)).toEqual([undefined, true]);
+    expect(drafts.map(d => d.actorEmail)).toEqual(['de2@acme.com', 'de@acme.com']);
+    expect(await catalogCount()).toBe(before);
   });
 
   it('草稿与当前生效已发布版内容相同：页面数据标出与 v1 相同、发布被拒并提示丢弃；已发布版没有输出列（早于 #96）时视为不同', async () => {

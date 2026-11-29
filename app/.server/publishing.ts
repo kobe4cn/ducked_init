@@ -167,8 +167,8 @@ const inTx = <T>(tenantId: string, tx: Tx | undefined, run: (tx: Tx) => Promise<
 
 /**
  * 保存草稿：事务外检查（适配器的 checkSave，可以访问 DuckDB 或数据湖）→ 开事务 →（锁租户行）→ 保存的事务内检查 → 锁父行 →
- * 锁内检查（适配器的 saveLocked，有它时结果取代 checkSave 的）→ 最新一版是草稿时改它（记下又一位作者与最后保存的人），
- * 否则在最新版本之上新建一版草稿（已发布的版本不变）并记 *.drafted 审计。返回草稿的版本号
+ * 锁内检查（适配器的 saveLocked，有它时结果取代 checkSave 的）→ 最新一版是草稿时改它（记下又一位作者与最后保存的人）并记 *.drafted 审计
+ * （detail 带 updated: true），否则在最新版本之上新建一版草稿（已发布的版本不变）并记 *.drafted 审计。返回草稿的版本号
  */
 export async function saveDraft<Ctx, Input, Inside, After>(
   adapter: PublishableAdapter<Ctx, Input, Inside, After>, actor: CurrentMember, ctx: Ctx, input: Input, tx?: Tx,
@@ -186,6 +186,14 @@ export async function saveDraft<Ctx, Input, Inside, After>(
       await tx.update(adapter.versions)
         .set({ ...columns, authors: withAuthor(latest.authors, actor.email), lastEditor: actor.email, updatedAt: new Date() })
         .where(eq(id, latest.id));
+      await recordAudit(tx, {
+        tenantId: actor.tenant.id,
+        actor,
+        action: adapter.audit.drafted.action,
+        targetType: adapter.audit.targetType,
+        targetId: parentId,
+        detail: { ...adapter.audit.drafted.detail(ctx, columns, latest.version), updated: true },
+      });
       return latest.version;
     }
     const version = (latest?.version ?? 0) + 1;
