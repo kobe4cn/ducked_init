@@ -1,6 +1,7 @@
 // scripts/eval-mapping/score.ts —— 映射评测的跑分（ADR-0035）：对一个黄金样例走与产品相同的规则草稿、表上下文（不带样本）、提示词（带固定目录，ADR-0041）
 // 与模型输出转 YAML，并与产品同样部分采用（adoptModelDraft），再拿实际采用的映射与期望映射的合并计划逐字段比较。比较前先归一化表达式（#1371）：
-// 归一化后相同的列不算改、表达式换成期望的再交给 diffPlans，只在评测里这么做，产品的发布审查仍按原文比。不读库、不写调用日志（用 callModel 而不是 chatJson）。
+// 归一化后相同的列不算改、表达式换成期望的再交给 diffPlans，只在评测里这么做，产品的发布审查仍按原文比；#1395 起两边带类型上下文，与目标同型的转换函数视同裸列名。
+// 不读库、不写调用日志（用 callModel 而不是 chatJson）。
 // 自定义实体样例与产品一样不调模型（#1268）：按规则草稿打分，结果带 rules: true
 import { parseDocument } from 'yaml';
 import { entityOf } from '../../app/lib/canonical-model';
@@ -11,7 +12,7 @@ import { draftCustomMapping, draftMapping } from '../../app/.server/pipeline/map
 import { checkMapping, type MappingIssue, type MappingSpec, type MergePlan, type PlanColumn } from '../../app/.server/pipeline/mapping-spec';
 import { adoptModelDraft, MODEL_DRAFT_SCHEMA, modelDraftMessages, type ModelDraft } from '../../app/.server/pipeline/model-draft';
 import { CATALOG, type GoldenCase } from './golden';
-import { normalizeExpr } from './normalize';
+import { normalizeExpr, type ExprTypes } from './normalize';
 
 /** 失败在哪一步：模型调用（含输出不合 Schema）或映射校验 */
 export type FailStage = 'model' | 'mapping';
@@ -92,12 +93,14 @@ function withoutExtensions(text: string) {
   return doc.toString({ nullStr: 'null', lineWidth: 0 });
 }
 
-/** 实际计划里与期望同名、归一化后表达式相同的列换成期望表达式：等价写法（大小写、空白、多余括号，#1371）不算改动 */
-function normalizePlan(want: MergePlan, got: MergePlan): MergePlan {
+/** 实际计划里与期望同名、归一化后表达式相同的列换成期望表达式：等价写法（大小写、空白、多余括号，#1371）不算改动；
+ * 两边都带类型上下文（#1395），与目标同型的转换函数（string(x) 等）视同裸列名，期望与实际对称处理 */
+function normalizePlan(want: MergePlan, got: MergePlan, columnType: ExprTypes['columnType']): MergePlan {
   const byName = new Map(want.columns.map(c => [c.name, c]));
   return { ...got, columns: got.columns.map(c => {
     const w = byName.get(c.name);
-    return w && normalizeExpr(w.expr) === normalizeExpr(c.expr) ? { ...c, expr: w.expr } : c;
+    const types = w && { target: w.type, columnType };
+    return types && normalizeExpr(w.expr, types) === normalizeExpr(c.expr, types) ? { ...c, expr: w.expr } : c;
   }) };
 }
 
@@ -125,6 +128,9 @@ function fieldResults(want: MergePlan, got: MergePlan, diff: PlanDiff): FieldRes
  */
 export async function runCase(c: GoldenCase, provider: LlmProvider): Promise<CaseResult> {
   const columns = () => c.profile.columns.map(({ name, type }) => ({ name, type }));
+  /** 源列名 → 类型，比较表达式时判转换函数是否与目标同型（#1395） */
+  const colTypes = new Map(c.profile.columns.map(({ name, type }) => [name, type]));
+  const columnType = (name: string) => colTypes.get(name);
   const reg = c.registration;
   const customEntities = reg && new Map([[reg.name, reg]]);
   // 标准实体去掉 extensions 再校验与算分：规则草稿里的扩展字段期望映射没有
@@ -144,7 +150,7 @@ export async function runCase(c: GoldenCase, provider: LlmProvider): Promise<Cas
     ({ ...base, ...failedScore(want.spec, want.plan), failed: { stage, message, ...(issues && { issues: issues.length, problems: redactIssues(issues) }) } });
   /** 成功样例：等价写法不算改动，另拼出逐字段结果（#1371） */
   const scoreCase = (got: MergePlan): Score & { fields: FieldResult[] } => {
-    const diff = diffPlans(want.plan, normalizePlan(want.plan, got));
+    const diff = diffPlans(want.plan, normalizePlan(want.plan, got, columnType));
     return { ...scoreDiff(want.plan, diff), fields: fieldResults(want.plan, got, diff) };
   };
 

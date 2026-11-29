@@ -1,7 +1,12 @@
 // scripts/eval-mapping/normalize.ts —— 评测比较表达式前的归一化（#1371）：CAST(x AS T) / x::T 先改写成白名单函数（string(x) 等，ADR-0015），再解析加编译，
 // 空白、多余括号、函数名大小写、引号列名都由解析器抹掉；解析不了（不在白名单语言里）就退回压缩空白、去掉最外层括号后的写法。
-// 列名区分大小写，不转小写；对文本列多包一层 string(x) 和裸列名不算相同。只在评测里用：产品的发布审查仍按原文比（app/lib/mapping-diff.ts 不动）
-import { compileExpression, parseExpression } from '../../app/lib/mapping-expr';
+// 列名区分大小写，不转小写。带类型上下文（#1395）时，与目标字段同型的转换函数（string(x) 等）视同裸列名：源列大类与目标一致（integer→decimal 放行）才剥，
+// 类型不一致（如 VARCHAR 列转 decimal）仍按不等计分。只在评测里用：产品的发布审查仍按原文比（app/lib/mapping-diff.ts 不动）
+import type { FieldType } from '../../app/lib/canonical-model';
+import { compileExpression, FUNCTIONS, kindOf, KIND_FIELD_TYPES, parseExpression, type Expr } from '../../app/lib/mapping-expr';
+
+/** 比较表达式时的类型上下文（#1395）：target 是目标字段类型，columnType 按列名查源列类型 */
+export interface ExprTypes { target: FieldType; columnType(name: string): string | undefined }
 
 /** SQL 类型名（小写）→ 表达式语言里的转换函数；不在这里的类型改写不动，留给解析报错后退回原文 */
 const TYPE_FN: Record<string, string> = {
@@ -9,7 +14,11 @@ const TYPE_FN: Record<string, string> = {
   bigint: 'integer', integer: 'integer', int: 'integer',
   double: 'decimal', decimal: 'decimal', numeric: 'decimal',
   boolean: 'boolean', bool: 'boolean',
+  timestamptz: 'timestamp', timestamp: 'timestamp', datetime: 'timestamp', date: 'date',
 };
+
+/** 类型转换函数（TYPE_FN 的值域）：只有这层函数在源列与目标同型时视同裸列名，lower / round 这类会改值的函数不剥 */
+const CONVERSIONS = new Set(Object.values(TYPE_FN));
 
 /** 单引号字符串（'' 转义）闭引号的下标；没有结束就到串尾 */
 function endQuote(src: string, start: number): number {
@@ -135,11 +144,28 @@ function squeeze(src: string): string {
   return t;
 }
 
-/** 归一化一个映射表达式，只用来比较是否等价 */
-export function normalizeExpr(src: string): string {
+/**
+ * 与目标同型的转换函数视同裸列名（#1395）：顶层是单参数的类型转换、参数是裸列，且函数返回类型等于目标字段类型、
+ * 源列大类映射到的字段类型与目标一致（integer→decimal 放行）时，返回列名；其余情况返回 null（照旧归一化）。
+ * 源列类型认不出（kindOf 是 other）时不剥；带格式的 date(x, '格式') 这类两个参数的写法也不剥
+ */
+function unwrapConversion(expr: Expr, types: ExprTypes): string | null {
+  if (expr.kind !== 'call' || expr.args.length !== 1 || expr.args[0].kind !== 'column') return null;
+  const { fn } = expr;
+  const column = expr.args[0];
+  const type = types.columnType(column.name);
+  if (!type || !CONVERSIONS.has(fn) || FUNCTIONS[fn].returns !== types.target) return null;
+  const kind = kindOf(type);
+  return kind !== 'other' && (KIND_FIELD_TYPES[kind] === types.target || (kind === 'int' && types.target === 'decimal')) ? column.name : null;
+}
+
+/** 归一化一个映射表达式，只用来比较是否等价；types（#1395）带上时与目标同型的转换函数视同裸列名，不带时行为与原来一模一样 */
+export function normalizeExpr(src: string, types?: ExprTypes): string {
   const rewritten = rewriteSqlCasts(src);
   try {
-    return compileExpression(parseExpression(rewritten), 't');
+    const expr = parseExpression(rewritten);
+    const bare = types ? unwrapConversion(expr, types) : null;
+    return compileExpression(bare === null ? expr : { kind: 'column', name: bare, offset: expr.offset }, 't');
   } catch {
     return squeeze(rewritten);
   }
