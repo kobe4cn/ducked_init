@@ -42,10 +42,10 @@ const metricOutputLines = (source: string) => [
   '解析说明：',
   `- items 逐项说明 spec 的每个部分是怎么从${source}来的：path 用它在 spec 里的位置（如 measure.field、filter.0、window），reason 一句话。`,
   `- ${source}里认不出的词照原话进 unknowns（如目录里没有的字段、对应不上的说法），不要猜。`,
-  '- 「或」只在同一字段的不同取值时改写成一个 in 过滤（value 是列表）；跨字段的「或」表达不了，整句原话进 unsupported，不写进 spec。',
-  '- 时间只认「近 N 天」，写成 window；「上个月」「今年」等其他时间说法整句原话进 unsupported，不写进 spec；按小时 / 天 / 月分组、取峰值的说法也整句原话进 unsupported。',
-  '- 「分母为 0 时算 0」整句原话进 unsupported：编译用 NULLIF，分母为 0 时结果是空，不是 0。',
-  `- ${source}支撑不了的写法不要写进 spec；unsupported 里的说法一律不进 spec。`,
+  '- 「或」只在同一字段的不同取值时改写成一个 in 过滤（value 是列表）；跨字段的「或」表达不了，原话加一句原因进 unsupported，不写进 spec。',
+  '- 时间只认「近 N 天」，写成 window；「上个月」「今年」等其他时间说法原话加一句原因进 unsupported，不写进 spec；按小时 / 天 / 月分组、取峰值的说法也原话加原因进 unsupported（DSL 只能算到消费者 / 基础实体粒度，没有时间分桶，不支持按小时 / 天 / 月分组或取峰值）。',
+  '- 「分母为 0 时算 0」原话加一句原因进 unsupported：编译用 NULLIF，分母为 0 时结果是空，不是 0。',
+  `- ${source}支撑不了的写法不要写进 spec；unsupported 里的说法一律不进 spec，每条写成「原话：做不到的原因和需要补充什么」。`,
   '- 整条需求都做不到时 spec 给空对象 {}，原因写进 unsupported。',
 ];
 

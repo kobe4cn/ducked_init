@@ -191,6 +191,30 @@ describe('用模型生成指标定义草稿', () => {
     expect(JSON.stringify(audit!.detail)).not.toContain('流失');
   });
 
+  it('整条做不到的 unsupported 按提示词约定每条写「原话：原因」：422 报错含原因；提示词写明写法，审计仍只记条数、不含原因与需求原文', async () => {
+    const acme = await newTenant('acme');
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json({
+      spec: {},
+      items: [],
+      unknowns: [],
+      unsupported: ['按小时的峰值：DSL 只能算到消费者粒度，不支持按小时分组取峰值'],
+    }, USAGE));
+
+    const e = await failure(modelDraftForDefinition(analyst, 'metric', '按小时的峰值'));
+    expect(e).toBeInstanceOf(DslError);
+    expect(e.status).toBe(422);
+    expect(e.message).toContain('不支持按小时分组取峰值');
+    // 提示词要求 unsupported 每条写成「原话：做不到的原因和需要补充什么」，时间分桶那条给出要写的原因
+    expect(received[0]!.body.messages[0]!.content).toContain('每条写成「原话：做不到的原因和需要补充什么」');
+    expect(received[0]!.body.messages[0]!.content).toContain('没有时间分桶，不支持按小时 / 天 / 月分组或取峰值');
+    const [audit] = await failures(acme);
+    expect(audit!.detail).toEqual({ kind: 'metric', stage: 'unsupported', reasons: 1 });
+    expect(JSON.stringify(audit!.detail)).not.toContain('峰值');
+    expect(JSON.stringify(audit!.detail)).not.toContain('小时');
+  });
+
   it('模型把「整体做不到」平铺在顶层（没有 spec、顶层没有 base / measure）时同样 422 带原因', async () => {
     const acme = await newTenant('acme');
     const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
