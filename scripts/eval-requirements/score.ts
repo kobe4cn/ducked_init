@@ -1,7 +1,8 @@
 // scripts/eval-requirements/score.ts —— 需求评测的跑分（ADR-0041）：对一个黄金样例走与产品相同的起草消息（definitionDraftMessages，固定目录）、
 // 输出 Schema 与转 YAML，记下转出的定义能否过校验（checkMetric / checkTag），再与期望逐项比较结构。不读库、不写调用日志（用 callModel 而不是 chatJson）。
 // 另有计划模式的评测（#423，ADR-0050）：runPlanCase 让模型对一条需求在五种模式里选一个并给出计划 JSON，validatePlan 解析出 mode，
-// 与 plan-modes.ts 的期望比对。提示里带与助手共用的 validate_plan 说明（含 PLAN_EXAMPLE）与完整 PLAN_SCHEMA，不合格时把同样的校验文本回给模型修正（#1226）
+// 与 plan-modes.ts 的期望比对。提示里带与助手共用的 validate_plan 说明（含 PLAN_EXAMPLE）与完整 PLAN_SCHEMA，不合格时把同样的校验文本回给模型修正（#1226）；
+// system 末尾带与助手同源的 memberLimits(role)（#1405），评测测的才是线上的真实输入
 import { stringify } from 'yaml';
 import { buildCatalog, expand, layeredContext, OVERVIEW_TOKENS, toMarkdown, type Catalog, type CatalogEntry } from '../../app/.server/catalog';
 import { deriveProjection } from '../../app/.server/catalog/projection';
@@ -9,7 +10,7 @@ import { rank } from '../../app/.server/catalog/rank';
 import { AGGREGATE_FNS, PLAN_MODES, PLAN_SCHEMA, semanticHash, validatePlan, type PlanCheck, type PlanMode } from '../../app/.server/catalog/plan';
 import { CLAIM_TYPES } from '../../app/lib/semantic-claims';
 import { callModel, LlmError, schemaErrors, schemaForModel, validatorFor, type LlmMessage, type LlmProvider } from '../../app/.server/llm';
-import { MAX_FIXES } from '../../app/.server/assistant/loop';
+import { MAX_FIXES, memberLimits } from '../../app/.server/assistant/loop';
 import { planCheckText, VALIDATE_PLAN_DESCRIPTION } from '../../app/.server/assistant/tools';
 import { DSL_KINDS, type DslKind } from '../../app/.server/pipeline/dsl';
 import type { MetricSpec, RatioPart } from '../../app/.server/pipeline/dsl/metric-spec';
@@ -276,7 +277,8 @@ const planOk = (check: PlanCheck) => check.status !== 'invalid';
  * 跑一条需求的计划模式：目录按角色取可见的（查看者用 viewerView），selected 只能从 retrieve 的前 20 里选。
  * 对齐产品的 validate_plan：callModel 只要求输出是对象（对应工具的 inputCheck），结构错误交给 validatePlan 逐条报告；
  * 不合格时把 planCheckText 回给模型要一份完整计划，最多 MAX_FIXES 次、合格即停。产品里 validate_plan 不计修正次数，限次数是评测的约定。
- * 修正回合里模型调用失败就停下，按最后一份计划计。mode 取最后一份计划，计划里的问题（版本 / 口径 / 可加性）只影响合格率、不影响模式这一列
+ * 修正回合里模型调用失败就停下，按最后一份计划计。mode 取最后一份计划，计划里的问题（版本 / 口径 / 可加性）只影响合格率、不影响模式这一列。
+ * system 末尾带与助手同源的 memberLimits(role)（#1405）：查看者用例因此和线上一样知道「看不到数据源和源表」，不再把问源表 / 血缘的需求答成 draft_query
  */
 export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promise<PlanCaseResult> {
   const expected = expectedMode(g);
@@ -290,7 +292,7 @@ export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promis
     `# 需求\n\n${g.request}`,
   ].join('\n\n');
   const messages: LlmMessage[] = [
-    { role: 'system', content: PLAN_SYSTEM },
+    { role: 'system', content: [PLAN_SYSTEM, ...memberLimits(g.role)].join('\n') },
     { role: 'user', content: user },
   ];
   const retrieved = new Set(r.top);

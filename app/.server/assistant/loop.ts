@@ -159,9 +159,10 @@ function planSummary(plan: AnalysisPlan): string {
 
 /**
  * 按成员角色给模型的能力说明（#1189，ADR-0005）：成员缺哪项权限就写一句「这位成员…」，
- * 让模型被问到时说明要由有相应权限的成员来做，而不是建议成员去自己进不去的页面；管理员一句都没有
+ * 让模型被问到时说明要由有相应权限的成员来做，而不是建议成员去自己进不去的页面；管理员一句都没有。
+ * 需求评测的计划模式（scripts/eval-requirements/score.ts）也用它，让评测的 system 与线上同源（#1405）
  */
-function memberLimits(role: Role): string[] {
+export function memberLimits(role: Role): string[] {
   return [
     ...(can(role, 'sources:read') ? [] : [`这位成员看不到数据源和源表（${deniedReason('sources:read')}）：被问到数据源、源表或映射时，说明需要有相应权限的成员来做，不要建议成员去数据源或映射页面。`]),
     ...(can(role, 'definitions:draft') ? [] : [`这位成员不能起草指标、标签或映射（${deniedReason('definitions:draft')}）：被要求起草或存草稿时，说明需要有相应权限的成员来做，不要建议成员去指标管理等页面新建或存草稿，也不要调 save_* 工具。`]),
