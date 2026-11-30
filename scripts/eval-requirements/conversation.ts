@@ -59,7 +59,7 @@ async function ensureDb(url: string): Promise<string> {
   return url;
 }
 
-/** 一条定义在本租户的版本状态：没有行是不存在，publishedVersion 是最高已发布版本号（历史版本 keeps published 状态，取 max；
+/** 一条定义在本租户的版本状态：没有行是不存在，publishedVersion 是最高已发布版本号（旧版本发布后仍保留 published 状态，取最大值；
  *  查询没有 ORDER BY，find 会撞上任意一行），draftVersion 是最大版本号（含已发布的）。
  *  seedEvalExtras 与测试用：先查再灌，保证额外种子可重复执行 */
 export async function definitionState(tenantId: string, kind: DslKind, key: string) {
