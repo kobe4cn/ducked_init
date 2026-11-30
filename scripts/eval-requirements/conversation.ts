@@ -122,8 +122,9 @@ export async function seedGoldenCatalog(author: CurrentMember, reviewer: Current
   const notes = await currentNotes(db, tenantId);
   for (const [key, note] of CATALOG_INPUT.notes!) {
     const [entity, field] = key.split('.');
+    if (!entity || !field) throw new Error(`黄金说明的键 ${key} 不是 entity.field 形状`);
     if (notes.get(key) === note) continue;
-    await saveBusinessNote(author, { entity: entity!, field: field!, note });
+    await saveBusinessNote(author, { entity, field, note });
   }
   return skipped;
 }
