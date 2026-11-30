@@ -269,8 +269,8 @@ describe('计划模式评测', () => {
     expect(r2).toMatchObject({ mode: 'reuse_result', expected: 'reuse_result', status: 'valid', correct: true, firstPass: true, fixes: 0 });
   });
 
-  it('期望不是 clarify 的用例判出要追问记错（与对话评测一致，#1464）；模型调用失败 status 为 null', async () => {
-    // gmv-alias 期望 reuse_result，模型选 draft_query：mode 不一致记错；若判出追问同样记错
+  it('期望不是 clarify 的用例 mode 与期望不一致记错（#1464）；模型调用失败 status 为 null', async () => {
+    // gmv-alias 期望 reuse_result，模型选 draft_query：mode 不一致记错
     fakeLlm(setLlmFetch, () => json(plan('draft_query', pick('metric:gross_revenue_30d'))));
     expect(await runPlanCase(PROVIDER, entryNamed('gmv-alias'))).toMatchObject({ mode: 'draft_query', expected: 'reuse_result', status: 'valid', correct: false });
 
