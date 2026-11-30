@@ -225,7 +225,7 @@ export async function runConversationEval(modelsArg = ''): Promise<void> {
     const cases = CONVERSATION_CASES.map(c => {
       const runs = runsByCase.get(c.id) ?? [];
       const passes = countPassed(runs, c);
-      console.log(`${c.id}（期望 ${c.mode}/${c.status}）：${RUNS_PER_MODEL} 次里过了 ${passes} 次`);
+      console.log(`${c.id}（期望 ${c.mode}/${c.status}）：${runs.length} 次里过了 ${passes} 次`);
       return { ...c, runs, passes };
     });
     const outDir = join(import.meta.dirname, 'out');
