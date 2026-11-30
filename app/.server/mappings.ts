@@ -300,7 +300,7 @@ export async function modelDraftFor(
         if (e instanceof MappingError) return e.issues;
         throw e;
       }
-    });
+    }, context);
     if (r.status === 'rejected') return reject(r.issues);
     stopIfAborted();
     if (r.status === 'partial') {

@@ -298,6 +298,28 @@ describe('用模型生成映射草稿', () => {
     expect(await failures(acme)).toHaveLength(0);
   });
 
+  it('模型把主键与外键对调时按源表主键兜底（#1408）：主键改回源表主键、对调的外键退回规则草稿，两项带 dropped，审计记 model_draft_partial（issues 为 0）', async () => {
+    const { acme, author, sourceId } = await tenantWithSource();
+    platformDefault();
+    // order_id 是整型单列主键：规则草稿写 string(order_id)，对调的 customer_id 退回规则草稿的 string(customer_id)
+    fakeLlm(setLlmFetch, () => json({ fields: [
+      ...MODEL_ORDERS.fields.filter(f => f.field !== 'order_id' && f.field !== 'customer_id'),
+      { field: 'order_id', expr: 'string(customer_id)', confidence: 0.9, reason: '像主键' },
+      { field: 'customer_id', expr: 'string(order_id)', confidence: 0.8, reason: '像外键' },
+    ] }, USAGE));
+
+    const result = await modelDraftFor(author, sourceId, 'orders', 'order');
+    expect(result.origin).toBe('model');
+    const spec = parse(result.yaml);
+    expect(spec.fields).toMatchObject({ order_id: 'string(order_id)', customer_id: 'string(customer_id)', amount: 'amount' });
+    expect(result.items.find(i => i.path === 'fields.order_id')!.dropped).toBe('主键应映射源表主键 order_id，模型映射的是 customer_id，已改回');
+    expect(result.items.find(i => i.path === 'fields.customer_id')!.dropped).toBe('映射了源表主键 order_id，主键已改回，退回规则草稿');
+
+    const [audit] = await partials(acme);
+    expect(audit.detail).toEqual({ sourceId, source: '门店1', table: 'orders', entity: 'order', dropped: ['fields.order_id', 'fields.customer_id'], issues: 0 });
+    expect(await failures(acme)).toHaveLength(0);
+  });
+
   it('个别项不过校验时去掉这些项、采用其余内容：items 里该项带 dropped，审计记 model_draft_partial（只记位置与问题数）', async () => {
     const { acme, author, sourceId } = await tenantWithSource();
     platformDefault();

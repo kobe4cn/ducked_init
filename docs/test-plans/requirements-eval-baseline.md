@@ -138,6 +138,12 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 
 - 待复跑（#1396）：要人用 qwen4-max 复跑 1 次映射评测，确认 membership-status 的 membership_id → card_no、customer_id → member_id。
 
+### 映射（qwen-plus，3 次，#1408）
+
+#1408 起因：qwen-plus 3 次 `membership-status` 都把 `membership_id` 映射成 `member_id`，其中 2 次把 `customer_id` 映射成 `card_no`（主键与外键对调）、1 次漏映射（qwen4-max 在 #1396 提示词之后 3 次都对）。现已在采用模型草稿的环节按源表单列主键兜底（`adoptModelDraft` 的第 4 个参数 `source`）：主键字段映射的不是源表主键列时改回，对调的外键退回规则草稿，改过的项带 `dropped`、整份记 partial。对调的外键被删时 `membership-status` 最多 6/7，属预期。
+
+- 待复跑（#1408）：要人用 `LLM_MODEL=qwen-plus pnpm eval:mapping` 复跑 3 次，确认 `membership-status` 的 `membership_id → card_no` 3/3、总体正确率不低于 81.0%，各次得分与映射补记在本节。沙箱会话里没有 `LLM_BASE_URL` / `LLM_API_KEY`，跑不了。
+
 ## 待复跑（#1394）
 
 - #1394 在 `PLAN_MODE_RULE` 加了「口径有歧义用 clarify、口径完全一致才 reuse_result」，起因是 #1383 复跑 qwen4-max 的 `aov-ambiguous` 选了 reuse_result（clarify 类 100% → 88.9%）；下次要人用 `LLM_MODEL=qwen4-max pnpm eval:requirements` 复跑 1 次，看计划模式 clarify 行。

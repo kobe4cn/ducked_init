@@ -1,14 +1,16 @@
 // test/pipeline/model-draft.test.ts —— 模型输出转映射 YAML（纯函数，ADR-0035）：以规则草稿为底换掉 fields / dedupe / identity，字典数组转对象，理由成行尾注释；
 // 个别项不过校验时去掉这些项（退回规则草稿里的同名项，没有就删掉）；模型建议的断言只换 assertions 块；
 // 起草提示词（#1321）：非 customer 实体不列 identity 的输出格式与规则，模型多写的 identity 忽略；
-// 主键字段映射源表主键（优先于 rulesDraft）、外键字段不留空（#1396）
+// 主键字段映射源表主键（优先于 rulesDraft）、外键字段不留空（#1396）；
+// 采用模型草稿时按源表单列主键兜底主键字段，对调的外键退回规则草稿（#1408）
 import { parse, parseDocument } from 'yaml';
 import { describe, expect, it } from 'vitest';
 import { dropAssertions, ruleAssertions } from '../../app/.server/pipeline/assertion-fallback';
-import type { TableContext } from '../../app/.server/pipeline/llm-context';
-import { assertionsToYaml, dropItems, modelDraftMessages, modelOutputToYaml, type AssertionDraft, type ModelDraft } from '../../app/.server/pipeline/model-draft';
+import { buildTableContext, type TableContext } from '../../app/.server/pipeline/llm-context';
+import { adoptModelDraft, assertionsToYaml, dropItems, modelDraftMessages, modelOutputToYaml, type AssertionDraft, type ModelDraft } from '../../app/.server/pipeline/model-draft';
+import { draftMapping } from '../../app/.server/pipeline/mapping-draft';
 import type { MappingIssue, MergePlan } from '../../app/.server/pipeline/mapping-spec';
-import type { TableProfile } from '../../app/.server/pipeline/source-engine';
+import type { ColumnProfile, TableProfile } from '../../app/.server/pipeline/source-engine';
 import { readForm } from '../../app/lib/mapping-form';
 import { entityOf } from '../../app/lib/canonical-model';
 
@@ -203,6 +205,97 @@ identity:
     }
     // 与可定位的问题混在一起也一样
     expect(dropItems(RULES, yaml, items, [issue('fields.amount.expr', '列不存在'), issue('where', 'where 必须是返回布尔的表达式')])).toBeNull();
+  });
+});
+
+describe('采用模型草稿时按源表主键兜底（#1408）', () => {
+  // memberships 照 scripts/eval-mapping/golden.ts:152-160：源表主键是 card_no（VARCHAR），
+  // 规则草稿的同名字段 membership_id 映的是同义词 member_id（field-synonyms 的顺序），不是源表主键
+  const column = (name: string, type: string): ColumnProfile => ({ name, type, nullRate: 0, distinct: 1000, min: null, max: null });
+  const table = (primaryKey: string[]): TableProfile => ({
+    name: 'memberships', rows: 1000, sampleRows: 1000, watermarkCandidates: [], primaryKey, keyCandidates: [],
+    columns: [
+      column('card_no', 'VARCHAR'), column('member_id', 'VARCHAR'), column('tier', 'VARCHAR'), column('points_balance', 'INTEGER'),
+      column('status', 'VARCHAR'), column('joined_at', 'TIMESTAMP WITH TIME ZONE'), column('expires_at', 'TIMESTAMP WITH TIME ZONE'),
+    ],
+  });
+  const RULES_MEMBERSHIP = draftMapping(table(['card_no']), entityOf('membership')!);
+  const fields = (exprs: Record<string, string>): ModelDraft => ({
+    fields: Object.entries(exprs).map(([field, expr]) => ({ field, expr, confidence: 0.9, reason: `${field} 的依据` })),
+  });
+  const check = () => [];
+
+  it('模型把主键与外键对调时：主键改回源表主键，外键退回规则草稿（没有就删掉），两项带 dropped，整份记 partial', async () => {
+    const r = await adoptModelDraft(RULES_MEMBERSHIP, fields({ membership_id: 'member_id', customer_id: 'card_no', level: 'tier' }), check, buildTableContext(table(['card_no'])));
+    expect(r.status).toBe('partial');
+    if (r.status !== 'partial') return;
+    // 规则草稿没有 customer_id：对调的外键删掉，主键改回 card_no，其余不动
+    expect(parse(r.yaml).fields).toEqual({ membership_id: 'card_no', level: 'tier' });
+    expect(r.dropped).toEqual(['fields.membership_id', 'fields.customer_id']);
+    expect(r.issues).toBe(0);
+    expect(r.items.find(i => i.path === 'fields.membership_id')!.dropped).toBe('主键应映射源表主键 card_no，模型映射的是 member_id，已改回');
+    expect(r.items.find(i => i.path === 'fields.customer_id')!.dropped).toBe('映射了源表主键 card_no，主键已改回，规则草稿没有这个字段，已删掉');
+    expect(r.items.find(i => i.path === 'fields.level')!.dropped).toBeUndefined();
+  });
+
+  it('主键映射的正是源表主键时不改动：full，字段与 items 原样（外键映 member_id 也不动）', async () => {
+    const r = await adoptModelDraft(RULES_MEMBERSHIP, fields({ membership_id: 'card_no', customer_id: 'member_id', level: 'tier' }), check, buildTableContext(table(['card_no'])));
+    expect(r.status).toBe('full');
+    if (r.status !== 'full') return;
+    expect(parse(r.yaml).fields).toEqual({ membership_id: 'card_no', customer_id: 'member_id', level: 'tier' });
+    expect(r.dropped).toEqual([]);
+    expect(r.items.every(i => i.dropped === undefined)).toBe(true);
+  });
+
+  it('源表主键是多列、或没传 source 时不兜底：原样保留', async () => {
+    const out = fields({ membership_id: 'member_id', customer_id: 'card_no', level: 'tier' });
+    const multi = await adoptModelDraft(draftMapping(table(['card_no', 'member_id']), entityOf('membership')!), out, check, buildTableContext(table(['card_no', 'member_id'])));
+    const none = await adoptModelDraft(RULES_MEMBERSHIP, out, check);
+    for (const r of [multi, none]) {
+      expect(r.status).toBe('full');
+      if (r.status !== 'full') return;
+      expect(parse(r.yaml).fields).toEqual({ membership_id: 'member_id', customer_id: 'card_no', level: 'tier' });
+      expect(r.dropped).toEqual([]);
+    }
+  });
+
+  it('主键列不是文本时写成 string(主键列)', async () => {
+    const t = table(['card_no']);
+    t.columns[0] = { ...t.columns[0], type: 'BIGINT' };
+    const r = await adoptModelDraft(draftMapping(t, entityOf('membership')!), fields({ membership_id: 'member_id', level: 'tier' }), check, buildTableContext(t));
+    expect(r.status).toBe('partial');
+    if (r.status !== 'partial') return;
+    expect(parse(r.yaml).fields).toEqual({ membership_id: 'string(card_no)', level: 'tier' });
+    expect(r.dropped).toEqual(['fields.membership_id']);
+  });
+
+  it('规则草稿的同名字段引用的正是主键列时用它（连同依据注释）；可退回的外键也用规则草稿的同名字段', async () => {
+    const rules = `model: 1
+entity: membership
+table: memberships
+fields:
+  membership_id: card_no # 源表主键
+  customer_id: member_id # 同义词：member_id
+  level: tier
+`;
+    const r = await adoptModelDraft(rules, fields({ membership_id: 'member_id', customer_id: 'card_no' }), check, buildTableContext(table(['card_no'])));
+    expect(r.status).toBe('partial');
+    if (r.status !== 'partial') return;
+    // fields 整体换成模型给的：规则草稿的 level 本就不在，外键退回规则草稿的 member_id
+    expect(parse(r.yaml).fields).toEqual({ membership_id: 'card_no', customer_id: 'member_id' });
+    expect(r.yaml).toContain('membership_id: card_no # 源表主键');
+    expect(r.yaml).toContain('customer_id: member_id # 同义词：member_id');
+    expect(r.dropped).toEqual(['fields.membership_id', 'fields.customer_id']);
+  });
+
+  it('同一项先被兜底改回、又被校验去掉时，两条说明用「；」合起来，不覆盖', async () => {
+    const issue: MappingIssue = { line: 1, col: 1, path: 'fields.membership_id.expr', message: '这条不过校验' };
+    let calls = 0;
+    const r = await adoptModelDraft(RULES_MEMBERSHIP, fields({ membership_id: 'member_id' }), () => (calls++ === 0 ? [issue] : []), buildTableContext(table(['card_no'])));
+    expect(r.status).toBe('partial');
+    if (r.status !== 'partial') return;
+    expect(r.items.find(i => i.path === 'fields.membership_id')!.dropped).toBe('主键应映射源表主键 card_no，模型映射的是 member_id，已改回；这条不过校验');
+    expect(r.dropped).toEqual(['fields.membership_id']);
   });
 });
 
