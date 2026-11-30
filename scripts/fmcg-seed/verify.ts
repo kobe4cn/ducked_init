@@ -261,9 +261,14 @@ try {
     const orders = facts('t.ord', `CASE f.src WHEN 'mall' THEN 'member' ELSE f.src END`, 'customer_id', 'NOT f.test_store');
     const scans = facts('t.scan', `'scan'`, 'openid', `f.result = '成功' AND NOT f.test`);
     // 埋点的 user_id 是会员号；匿名事件计入设备主人：设备全局最近一次登录的人（ADR-0025）
+    // LEFT JOIN 的 ON 只放等值条件 o.device_id = e.device_id：verify 用的 DuckDB 1.5.5（node-api）会把 ON 里带外表列
+    // `e.customer_id IS NULL` 的规划成 BLOCKWISE_NL_JOIN（嵌套循环），千万档约 5000 万条埋点 × 580 万台设备卡几个小时；
+    // 只按等值关联则规划成 HASH_JOIN，views_7d 千万档 3.6 s 算完。语义等价：子查询按 device_id GROUP BY 1，每台设备一行，
+    // LEFT JOIN 不会多出行；owner_id 用 coalesce(e.customer_id, o.customer_id) 优先取实名，本来就不依赖 ON 里那个 IS NULL。
+    // 因此也不要在 LEFT JOIN 的 ON 里放外表列的 IS NULL 判断（1.5.5 会退化成嵌套循环，要筛选未关联行放 WHERE 里再做）。
     const events = facts(`(SELECT e.*, coalesce(e.customer_id, o.customer_id) AS owner_id FROM t.event e LEFT JOIN
       (SELECT device_id, arg_max(customer_id, occurred_utc) AS customer_id FROM t.event WHERE event_type = 'login' GROUP BY 1) o
-      ON e.customer_id IS NULL AND o.device_id = e.device_id)`, `'member'`, 'owner_id');
+      ON o.device_id = e.device_id)`, `'member'`, 'owner_id');
     const ledger = facts('t.ledger', `'member'`);
     /** 统一消费者的城市（与第 2 节同一口径）：只在 revenue_by_city 用到，按需建 */
     const ecityReady = async () => {
