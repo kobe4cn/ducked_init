@@ -87,8 +87,6 @@ const withTaxReview = (c: Catalog): Catalog => ({
 interface Row {
   id: string;
   question: string;
-  /** 成员原话，缺省用 question（#1475）：validatePlan 判「点了名的口径」用它 */
-  memberText?: string;
   /** 拷改的目录（检索仍用评测租户的目录）：评测租户里造不出的口径声明（如 PL8 的含税待复核）在拷贝上改 */
   catalog?: (c: Catalog) => Catalog;
   plan: (c: Catalog) => AnalysisPlan;
@@ -145,7 +143,7 @@ const TODO_ROWS: (Row & { todo: string })[] = [
 
 describe('代码判定的回归用例表：按对话题固定计划跑 validatePlan（#1465）', () => {
   /** 照线上 catalog_search 组装 ctx（tools.ts）再判定：rankedSearch 排序 → judgeAmbiguity 判歧义 → validatePlan。
-   *  成员原话传 row.memberText ?? row.question（#1475）：判「点了名的口径」用原话，与线上对话轮同源。
+   *  成员原话传 row.question（#1475）：判「点了名的口径」用原话，与线上对话轮同源。
    *  每次都断言 fallback 为 false：投影没刷完时回退到全 0 得分，judgeAmbiguity 判不出歧义组，追问行会假装通过或假装失败 */
   const judge = async (row: Omit<Row, 'id'>) => {
     const { ranked, fallback } = await rankedSearch(tenant.tenantId, visibilityClass(tenant.analyst.role), catalog, row.question,
@@ -157,7 +155,7 @@ describe('代码判定的回归用例表：按对话题固定计划跑 validateP
     // revenue_365d 没挂别名也没有说明），不并的话口径检查会被「不在本次检索结果里」淹没
     const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id)]);
     const ambiguity = judgeAmbiguity(ranked, catalog, row.question);
-    return validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.memberText ?? row.question });
+    return validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.question });
   };
 
   it.each(ROWS)('$id：$question', async ({ id, ...row }) => {
