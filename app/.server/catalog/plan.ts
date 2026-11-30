@@ -11,13 +11,15 @@
 // sum / avg 不能作用在比率 / 去重计数 / 最新值这类不可加的度量上）、平台能力（DSL 只能算到统一消费者粒度）。
 // 接入助手工具在 ⑮。
 // 结果 status：invalid（结构或硬性不过、口径不相容）> unsupported（mode 是 unsupported）> needs_clarification
-// （mode 是 clarify，或口径声明未知 / 需复核，或选中条目落在没有默认指向的歧义组里）> valid；mode 是 clarify / unsupported
-// 时计划本身合法，但对话的下一步是追问或说明做不到，所以 status 直接取这两种。request 里 unit / timeMeaning / taxIncluded /
+// （mode 是 clarify，或点名的口径声明未知 / 需复核，或选中条目落在没有默认指向的歧义组里）> valid；mode 是 clarify / unsupported
+// 时计划本身合法，但对话的下一步是追问或说明做不到，所以 status 直接取这两种。「必须追问」只对成员原话点了名的口径判
+// （ctx.memberText，#1475；拿不到原话的调用方沿用 request 字段判），knowledge 没声明的派生 unknown（如 sum / avg 的单位）
+// 不算「未声明」、不追问，mode 是 unsupported 的计划也不判追问。request 里 unit / timeMeaning / taxIncluded /
 // refundDeducted / currency 写 unknown / not_applicable 不算明确要求，跳过该项比较；含税 / 扣退款 / 币种的定义声明为
 // not_applicable（如订单数）视为相容。语义哈希读时现算，不写进条目、不存库（写进去会让 diffCatalog 判全部条目有改动）。
 // 纯函数：同样的计划与目录每次结果相同
 import { Ajv, type ValidateFunction } from 'ajv';
-import { CLAIM_TYPE_ORDER, CLAIM_TYPES, claimTypeLabel, claimValueLabel, type ClaimType } from '../../lib/semantic-claims';
+import { CLAIM_TYPE_ORDER, CLAIM_TYPES, claimTypeLabel, claimValueLabel, namedClaimTypes, type ClaimType } from '../../lib/semantic-claims';
 import { sha256 } from '../auth';
 import { stableJson } from '../knowledge/basis';
 import { describeSchemaError } from '../pipeline/mapping-spec';
@@ -201,9 +203,17 @@ const modeStatus = (mode: PlanMode): PlanStatus => {
  * 硬性与口径的问题（若有）照样列出，status 取最严重的。
  * ctx.ambiguity 是本轮 catalog_search 判好的歧义分组（judgeAmbiguity 的完整结果）：纯函数不读库，歧义只能从参数传进来；
  * 传了（validate_plan 工具一律传，本轮没搜索时传空的判定）就补待复核与默认指向的假设、模型假设改为未确认；
- * 不传（存草稿、填工作台的重新校验）时问题与假设原样返回，行为与 #1438 之前一致
+ * 不传（存草稿、填工作台的重新校验）时问题与假设原样返回，行为与 #1438 之前一致。
+ * ctx.memberText 是成员本轮的原话（#1475）：「点了名的口径」用它判（namedClaimTypes），不传（计划卡、存草稿等拿不到
+ * 原话的调用方）沿用 request 字段判；两处都只改「必须追问」的判定，口径相容性照旧看 request 字段
  */
-export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved: ReadonlySet<string>; ambiguity?: Ambiguity }): PlanCheck {
+export function validatePlan(input: unknown, ctx: {
+  catalog: Catalog;
+  retrieved: ReadonlySet<string>;
+  ambiguity?: Ambiguity;
+  /** 成员本轮的原话：判「点了名的口径」用，只影响「必须追问」（#1475） */
+  memberText?: string;
+}): PlanCheck {
   const issues: PlanIssue[] = [];
   if (!validateSchema(input)) {
     const seen = new Set<string>();
@@ -319,12 +329,14 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
     if (declared === 'not_applicable' && type !== 'unit' && type !== 'time_meaning') return;
     if (declared === 'unknown') {
       const member = e.knowledge?.claims?.find(c => c.type === type);
+      // 点名的口径在定义上未知 / 待复核才追问（#1438 决议第 1 条 b；点名 #1475 起按成员原话判，没原话沿用 request 字段）：
+      // knowledge 没声明的派生 unknown（如 sum / avg 的单位）不算「未声明」，追问也补不出声明，不追问、不列问题
+      if (!member || (ctx.memberText !== undefined && !namedClaimTypes(ctx.memberText).has(type))) return;
       let why: string;
-      if (member?.needsReview) why = member.previous ? `需复核（原为「${claimValueLabel(type, member.previous)}」，依据已变）` : '需复核（依据已变）';
-      else if (member) why = '成员声明为未知';
-      else why = '未声明';
+      if (member.needsReview) why = member.previous ? `需复核（原为「${claimValueLabel(type, member.previous)}」，依据已变）` : '需复核（依据已变）';
+      else why = '成员声明为未知';
       issues.push({ path: `request.${REQUEST_FIELD[type]}`, entryId: e.id, message: `定义的「${label}」口径未知：${why}`, next: `先追问成员确认${label}口径` });
-      // 点名的口径在定义上未知 / 待复核：代码判定必须追问（#1438 决议第 1 条 b），clarifyNeeded 记下来给兜底票用
+      // clarifyNeeded 记下来给兜底票用（#1441 靠它区分「必须追问」与模型自己选的 clarify）
       clarifyNeeded = true;
       raise('needs_clarification');
       return;
@@ -362,7 +374,8 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
   // 没用到的歧义词不算。默认指向的组不追问，计划按默认条目作答（selected 里有 defaults 里的条目）时补一条「按默认口径 …」的假设
   const picked = new Set(plan.selected.map(s => s.id));
   const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g => g.candidates.some(id => picked.has(id)));
-  if (askedGroups.length) {
+  // mode 是 unsupported 的计划在说明做不到，不再把选中条目落在歧义组里当成要追问（#1475）；clarify 模式照旧
+  if (askedGroups.length && plan.mode !== 'unsupported') {
     clarifyNeeded = true;
     raise('needs_clarification');
   }

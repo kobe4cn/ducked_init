@@ -45,8 +45,13 @@ const claimedPlan = (c: Catalog, request: AnalysisPlan['request']): AnalysisPlan
   assumptions: [],
   questions: [],
 });
-const checkClaimed = (c: Catalog, plan: AnalysisPlan, ambiguity?: Ambiguity) =>
-  validatePlan(plan, { catalog: c, retrieved: new Set(['metric:rev']), ...(ambiguity && { ambiguity }) });
+const checkClaimed = (c: Catalog, plan: AnalysisPlan, ambiguity?: Ambiguity, memberText?: string) =>
+  validatePlan(plan, {
+    catalog: c,
+    retrieved: new Set(['metric:rev']),
+    ...(ambiguity && { ambiguity }),
+    ...(memberText && { memberText }),
+  });
 
 describe('分析计划校验 validatePlan()：结构', () => {
   it('缺字段、未知 mode、unit / timeMeaning 不在登记值里都返回 invalid，问题带 JSON 路径，plan 为 null', () => {
@@ -237,14 +242,27 @@ describe('分析计划校验 validatePlan()：口径检查', () => {
     expect(r.plan).not.toBeNull();
   });
 
-  it('要求了单位而指标的 unit 是 unknown（未声明）时返回 needs_clarification', () => {
+  it('要求了单位而指标的 unit 是派生的 unknown（knowledge 没声明）时不追问：派生的 unknown 不算「未声明」（#1475）', () => {
     const r = check(planOf(undefined, { request: { dimensions: [], unit: 'currency_major' } }));
+    expect(r.status).toBe('valid');
+    expect(r.issues).toEqual([]);
+    expect(r.clarifyNeeded).toBe(false);
+    // 有原话也一样：原话点了单位、knowledge 没声明仍不追问（追问也补不出声明）
+    const withText = validatePlan(planOf(undefined, { request: { dimensions: [], unit: 'currency_major' } }),
+      { catalog: RETRIEVAL_CATALOG, retrieved: new Set(['metric:revenue_30d']), memberText: '金额单位要元' });
+    expect(withText.status).toBe('valid');
+    expect(withText.clarifyNeeded).toBe(false);
+  });
+
+  it('knowledge 声明 unit unknown、request 要求单位时仍追问（成员声明为未知，#1475 保持现有行为）', () => {
+    const c = claimedCatalog([{ type: 'unit', value: 'unknown' }]);
+    const r = checkClaimed(c, claimedPlan(c, { dimensions: [], unit: 'currency_major' }));
     expect(r.status).toBe('needs_clarification');
     expect(r.issues).toHaveLength(1);
     expect(r.issues[0]!.path).toBe('request.unit');
-    expect(r.issues[0]!.message).toContain('单位');
-    expect(r.issues[0]!.message).toContain('未声明');
+    expect(r.issues[0]!.message).toContain('成员声明为未知');
     expect(r.issues[0]!.next).toContain('追问');
+    expect(r.clarifyNeeded).toBe(true);
   });
 
   it('口径声明需复核（原值在 previous）时返回 needs_clarification，message 带原值', () => {
@@ -566,6 +584,37 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
 
     const ordinary = claimedCatalog([{ type: 'refund_deducted', value: 'no' }]);
     expect(checkClaimed(ordinary, claimedPlan(ordinary, { dimensions: [] }), plain).plan!.assumptions).toEqual([]);
+  });
+
+  it('有原话时按原话点名判追问（#1475）：原话点了的待复核口径仍追问，原话没点名、request 却填了的不追问', () => {
+    const c = claimedCatalog([{ type: 'refund_deducted', value: 'unknown', previous: 'yes', needsReview: true }]);
+    // 原话说「不扣退款」→ 点了 refund_deducted：待复核仍判追问
+    const named = checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain, '要看不扣退款的 GMV');
+    expect(named.status).toBe('needs_clarification');
+    expect(named.issues[0]!.path).toBe('request.refundDeducted');
+    expect(named.clarifyNeeded).toBe(true);
+
+    // 原话没点（说的是单位的事）、request 却填了 refundDeducted：不追问，照常复用
+    const unnamed = checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain, '金额单位要元');
+    expect(unnamed.status).toBe('valid');
+    expect(unnamed.issues).toEqual([]);
+    expect(unnamed.clarifyNeeded).toBe(false);
+    // 拿不到原话的调用方（计划卡、存草稿）沿用 request 字段判点名：仍追问（现有行为）
+    expect(checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain).status).toBe('needs_clarification');
+  });
+
+  it('unsupported 计划选中歧义组条目也不判追问（#1475）：clarifyNeeded 保持 false，status 仍是 unsupported；clarify 模式照旧', () => {
+    const unsupported = planOf(undefined, { mode: 'unsupported', reason: '目录里的口径都含税，给不了不含税的' });
+    const r = checkAmbiguous(unsupported, { ambiguous: true, groups: [revenueGroup()], defaults: [] });
+    expect(r.status).toBe('unsupported');
+    expect(r.clarifyNeeded).toBe(false);
+
+    const clarify = checkAmbiguous(
+      planOf(undefined, { mode: 'clarify', questions: ['模型自己写的问题'] }),
+      { ambiguous: true, groups: [revenueGroup()], defaults: [] },
+    );
+    expect(clarify.status).toBe('needs_clarification');
+    expect(clarify.clarifyNeeded).toBe(true);
   });
 
   it('模型自己写的假设一律改成未确认；不传 ambiguity 的调用（存草稿、填工作台、评测）行为不变', () => {

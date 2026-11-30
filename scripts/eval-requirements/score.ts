@@ -278,7 +278,8 @@ const planOk = (check: PlanCheck) => check.status !== 'invalid';
  * 不合格时把 planCheckText 回给模型要一份完整计划，最多 MAX_FIXES 次、合格即停。产品里 validate_plan 不计修正次数，限次数是评测的约定。
  * 修正回合里模型调用失败就停下，按最后一份计划计。mode 取最后一份计划，计划里的问题（版本 / 口径 / 可加性）只影响合格率、不影响模式这一列。
  * #1464 起与线上同源：validatePlan 带本条检索的歧义判定（retrieve 用 judgeAmbiguity 算好的完整 Ambiguity，与线上 catalog_search 同一函数），
- * 选中没有默认指向的歧义组条目时判 needs_clarification；system 用 planSystem(role)，选模式文字与产品同一来源。
+ * 选中没有默认指向的歧义组条目时判 needs_clarification；#1475 起把成员原话（g.request）传给 validatePlan，「点了名的口径」按原话判；
+ * system 用 planSystem(role)，选模式文字与产品同一来源。
  * system 末尾带与助手同源的 memberLimits(role)（#1405）：查看者用例因此和线上一样知道「看不到数据源和源表」，不再把问源表 / 血缘的需求答成 draft_query
  */
 export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promise<PlanCaseResult> {
@@ -305,7 +306,7 @@ export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promis
     if (!(e instanceof LlmError)) throw e;
     return { id: g.id, mode: null, expected, status: null, correct: false, firstPass: false, passed: false, fixes: 0, failed: { stage: 'model', message: e.message } };
   }
-  let check = validatePlan(out, { catalog, retrieved, ambiguity: r.ambiguity });
+  let check = validatePlan(out, { catalog, retrieved, ambiguity: r.ambiguity, memberText: g.request });
   const firstPass = planOk(check);
   let fixes = 0;
   while (!planOk(check) && fixes < MAX_FIXES) {
@@ -320,7 +321,7 @@ export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promis
       if (!(e instanceof LlmError)) throw e;
       break;
     }
-    check = validatePlan(out, { catalog, retrieved, ambiguity: r.ambiguity });
+    check = validatePlan(out, { catalog, retrieved, ambiguity: r.ambiguity, memberText: g.request });
   }
   const passed = planOk(check);
   const mode = check.plan?.mode ?? null;
