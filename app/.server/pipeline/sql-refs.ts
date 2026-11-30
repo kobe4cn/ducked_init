@@ -83,7 +83,9 @@ const ANY = '^@columns';
 /** sensitiveOutputs 的全部敏感标记（'*' 不是合法的裸标识符，不会撞上真实列名）：见到它整份结果的列都剔，#1360 */
 export const ALL_SENSITIVE = '*';
 
-/** select 项表达式里引用的全部列名（小写，取最后一段），含表达式里的标量子查询；COLUMNS(...) 的星号推 ANY 标记 */
+/** select 项表达式里引用的全部列名（小写，column_names 的每一段都算，#1393），含表达式里的标量子查询；COLUMNS(...) 的星号推 ANY 标记
+ *  多段引用（s.x / t.col）解析树里分不清前缀是结构体列还是表别名，所以每段都推：s.x 的 s 是派生敏感输出时由此接上，
+ *  t.col 的 t 只是表别名、由名字规则照旧判（前缀恰好命中敏感名时多剔，与本模块「宁可多剔」一致） */
 const refNames = (item: unknown): string[] => {
   const out: string[] = [];
   const walk = (node: unknown): void => {
@@ -92,7 +94,7 @@ const refNames = (item: unknown): string[] => {
     const o = node as Record<string, unknown>;
     if (o.class === 'COLUMN_REF') {
       const names = o.column_names as unknown[] | undefined;
-      if (Array.isArray(names) && names.length) out.push(String(names.at(-1)).toLowerCase());
+      if (Array.isArray(names)) for (const n of names) out.push(String(n).toLowerCase());
     } else if (o.class === 'STAR' && o.columns) {
       // COLUMNS(...) 与 * 同为 STAR，靠 columns: true 区分
       out.push(ANY);
@@ -120,6 +122,10 @@ const hasStar = (node: unknown): boolean => {
  * 一个输出列只要引用了名字命中 isSensitive 的列、或引用了已在集合里的输出名就算敏感，算到不动点，CTE、FROM 子查询与多层别名链都能追上；
  * 列别名表（CTE 的 aliases、子查询表引用的 column_name_alias）里的查询有一个输出敏感时整张表的名字都算敏感（宁可多剔）；
  * 集合运算的输出名取左边，右边第 i 项敏感时把左边第 i 项也算敏感。
+ * 列引用按 column_names 的每一段算（#1393）：结构体字段访问 s.x 的前缀 s 是派生敏感输出时，取字段的输出列也算敏感；
+ * t.col 的表别名、表名段照名字规则判，本身命中敏感名或与派生敏感输出同名时会多剔（宁可多剔）。
+ * UNPIVOT 把 ON 子句各列转成 VALUE 列里的行（#1393）：ON 引用的列敏感（名字命中、已在集合里，或是 COLUMNS 的星号）时 VALUE 列算敏感；
+ * NAME 列的取值是列名、不是数据，不标敏感。
  * 不分作用域；星号展开后就是原列名、由列名规则覆盖，但基表列别名表（FROM t AS x(a, …)）、* RENAME / * REPLACE 的目标名与
  * 带别名的 COLUMNS(...)（正则或 lambda 选列）的输出名静态算不出由哪些源列算出，一律算敏感（宁可多剔）。
  * 还有两种写法连输出名本身都算不出来：COLUMNS(...) 的别名带正则反向引用（columns('birth(day)') as 'x\1' 的输出名是 xday）、
@@ -129,6 +135,7 @@ const hasStar = (node: unknown): boolean => {
 export function sensitiveOutputs(statements: unknown, isSensitive: (name: string) => boolean): string[] {
   const selects: { items: { output: string | null; refs: string[] }[] }[] = [];
   const renames: { inner: unknown; names: string[] }[] = [];
+  const unpivots: { names: string[]; refs: string[] }[] = [];
   const setops: { left: unknown; right: unknown }[] = [];
   const always: string[] = [];
   let all = false;
@@ -150,6 +157,16 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
       selects.push({ items: items.map(({ output, refs }) => ({ output, refs })) });
     } else if (o.type === 'SET_OPERATION_NODE') {
       setops.push({ left: o.left, right: o.right });
+    } else if (o.type === 'PIVOT' && Array.isArray(o.unpivot_names) && o.unpivot_names.length) {
+      // UNPIVOT 的表引用（#1393）：顶层 unpivot_names 是 VALUE 列名；ON 子句的列在 pivots[i].entries 里序列化成字面量（ON x → values:[{value:"x"}]），
+      // ON * / ON COLUMNS(*) 是 star_expr、展开出的列静态算不出，推 ANY 标记（VALUE 列一律算敏感）；NAME 列（pivots[i].unpivot_names）不收，见头注释
+      const refs: string[] = [];
+      for (const p of (o.pivots as { entries?: { values?: { value?: unknown }[]; star_expr?: unknown }[] }[] | undefined) ?? [])
+        for (const e of p.entries ?? []) {
+          if (e.star_expr) refs.push(ANY);
+          for (const v of e.values ?? []) refs.push(String(v.value).toLowerCase());
+        }
+      unpivots.push({ names: (o.unpivot_names as unknown[]).map(String), refs });
     } else if (Array.isArray(o.aliases) && o.aliases.length && o.query) {
       // CTE 的列别名表：WITH t(a, b) AS (…)（WITH RECURSIVE 时 query 里是 RECURSIVE_CTE_NODE）；内层查询带星号时别名表对上展开后的哪一列说不准（#1360）
       renames.push({ inner: o.query, names: (o.aliases as unknown[]).map(String) });
@@ -180,6 +197,7 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     const before = sensitive.size;
     for (const s of selects) for (const it of s.items) if (it.output !== null && it.refs.some(r => sensitive.has(r))) sensitive.add(it.output);
     for (const r of renames) if (outputNames(r.inner).some(n => n !== null && sensitive.has(n))) for (const n of r.names) sensitive.add(n.toLowerCase());
+    for (const u of unpivots) if (u.refs.some(r => r === ANY || isSensitive(r) || sensitive.has(r))) for (const n of u.names) sensitive.add(n.toLowerCase());
     for (const { left, right } of setops) {
       const l = outputNames(left);
       outputNames(right).forEach((n, i) => { if (n !== null && sensitive.has(n) && l[i]) sensitive.add(l[i]!); });
