@@ -31,6 +31,8 @@ export interface DispatcherOptions {
   timeoutMs?: number;
   /** 常驻运行时检查哪些数据源到了同步或核对周期的间隔 */
   syncCheckMs?: number;
+  /** 入队与清理步骤的整体入口：默认用内部的 scheduleSyncs；仅测试注入用（比如卡住超过 staleAfterMs 的入队步骤） */
+  syncs?: () => Promise<void>;
   /** 任务结束后的钩子表：默认正式钩子表 TASK_HOOKS；传了就整张替换（缺的 kind 视为没有钩子），测试传假钩子用 */
   hooks?: Partial<TaskHookTable>;
 }
@@ -48,8 +50,10 @@ const workerEnv = () => Object.fromEntries(WORKER_ENV_KEYS.flatMap(k => (process
 interface RunningTask { child: ChildProcess; done: Promise<void>; abort(reason: string): void }
 
 export function createDispatcher({
-  maxWorkers, pollMs = 1000, staleAfterMs = 60_000, timeoutMs = 2 * 60 * 60_000, syncCheckMs = 60_000, hooks = TASK_HOOKS,
+  maxWorkers, pollMs = 1000, staleAfterMs = 60_000, timeoutMs = 2 * 60 * 60_000, syncCheckMs = 60_000, syncs: injectedSyncs, hooks = TASK_HOOKS,
 }: DispatcherOptions) {
+  // 参数默认值在体内声明提升之前求值，取不到下面的 scheduleSyncs，所以入队步骤的默认值在体内接
+  const syncs = injectedSyncs ?? scheduleSyncs;
   const running = new Map<string, RunningTask>();
   /** 本调度器执行中的数据湖迁移，按领取凭据（claim）索引；abort 让它就此放弃（已被其他调度器接手） */
   const migrations = new Map<string, { done: Promise<void>; abort: AbortController }>();
@@ -139,19 +143,28 @@ export function createDispatcher({
   /**
    * 为到期的数据源入队同步，再入队核对（有同步在排队时等下一次检查），然后为有新变化的租户入队合并，为有到期快照的租户入队快照过期、有到期沙箱表的入队沙箱表过期，
    * 再为依赖的实体有新合并的已发布指标、标签与模板入队当天的刷新，然后删掉过了保留期的人群导出文件与到期的下载链接，最后统计存储用量：
-   * 每 syncCheckMs 一次，多个调度器同时检查也不会重复入队、重复统计
+   * 每 syncCheckMs 一次，多个调度器同时检查也不会重复入队、重复统计。
+   * 每步单独计时，超过 syncCheckMs 的打一行 warn（步骤名与耗时），下次出现时能直接定位；出错照旧抛给调用方
    */
   async function scheduleSyncs() {
     if (Date.now() - lastSyncCheck < syncCheckMs) return;
     lastSyncCheck = Date.now();
-    await enqueueDueSyncs();
-    await enqueueDueVerifies();
-    await enqueueDueMerges();
-    await enqueueDueExpiries();
-    await enqueueDueSandboxExpiries();
-    await enqueueDueRefreshes();
-    await cleanupExpiredExports();
-    await refreshStorageUsage();
+    const steps: [string, () => Promise<unknown>][] = [
+      ['enqueueDueSyncs', enqueueDueSyncs],
+      ['enqueueDueVerifies', enqueueDueVerifies],
+      ['enqueueDueMerges', enqueueDueMerges],
+      ['enqueueDueExpiries', enqueueDueExpiries],
+      ['enqueueDueSandboxExpiries', enqueueDueSandboxExpiries],
+      ['enqueueDueRefreshes', enqueueDueRefreshes],
+      ['cleanupExpiredExports', cleanupExpiredExports],
+      ['refreshStorageUsage', refreshStorageUsage],
+    ];
+    for (const [name, step] of steps) {
+      const startedAt = Date.now();
+      await step();
+      const took = Date.now() - startedAt;
+      if (took > syncCheckMs) console.warn(`[调度器] 入队步骤 ${name} 耗时 ${took} ms，超过 syncCheckMs`);
+    }
   }
 
   /** 每隔 pollMs 或有工作进程结束时醒来 */
@@ -174,13 +187,22 @@ export function createDispatcher({
         if (finished === before) return;
       }
     },
-    /** 持续运行，直到 stop()；之后等运行中的任务结束再返回 */
+    /** 持续运行，直到 stop()；之后等入队步骤与运行中的任务结束再返回 */
     async run() {
+      // 入队步骤与续期各跑一条循环：入队步骤卡住时续期（tick → heartbeat）不被推迟，运行中的任务不会因此被判「调度器失联」（#1412）。
+      // 这条循环睡 pollMs 用裸 setTimeout，不复用 nap()——nap 会覆盖共享的 wake，两条循环抢一个 wake 会丢唤醒
+      const syncLoop = (async () => {
+        while (!stopped) {
+          await syncs().catch(e => console.error('[调度器] 入队到期的同步、核对、合并、快照过期、结果层刷新、清理人群导出或统计存储用量出错', e));
+          if (stopped) break;
+          await new Promise<void>(resolve => setTimeout(resolve, pollMs));
+        }
+      })();
       while (!stopped) {
-        await scheduleSyncs().catch(e => console.error('[调度器] 入队到期的同步、核对、合并、快照过期、结果层刷新、清理人群导出或统计存储用量出错', e));
         await tick().catch(e => console.error('[调度器] 轮询出错', e));
         await nap();
       }
+      await syncLoop;
       await Promise.all([...[...running.values()].map(t => t.done), ...[...migrations.values()].map(m => m.done)]);
     },
     /** 不再领取新任务 */
