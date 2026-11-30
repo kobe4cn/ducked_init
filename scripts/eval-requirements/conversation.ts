@@ -8,7 +8,7 @@ import './conversation-env';
 import pg from 'pg';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { CurrentMember } from '../../app/.server/auth';
 import { assistantTurn, AssistantError } from '../../app/.server/assistant/loop';
 import { catalogFor } from '../../app/.server/assistant/tools';
@@ -71,7 +71,7 @@ async function definitionState(tenantId: string, kind: DslKind, key: string) {
 async function hasAlias(tenantId: string, targetId: string, alias: string) {
   const [row] = await getDb().select({ id: knowledgeAliases.id }).from(knowledgeAliases).where(and(
     eq(knowledgeAliases.tenantId, tenantId), eq(knowledgeAliases.targetId, targetId),
-    eq(knowledgeAliases.alias, alias),
+    eq(knowledgeAliases.alias, alias), isNull(knowledgeAliases.retiredAt),
   ));
   return Boolean(row);
 }
