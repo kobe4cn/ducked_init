@@ -107,6 +107,10 @@ describe('run_query', () => {
     ['COLUMNS(*) 包在表达式里穿过 CTE 列别名表', `${C}, t(b) AS (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`, ['b']],
     ['COLUMNS(*) 包在表达式里穿过子查询列别名表', `SELECT b FROM (SELECT columns(*)::varchar FROM (${C} SELECT birthday AS x FROM c)) AS y(b)`, ['b']],
     ['递归 CTE 的星号穿过列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday), t(b) AS (SELECT * FROM (SELECT birthday::varchar AS x FROM c) UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t`, ['b']],
+    // #1420：结构体整体展开（s.* / unnest(s) / COLUMNS(s.*)）的输出列是结构体字段名，展开出哪些列静态算不出，整份按敏感处理
+    ['结构体整体展开 s.*', `${C} SELECT s.* FROM (SELECT struct_pack(x := birthday) AS s FROM c)`, ['x']],
+    ['结构体整体展开 unnest(s)', `${C} SELECT unnest(s) FROM (SELECT struct_pack(x := birthday) AS s FROM c)`, ['x']],
+    ['结构体整体展开 COLUMNS(s.*)', `${C} SELECT columns(s.*) FROM (SELECT struct_pack(x := birthday) AS s FROM c)`, ['x']],
   ])('算不出输出名的写法（%s）：columns 为空、全部列进 dropped，行里没有生日取值（#1360）', async (_, sql, dropped) => {
     const out = await run(await analyst(), sql);
     expect(out.columns).toEqual([]);
