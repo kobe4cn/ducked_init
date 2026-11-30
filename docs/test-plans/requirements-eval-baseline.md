@@ -46,6 +46,8 @@
 
 ### 计划模式（qwen-plus，跑 3 次）
 
+#1464 起单次评测与线上同源（validatePlan 带本条检索的歧义判定，选模式文字取产品的 `PLAN_MODE_RULE` / validate_plan 说明），期望 clarify 的按 status 是 needs_clarification 记对——此前各次（含本文件所有表）的 clarify 行不可比，不用重跑模型。
+
 2026-11-30（main 8c2d210e，#1405 之后，#1411 验收）跑 qwen4-max 3 次、qwen-plus 3 次，下面两张集合表与「按期望模式」表是这次的数；首版基线是 2026-11-28（98562cf7）各 3 次，数字附在每张表下。#1405 起评测按 `GOLDEN_ALL` 用例带与线上同源的角色限制（`memberLimits`），选模式规则写明看源表 / 血缘仅限能看源表的成员。#1226 起 `runPlanCase` 与助手共用 validate_plan 的说明（含 `PLAN_EXAMPLE`）与完整计划结构，计划不合格（`validatePlan` 的 status 是 invalid）时把校验结果回给模型，最多修正 `MAX_FIXES`（3）次、合格即停。「合格」= status 不是 invalid（追问、做不到的计划也算）；首次合格率看第 1 份计划，修正后合格率看最后一份，模式正确率按最后一份计划的 mode 与 `plan-modes.ts` 比对，三列分母都是跑过模型的条数。
 
 ```sh

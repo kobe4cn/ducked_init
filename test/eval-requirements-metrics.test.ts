@@ -13,8 +13,8 @@ import { EXTRA_DEFINITIONS } from '../scripts/eval-requirements/retrieval-catalo
 import { groupByMode, groupByType, retrievalRows, VIEWS, type RetrievalRow, type RetrievalVectors } from '../scripts/eval-requirements/retrieval';
 
 const row = (id: string, type: RetrievalRow['type'], recall: number | null, asked: boolean, shouldAsk: boolean, mode: PlanMode | null = null, expected: PlanMode = 'draft_query', planned = mode !== null,
-  firstPass = false, passed = false): RetrievalRow =>
-  ({ id, type, holdout: false, recall, top1: null, asked, shouldAsk, planned, mode, expectedMode: expected, firstPass, passed });
+  firstPass = false, passed = false, correct = false): RetrievalRow =>
+  ({ id, type, holdout: false, recall, top1: null, asked, shouldAsk, planned, mode, expectedMode: expected, firstPass, passed, correct });
 
 /** 去掉 description 再比口径：说明不影响口径，expected 已是解析后的对象，目录定义这边同样 parse 后去掉 */
 const stripDescription = (spec: object): Record<string, unknown> => {
@@ -39,13 +39,14 @@ describe('eval:requirements 的检索与追问指标', () => {
     expect(g.合计).toEqual({ cases: 4, recall: 0.5, clarifyAccuracy: 0.5, clarifyRecall: 0.5, modeAccuracy: null, firstPassRate: null, fixedPassRate: null });
   });
 
-  it('计划模式正确率：模式一致的条数 / 跑过模型的条数，跑了但失败（mode 为 null）算错，没跑的不计入，一条都没跑为 null', () => {
+  it('计划模式正确率：按 correct 记对的条数 / 跑过模型的条数（#1464 起期望 clarify 的判出追问就算对，mode 不一致也可对），跑了但失败（mode 为 null）算错，没跑的不计入，一条都没跑为 null', () => {
     const g = groupByType([
-      row('p1', 'a', null, false, false, 'clarify', 'clarify'), // 一致
-      row('p2', 'a', null, false, false, 'reuse_result', 'clarify'), // 不一致
+      row('p1', 'a', null, false, false, 'clarify', 'clarify', true, false, false, true), // 一致且记对
+      row('p2', 'a', null, false, false, 'reuse_result', 'clarify', true, false, false, false), // 期望追问没判出（mode 一致也不对）
       row('p3', 'a', null, false, false), // 没跑模型：不计入
       row('p4', 'a', null, false, false, null, 'clarify', true), // 跑了但失败：算错、进分母
-      row('b1', 'b', 0, false, false, 'draft_definition', 'draft_definition'), // 一致
+      row('b1', 'b', 0, false, false, 'draft_definition', 'draft_definition', true, false, false, true), // 一致
+      row('b2', 'b', 0, false, false, 'reuse_result', 'clarify', true, false, false, true), // 期望追问、判出追问：mode 不一致仍记对（#1464，与对话评测同一判法）
       row('c1', 'c', null, false, false, null, 'draft_query', true), // 组里只有失败行
     ]);
     expect(g.a.modeAccuracy).toBe(1 / 3);
@@ -53,18 +54,20 @@ describe('eval:requirements 的检索与追问指标', () => {
     // 只有失败行：0 而不是 null（不显示成「未运行」）
     expect(g.c.modeAccuracy).toBe(0);
     expect(g.d.modeAccuracy).toBeNull();
-    expect(g.合计.modeAccuracy).toBe(2 / 5);
+    expect(g.合计.modeAccuracy).toBe(3 / 6);
   });
 
-  it('按期望模式分组（#1227）：每种模式一组，模式正确率按该组跑过模型的条数算，没跑的组为 null，空组 cases 为 0', () => {
+  it('按期望模式分组（#1227）：每种模式一组，模式正确率按该组跑过模型的条数算（#1464 起按 correct），没跑的组为 null，空组 cases 为 0', () => {
     const g = groupByMode([
-      row('d1', 'a', null, false, false, 'draft_definition', 'draft_definition'), // 一致
-      row('d2', 'b', null, false, false, 'draft_query', 'draft_definition'), // 不一致
+      row('d1', 'a', null, false, false, 'draft_definition', 'draft_definition', true, false, false, true), // 一致
+      row('d2', 'b', null, false, false, 'draft_query', 'draft_definition', true, false, false, false), // 不一致
+      row('cl1', 'b', null, false, false, 'reuse_result', 'clarify', true, false, false, true), // 期望追问、判出追问：mode 不一致仍记对（#1464）
       row('q1', 'a', null, false, false, null, 'draft_query'), // 没跑模型
     ]);
     expect(Object.keys(g).sort()).toEqual(['clarify', 'draft_definition', 'draft_query', 'reuse_result', 'unsupported']);
     expect(g.draft_definition.cases).toBe(2);
     expect(g.draft_definition.modeAccuracy).toBe(0.5);
+    expect(g.clarify.modeAccuracy).toBe(1);
     expect(g.draft_query.cases).toBe(1);
     expect(g.draft_query.modeAccuracy).toBeNull();
     expect(g.reuse_result).toMatchObject({ cases: 0, modeAccuracy: null, firstPassRate: null, fixedPassRate: null });
@@ -103,7 +106,7 @@ describe('eval:requirements 的检索与追问指标', () => {
     expect(total.clarifyAccuracy).toBe(39 / 42);
     expect(rows.filter(r => r.asked !== r.shouldAsk).map(r => r.id).sort()).toEqual(['consumption-amount', 'dormant-alias', 'revenue-yoy']);
     // 没跑模型：每条的 planned 为 false、mode 为 null，正确率不可算
-    expect(rows.every(r => !r.planned && r.mode === null && !r.firstPass && !r.passed)).toBe(true);
+    expect(rows.every(r => !r.planned && r.mode === null && !r.firstPass && !r.passed && !r.correct)).toBe(true);
     expect(rows.every(r => r.expectedMode === PLAN_MODE_BY_ID[r.id])).toBe(true);
     expect(total.modeAccuracy).toBeNull();
     expect(total.firstPassRate).toBeNull();
