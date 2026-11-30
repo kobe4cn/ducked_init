@@ -171,6 +171,7 @@ PostgreSQL 源库 `shop` schema 的内容（确定性造数）：
 - 约定（i18n 棘轮，#929）：`test/i18n-ratchet.test.ts` 保证未接入翻译的中文只减不增（ADR-0060），计数与 `/ops` 分组见 `test/CATALOG.md`。接入翻译后它会因「少于基线」变红：跑 `pnpm i18n:ratchet --update` 把 `test/i18n-ratchet-baseline.json` 改小并和代码一起提交；新增未接入翻译的中文时它会列出 `file:line`，要么接入翻译，要么（确有理由时）`pnpm i18n:ratchet --update --allow-increase` 并在 PR 里说明。
 - 约定（词典排序，2026-11-23）：`app/i18n/en.client.json`、`en.server.json` 按键排序（码点序）、没有重复键，`test/i18n-catalog.test.ts` 会检查。加词条时随便写在哪里，提交前跑 `pnpm i18n:sort` 排好；同一个键两种译文时它会拒绝并列出来，删掉一条再跑。
 
+- 约定（代码判定回归表，#1465）：改 `validatePlan` 的追问、口径或复用判定时，在 `test/eval-requirements-plan-regression.test.ts` 的表里加一行——每行是一道对话评测题的固定计划与期望的 status / `issues[].path` / `clarifyNeeded`，用评测租户的目录（`setupEvalTenant()` 建租户、灌黄金目录与额外种子）跑 `rankedSearch` + `judgeAmbiguity` + `validatePlan`，不调模型。现在判对的题变红就是改出了回归；判错的行写 `it.todo` 并注明要修它的票号，修好以后挪进正常表。
 ### `test/http/harness.ts`
 
 | helper | 作用 |

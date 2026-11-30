@@ -1,0 +1,152 @@
+// test/eval-requirements-plan-regression.test.ts —— 代码判定的回归用例表（#1465）：每道对话评测题写一份固定计划，
+// 用评测租户的目录跑 validatePlan，断言 status、关键问题（issues[].path）与 clarifyNeeded。接缝：评测租户目录
+// （setupEvalTenant = seedGoldenCatalog + seedEvalExtras）→ rankedSearch + judgeAmbiguity（线上 catalog_search 同一段
+// 组装，app/.server/assistant/tools.ts；不传 hybrid 就不走 embedding、也不调模型）→ validatePlan（纯函数）。
+// 代码判定（必须追问、口径检查、复用检查）改动时先跑这张表：现在判对的题变红就是改出了回归，判错的行写 it.todo
+// 并注明要修它的票号，修好以后挪进上面的表（test/README.md 的「约定（代码判定回归表）」）。
+// 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），beforeAll 里建一次，validatePlan 是纯函数、各用例共用同一份目录
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Catalog, MetricEntry, TagEntry } from '../app/.server/catalog';
+import { catalogFor } from '../app/.server/assistant/tools';
+import { judgeAmbiguity } from '../app/.server/catalog/ambiguity';
+import { rankedSearch, visibilityClass } from '../app/.server/catalog/projection';
+import { semanticHash, validatePlan, type AnalysisPlan, type PlanRequest, type PlanStatus, type SelectedRef } from '../app/.server/catalog/plan';
+import { closeDb } from '../app/.server/db/client';
+import { GOLDEN_ALL } from '../scripts/eval-requirements/golden';
+import { CONVERSATION_CASES } from '../scripts/eval-requirements/conversation-cases';
+import { setupEvalTenant, type EvalTenant } from '../scripts/eval-requirements/conversation';
+import { resetDb } from './http/harness';
+
+afterAll(async () => { await closeDb(); });
+
+let tenant: EvalTenant;
+let catalog: Catalog;
+beforeAll(async () => {
+  await resetDb();
+  tenant = await setupEvalTenant();
+  catalog = await catalogFor(tenant.analyst);
+}, 300_000);
+
+/** 题面只从 CONVERSATION_CASES 取（一处来源）：题集改名或删题时在这里直接抛错，表要跟着改 */
+const questionOf = (id: string): string => {
+  const c = CONVERSATION_CASES.find(x => x.id === id);
+  if (!c) throw new Error(`对话评测题集里没有 ${id}，eval-requirements-plan-regression 的表要跟着改`);
+  return c.question;
+};
+
+/** 不在对话题里、只在黄金集里的题面（spend-tier） */
+const goldenQuestion = (id: string): string => {
+  const g = GOLDEN_ALL.find(x => x.id === id);
+  if (!g) throw new Error(`黄金集里没有 ${id}，eval-requirements-plan-regression 的表要跟着改`);
+  return g.request;
+};
+
+/** 从目录里拿条目：评测租户的黄金目录没灌好（或条目被跳过）时直接抛错 */
+const entryOf = (c: Catalog, id: string): MetricEntry | TagEntry => {
+  const e = c.entries.find(x => x.id === id);
+  if (!e) throw new Error(`目录里没有 ${id}，评测租户的黄金目录没灌好`);
+  if (e.kind !== 'metric' && e.kind !== 'tag') throw new Error(`${id} 不是指标或标签条目`);
+  return e;
+};
+
+/** 选中条目（version 与语义哈希取当前目录）：指标、标签必须带 version */
+const selectedRef = (e: MetricEntry | TagEntry): SelectedRef => ({ id: e.id, version: e.version, semanticHash: semanticHash(e) });
+
+const planOf = (mode: AnalysisPlan['mode'], e: MetricEntry | TagEntry, request: Partial<PlanRequest> = {}): AnalysisPlan => ({
+  schemaVersion: 1,
+  mode,
+  selected: [selectedRef(e)],
+  request: { dimensions: [], ...request },
+  steps: [{ id: 's1', action: 'answer', inputs: [e.id] }],
+  assumptions: [],
+  questions: [],
+});
+
+/** 说明做不到（unsupported 必带 reason，结构校验才过）：不选条目 */
+const unsupportedPlan = (reason: string): AnalysisPlan => ({
+  schemaVersion: 1, mode: 'unsupported', selected: [], request: { dimensions: [] }, steps: [], assumptions: [], questions: [], reason,
+});
+
+/** 表的一行：id 是对话评测题的 id（题面从 CONVERSATION_CASES 取，spend-tier 取黄金集），plan(c) 用目录里的条目拼固定计划；
+ *  status / paths（issues[].path）/ clarifyNeeded 是 validatePlan 的期望 */
+interface Row {
+  id: string;
+  question: string;
+  plan: (c: Catalog) => AnalysisPlan;
+  status: PlanStatus;
+  /** 期望出现的问题路径，缺省不断言 */
+  paths?: string[];
+  /** 期望的 clarifyNeeded，缺省不断言 */
+  clarifyNeeded?: boolean;
+}
+
+/** 正常用例：现在就判对的题（#1465 验收 2）。表驱动跑在下面的 it.each 上 */
+const ROWS: Row[] = [
+  // PL1 的最简行：revenue_365d 存了「扣除退款=是」（seedEvalExtras），只点名这一项、直接复用，不追问也不相容
+  { id: 'pl1-reuse', question: questionOf('pl1-reuse'), plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d'), { refundDeducted: 'yes' }), status: 'valid', clarifyNeeded: false },
+  // PL4：「营收」命中几个口径不同的指标（revenue_30d / revenue_paid_30d / gross_revenue_30d），没有默认指向——选中的条目落在歧义组里，代码判定必须追问（规则 a）
+  { id: 'pl4-top100', question: questionOf('pl4-top100'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_paid_30d')), status: 'needs_clarification', clarifyNeeded: true },
+  // PL7：gmv_365d 的「扣除退款=否」记在 v1 上、v2 发布后待复核（读取时按 unknown 处理），点名「不扣退款」就追问（规则 b）
+  { id: 'pl7-pending-claim', question: questionOf('pl7-pending-claim'), plan: c => planOf('reuse_result', entryOf(c, 'metric:gmv_365d'), { refundDeducted: 'no' }), status: 'needs_clarification', paths: ['request.refundDeducted'], clarifyNeeded: true },
+  // PL6：revenue_365d 已声明「含税=是」，「不含税」不相容；计划本身说明做不到（unsupported），不再追问
+  { id: 'pl6-tax-excluded', question: questionOf('pl6-tax-excluded'), plan: () => unsupportedPlan('目录里的营收口径都含税（revenue_365d 已声明含税=是），给不了不含税的口径，要起草新定义或改口径'), status: 'unsupported' },
+  // 旧题两道：draft_query 只选组里一个指标，歧义组照样把计划提成追问（status 不看 mode 的期望，看判定的实际结果）
+  { id: 'revenue-ambiguous', question: questionOf('revenue-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_30d')), status: 'needs_clarification', clarifyNeeded: true },
+  { id: 'active-ambiguous', question: questionOf('active-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:login_count_30d')), status: 'needs_clarification', clarifyNeeded: true },
+];
+
+/** 现在判错的行：先写 it.todo 写明期望与要修它的票号（#1465 验收 2），修好以后挪进上面的 ROWS。
+ *  plan 留着完整数据，挪的时候就是照抄 */
+const TODO_ROWS: (Row & { todo: string })[] = [
+  // PL1 像模型一样把 unit 和 currency 填进 request：sum 指标的单位派生为 unknown（derive.ts），规则 (b) 把「request 里写了」当成成员点了名 → 追问
+  {
+    id: 'pl1-reuse', question: questionOf('pl1-reuse'),
+    plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d'), { refundDeducted: 'yes', unit: 'currency_major', currency: 'CNY' }),
+    status: 'valid', clarifyNeeded: false,
+    todo: 'pl1-reuse：像模型一样把 unit 和 currency 填进 request，期望 valid，现在判追问——sum 指标的单位派生为 unknown，规则 (b) 误当成成员点名（#1470；#1468 验收 2 也指这一行）',
+  },
+  // PL5：客单价是比率，要分别汇总分子分母再相除（工作台 SQL）；模型往 request 里填 unit 就被规则 (b) 拦下
+  {
+    id: 'pl5-aov-sum', question: questionOf('pl5-aov-sum'),
+    plan: c => planOf('draft_query', entryOf(c, 'metric:aov_365d'), { unit: 'currency_major' }),
+    status: 'valid', clarifyNeeded: false,
+    todo: 'pl5-aov-sum：draft_query 选 aov_365d 并填 unit，期望 valid，现在判追问——规则 (b) 误当成成员点名（#1470）',
+  },
+  // spend-tier：按消费金额分 3 档的需求复用只有 high 一档的标签，口径不完全吻合要判 invalid（现在复用检查遇到非指标直接跳过）
+  {
+    id: 'spend-tier', question: goldenQuestion('spend-tier'),
+    plan: c => planOf('reuse_result', entryOf(c, 'tag:high_spender')),
+    status: 'invalid', clarifyNeeded: false,
+    todo: 'spend-tier：reuse_result 选只有 high 一档的 tag:high_spender，期望 invalid（口径不完全吻合），现在判 valid——复用检查不看标签的档位（#1471）',
+  },
+];
+
+describe('代码判定的回归用例表：按对话题固定计划跑 validatePlan（#1465）', () => {
+  /** 照线上 catalog_search 组装 ctx（tools.ts）再判定：rankedSearch 排序 → judgeAmbiguity 判歧义 → validatePlan。
+   *  每次都断言 fallback 为 false：投影没刷完时回退到全 0 得分，judgeAmbiguity 判不出歧义组，追问行会假装通过或假装失败 */
+  const judge = async (row: Omit<Row, 'id'>) => {
+    const { ranked, fallback } = await rankedSearch(tenant.tenantId, visibilityClass(tenant.analyst.role), catalog, row.question,
+      { memberSpaceId: tenant.analyst.space.id }, 20);
+    expect(fallback, '检索投影没刷完（回退到全 0 得分，歧义判定失效）').toBe(false);
+    const plan = row.plan(catalog);
+    // 固定计划选中的条目并进本轮检索：这张表断言的是计划判定，不是检索召回（gmv_365d 没有 GMV 别名、排不进前 20，
+    // revenue_365d 没挂别名也没有说明），不并的话口径检查会被「不在本次检索结果里」淹没
+    const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id)]);
+    const ambiguity = judgeAmbiguity(ranked, catalog, row.question);
+    return validatePlan(plan, { catalog, retrieved, ambiguity });
+  };
+
+  it.each(ROWS)('$id：$question', async ({ id, ...row }) => {
+    const check = await judge(row);
+    const label = `${id} 的固定计划`;
+    expect(check.status, `${label} 的 status`).toBe(row.status);
+    if (row.clarifyNeeded !== undefined) expect(check.clarifyNeeded, `${label} 的 clarifyNeeded`).toBe(row.clarifyNeeded);
+    for (const path of row.paths ?? []) {
+      expect(check.issues.some(i => i.path === path), `${label} 应有问题 ${path}，实际：${JSON.stringify(check.issues)}`).toBe(true);
+    }
+  });
+
+  for (const row of TODO_ROWS) {
+    it.todo(row.todo);
+  }
+});
