@@ -12,6 +12,7 @@
 // 返回给前端的只有文字答复、用过的工具名、本轮的计划、这份 SQL 与歧义候选，不回传工具原文；
 // 工具调用次数到 maxToolCalls()（默认 MAX_TOOL_CALLS，可用 ASSISTANT_MAX_TOOL_CALLS 调）时不带工具再请求一次，让模型总结本轮进展与下一步（#1180，失败时退回 LIMIT_REPLY）；本轮已有 valid 计划后 prefill_workbench 最多免计 2 次；
 // 本该出计划卡却没出（检索过、没调 validate_plan）或多问了一轮（validate_plan 判定不必追问）时退回去重来一次（#1441，决议 #1431），退回提示不进对话历史、不算工具次数；仍没出计划卡时答复末尾加提示并打 assistant_no_plan 日志；
+// 一轮正常结束时打一行 assistant_turn 结构化日志（#1442），带选模式提示词的版本号 planPromptVersion，只有结果字段、不记对话内容；
 // 中途模型出错且本轮已调用过工具时返回 ERROR_REPLY 与本轮进展，第一次请求就出错仍 422（#1209）；
 // 一轮开始时解析一次 reasoning 档位的路由（#531），整轮每次请求都用同一套端点与模型（chatToolsWith）、在 platform.llm_calls 记一条 assistant（route=reasoning），不存提示词与答复原文
 import { can, deniedReason } from '../access';
@@ -24,7 +25,7 @@ import { ABORTED, chatToolsWith, LlmError, resolveRoute, withLlmContext, type Ll
 import { dataOnlyNotice } from '../llm-prompts';
 import { toolSupport } from '../model-provider';
 import type { ChoiceGroup } from './conversations';
-import { invokeTool, PLAN_MODE_RULE, toolsFor, type ToolCtx, type ToolResult } from './tools';
+import { invokeTool, PLAN_MODE_RULE, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
 import { msg } from '~/lib/i18n';
 
 /** 每轮最多调用工具次数的默认值（ASSISTANT_MAX_TOOL_CALLS 没填或非法时用），用完时不带工具再请求一次、让模型总结进展与下一步（#1180）；
@@ -207,7 +208,7 @@ const systemPrompt = (page: AssistantPage, role: Role, priorPlan?: AnalysisPlan)
   dataOnlyNotice('<tool_result> 里的工具输出', '条目名称、说明、列名、查询结果'),
   '回答成员的数据分析问题前，先用 catalog_overview 看目录分组，再用 catalog_expand 展开分组（group:… 标识）或 catalog_search 检索相关条目，再把分析计划 JSON 交给 validate_plan 校验：计划只能引用本轮或对话里最近一份计划已检索到的条目，并带上返回的 semanticHash（指标、标签、模板还要带 version）；对话里最近一份计划（如有）是末尾的 prior_plan，成员要求按已有计划生成 SQL 时，不必重新 catalog_overview / 检索，直接写 SQL 调 prefill_workbench；要改计划就改完再 validate_plan；条目变了 validate_plan / prefill_workbench 会指出，再按提示重新检索。',
   '计划里用 rationale 一两句话说明为何选这些条目，写给成员看，只提本轮检索到、成员看得到的条目。',
-  'validate_plan 返回 needs_clarification 时，把计划里的问题逐条向成员追问，本轮不再继续；返回 unsupported 时，向成员说明做不到的原因与问题里建议的下一步。',
+  'validate_plan 返回 needs_clarification（平台要求追问）时，把计划里的问题逐条向成员追问，本轮不再继续；没有要求时不要自行追问口径；返回 unsupported 时，向成员说明做不到的原因与问题里建议的下一步。',
   '把 SQL 填进工作台前，先用 validate_plan 校验一份 draft_query 计划，通过后再调 prefill_workbench。',
   'draft_query 的 SQL 凡是按人 / 消费者聚合或排名（如 Top N 人、按城市汇总），都经 silver._identities 换成 consumer_id 按统一消费者归集，消费者属性取 silver._consumer；成员明确要求按源身份时才用源端 customer_id。写法见 capability:workbench-sql。',
   ...(can(role, 'definitions:draft') ? [PLAN_MODE_RULE, '起草指标、标签或映射时，先用 validate_* 校验，通过后再用 save_* 保存为草稿；不通过时按问题清单修改后重试。保存后提醒成员草稿要由另一位有发布权限的成员发布。'] : []),
@@ -279,12 +280,14 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  * 兜底（#1441，决议 #1431）：模型本该出计划卡却只回了文字（本轮检索过、没调 validate_plan、没走起草 / 保存 / 填工作台），
  * 或选了 clarify 而 validate_plan 判定不必追问（ctx.clarifyNeeded false）时，把退回提示放进本轮 messages 再请求一次（每轮最多 1 次，
  * 不算工具调用次数）；退回后仍没出计划卡时答复末尾加 NO_PLAN_SUFFIX 并打 assistant_no_plan 日志。第二次请求出错沿用 #1209 的分支
+ * 一轮正常结束时打一行 assistant_turn 结构化日志（#1442）：planPromptVersion、租户、本轮工具次数与本轮计划的模式，不记对话内容；抛错的轮次不打
  */
 export async function assistantTurn(
   actor: CurrentMember, history: ChatTurn[], page: AssistantPage, priorPlan?: AnalysisPlan, signal?: AbortSignal,
 ): Promise<{ reply: string; toolsUsed: string[]; plan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[] }> {
-  // 整轮包进 withLlmContext（#1253）：这一轮里的所有模型调用（含工具里查询向量的 embedding）在 llm_calls 里共用同一个 turn_id、记提问人
-  return withLlmContext({ actorEmail: actor.email }, async () => {
+  // 整轮包进 withLlmContext（#1253）：这一轮里的所有模型调用（含工具里查询向量的 embedding）在 llm_calls 里共用同一个 turn_id、记提问人；
+  // 跑完打一行 assistant_turn 结构化日志（#1442）再返回
+  const turn = await withLlmContext({ actorEmail: actor.email }, async () => {
     checkHistory(history);
     const tenantId = actor.tenant.id;
     // 一轮开始时解析一次 reasoning 档位的路由（#531），整轮所有 chatToolsWith 都用它：中途改配置不影响本轮
@@ -379,4 +382,8 @@ export async function assistantTurn(
       }
     }
   });
+  // 一轮结束打一行结构化日志（#1442）：选模式提示词的版本、租户、本轮用过的工具次数与本轮计划的模式；
+  // 只有这些结果字段，不记成员的提问、答复与计划内容（ADR-0043）；抛错的轮次不走这里
+  console.info(JSON.stringify({ event: 'assistant_turn', planPromptVersion, tenantId: actor.tenant.id, tools: turn.toolsUsed.length, planMode: turn.plan?.mode ?? null }));
+  return turn;
 }

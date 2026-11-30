@@ -222,8 +222,8 @@ describe('检索投影', () => {
     const named = await runTool(viewer, 'catalog_search', { query: `按${paid}算的成交额` });
     expect(named.split('\n')[0]).toBe('ambiguous: false');
     expect(named).not.toContain('口径对比');
-    // 工具描述要求模型拿到 ambiguous: true 后先追问
-    expect(TOOLS.find(t => t.name === 'catalog_search')!.description).toContain('ambiguous 为 true 时，先用给出的追问问清楚口径，再继续');
+    // 工具描述要求模型拿到 ambiguous: true 后按默认口径继续，要不要追问看 validate_plan 的结果（#1442）
+    expect(TOOLS.find(t => t.name === 'catalog_search')!.description).toContain('ambiguous 为 true 时按默认口径继续、把口径写进 assumptions，要不要追问看 validate_plan 的结果');
   });
 
   it('词的默认指向（ADR-0056）：接受「营收 → revenue_365d」后 catalog_search 不再歧义、输出写明按默认口径理解；点名另一口径不使用默认；默认条目发布新版本后默认失效、照常追问', async () => {
