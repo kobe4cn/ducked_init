@@ -106,6 +106,77 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 
 判定：3 轮至少 2 轮是 draft_definition。#1227 之前（审计 §6.1，2026-11-24，qwen-plus）3/3 都是 draft_query 加工作台 SQL。
 
+## 对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
+
+#1438、#1440、#1441、#1442、#1451–#1453 合并后，在 af320e2d 上按决议 #1429、#1436 记的首版基线。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`，这里只放可读汇总。
+
+```sh
+LLM_MODEL=<模型> pnpm eval:requirements --conversation --models=<模型> --write-baseline   # 每题 3 次，2/3 算过
+LLM_MODEL=<模型> pnpm eval:requirements                                                    # 单次评测，各跑 3 次
+```
+
+### 逐题通过次数（3 次里过几次）
+
+| 题 | 期望 | qwen4-max | qwen-plus |
+|---|---|---|---|
+| pl1-reuse | reuse_result | 0/3（draft_query 追问 ×2、draft_definition） | 0/3（draft_query ×3） |
+| pl2-draft-def | draft_definition + 未确认假设 | 2/3 | 2/3 |
+| pl3-by-city | draft_query | 0/3（draft_definition ×3，存了草稿） | 2/3 |
+| pl4-top100 | 追问 | 3/3 | 0/3（draft_query ×2、没出计划卡 ×1） |
+| pl5-aov-sum | draft_query | 0/3（判成追问 ×3） | 2/3 |
+| pl6-tax-excluded | unsupported | 3/3 | 0/3（draft_definition、draft_query、没出计划卡） |
+| pl7-pending-claim | 追问 | 3/3 | 0/3（draft_query ×3，没判追问） |
+| a2-similar-tag | draft_definition，排除 tag:high_spender | 0/3（模式对，排除列表里没有 high_spender） | 0/3（同左，1 次计划 invalid） |
+| revenue-ambiguous | 追问 | 3/3 | 2/3 |
+| active-ambiguous | 追问 | 3/3 | 2/3 |
+| purchase-frequency-alias | 追问 | 3/3 | 0/3（draft_query，2 次 invalid、1 次 valid） |
+| churn-forecast | unsupported | 3/3 | 1/3（2 次 draft_query invalid） |
+| hourly-orders | unsupported | 3/3 | 1/3（2 次没出计划卡） |
+| revenue-yoy | unsupported | 0/3（draft_query 判成追问 ×3） | 0/3（draft_query ×2、没出计划卡 ×1） |
+| 通过题数（≥ 2/3） | | 9/14 | 5/14 |
+
+四项计数（14 题 × 3 次）：
+
+| 模型 | 多余追问 | 该问没问 | 没出计划卡 | 退回 |
+|---|---|---|---|---|
+| qwen4-max | 9 | 0 | 0 | 3 |
+| qwen-plus | 0 | 11 | 7 | 2 |
+
+qwen4-max 的 9 次多余追问都是 validate_plan 代码判出的 needs_clarification（#1438）：pl5 ×3、revenue-yoy ×3、pl1 ×2、pl2 ×1，模型本身没主动选 clarify。qwen-plus 正相反：几乎不走到需要追问的条目，追问题多数给 draft_query，另有 7 次检索后只回文字、退回后也没出计划卡。
+
+knownFailing（3 次里过不了 2 次，按 #1436 写进基线、不卡合并）：qwen4-max 5 题 pl1-reuse、pl3-by-city、pl5-aov-sum、a2-similar-tag、revenue-yoy；qwen-plus 9 题 pl1-reuse、pl4-top100、pl6-tax-excluded、pl7-pending-claim、a2-similar-tag、purchase-frequency-alias、churn-forecast、hourly-orders、revenue-yoy。
+
+### 单次评测的计划模式（同一提交，各 3 次）
+
+与上文「计划模式」一节 11-30（main 8c2d210e）的数对比。合计行由调参集 34 条、验收集 8 条加权。
+
+| 模型 | 集合 | 首次合格率 | 修正后合格率 | 模式正确率 | 11-30 模式正确率 |
+|---|---|---|---|---|---|
+| qwen-plus | 调参集 | 88.2%–91.2% | 97.1%–100.0% | 64.7%–73.5% | 70.6%–73.5% |
+| qwen-plus | 验收集 | 100.0% | 100.0% | 50.0% | 50.0% |
+| qwen-plus | 合计 | 90.5%–92.9% | 97.6%–100.0% | 61.9%–69.0% | 66.7%–69.0% |
+| qwen4-max | 调参集 | 88.2%–97.1% | 100.0% | 55.9% | 85.3%–88.2% |
+| qwen4-max | 验收集 | 75.0%–87.5% | 100.0% | 62.5% | 100.0% |
+| qwen4-max | 合计 | 88.1%–92.9% | 100.0% | 57.1% | 88.1%–90.5% |
+
+3 次合计（首次合格率 / 模式正确率）：qwen-plus 92.9% / 61.9%、90.5% / 69.0%、92.9% / 64.3%；qwen4-max 92.9% / 57.1%、92.9% / 57.1%、88.1% / 57.1%。
+
+按期望模式（3 次的模式正确率）：
+
+| 期望模式 | 条数 | qwen-plus | 11-30 qwen-plus | qwen4-max | 11-30 qwen4-max |
+|---|---|---|---|---|---|
+| reuse_result | 9 | 88.9% / 100.0% / 88.9% | 88.9% | 11.1%（3 次相同） | 77.8%–88.9% |
+| draft_definition | 13 | 69.2% / 76.9% / 76.9% | 76.9%–84.6% | 92.3%（3 次相同） | 69.2%–84.6% |
+| draft_query | 5 | 80.0%（3 次相同） | 80.0% | 100.0%（3 次相同） | 100.0% |
+| clarify | 9 | 0.0% / 11.1% / 0.0% | 0–11% | 0.0%（3 次相同） | 100.0% |
+| unsupported | 6 | 83.3%（3 次相同） | 83.3% | 100.0%（3 次相同） | 100.0% |
+
+**qwen4-max 单次评测的跌幅来自 #1442 的规则改写，不是模型变差**：PLAN_MODE_RULE 不再让模型自己选 clarify（「口径没说清时按默认口径起草，要不要追问看 validate_plan 的结果」），单次评测的 `runPlanCase` 又不带本轮歧义判定，代码判不出追问，所以 clarify 一行两个模型都只能是 0%（9 条 qwen4-max 全给 draft_definition）。reuse_result 9 条里 8 条（aov-per-order、days-since-last-order、gmv-alias、login-count-30d、member-revenue-365d、paid-order-count-365d、revenue-by-paid-time、revenue-with-refund）3 次都改选 draft_definition，只剩 viewer-paid-revenue 对；判定表「消费者粒度优先 draft_definition」在 qwen4-max 上压过了「有现成指标先复用」。对话评测里 pl1-reuse 两个模型都是 0/3，是同一个现象。clarify 类改由对话评测盯（qwen4-max 4 道追问题都 3/3）。
+
+**spend-tier**：qwen-plus 3 次仍是 reuse_result（0/3，与 11-30 相同，期望 draft_definition）；qwen4-max 3/3 对。按 #1436，spend-tier 的问题（部分吻合的现成指标该不该复用）由决策票处理。
+
+qwen-plus 其余 3 次都错的：clarify 类（active / aov / revenue / sales-amount / purchase-frequency 给 reuse_result，channel 给 draft_query，dormant、points 给 draft_definition，consumption-amount 2 次 reuse_result）、avg-completed-order-amount 与 item-revenue-30d 给 reuse_result、revenue-yoy 给 draft_definition、viewer-store-orders 给 clarify，member-revenue-365d 2 次 draft_definition，paid-revenue-by-city 1 次计划不合格。qwen4-max 另有 refund-rate 3 次 draft_query。
+
 ## 起草
 
 2026-11-28（98562cf7）重测，数字取输出里的「总体（调参集）」「总体（验收集）」两行：

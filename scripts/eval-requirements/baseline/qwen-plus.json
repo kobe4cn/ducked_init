@@ -1,0 +1,109 @@
+{
+  "model": "qwen-plus",
+  "planPromptVersion": "0ba767fd",
+  "commit": "af320e2d",
+  "writtenAt": "2026-11-30T21:02:04.498Z",
+  "cases": {
+    "pl1-reuse": {
+      "passes": 0,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "pl2-draft-def": {
+      "passes": 2,
+      "runs": 3,
+      "pass3": false,
+      "passed": true
+    },
+    "pl3-by-city": {
+      "passes": 2,
+      "runs": 3,
+      "pass3": false,
+      "passed": true
+    },
+    "pl4-top100": {
+      "passes": 0,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "pl5-aov-sum": {
+      "passes": 2,
+      "runs": 3,
+      "pass3": false,
+      "passed": true
+    },
+    "pl6-tax-excluded": {
+      "passes": 0,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "pl7-pending-claim": {
+      "passes": 0,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "a2-similar-tag": {
+      "passes": 0,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "revenue-ambiguous": {
+      "passes": 2,
+      "runs": 3,
+      "pass3": false,
+      "passed": true
+    },
+    "active-ambiguous": {
+      "passes": 2,
+      "runs": 3,
+      "pass3": false,
+      "passed": true
+    },
+    "purchase-frequency-alias": {
+      "passes": 0,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "churn-forecast": {
+      "passes": 1,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "hourly-orders": {
+      "passes": 1,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    },
+    "revenue-yoy": {
+      "passes": 0,
+      "runs": 3,
+      "pass3": false,
+      "passed": false
+    }
+  },
+  "counts": {
+    "overClarify": 0,
+    "underClarify": 11,
+    "noPlan": 7,
+    "retried": 2
+  },
+  "knownFailing": [
+    "pl1-reuse",
+    "pl4-top100",
+    "pl6-tax-excluded",
+    "pl7-pending-claim",
+    "a2-similar-tag",
+    "purchase-frequency-alias",
+    "churn-forecast",
+    "hourly-orders",
+    "revenue-yoy"
+  ]
+}
