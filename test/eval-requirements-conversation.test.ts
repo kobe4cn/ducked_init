@@ -128,6 +128,14 @@ describe('按整条对话评测的单题判定（#1439）', () => {
   });
 });
 
+describe('passed 的规则（#1451，验收标准 2）', () => {
+  it('期望不是追问时 status 不要求与期望相等：reuse_result / unsupported 对 GMV（reuse_result / valid）记过；status 为 null 不过', () => {
+    const run = { id: 'x', validated: true, mode: 'reuse_result' as const, status: 'unsupported' as const, retried: false, toolsUsed: [] };
+    expect(passed(run, GMV)).toBe(true);
+    expect(passed({ ...run, status: null }, GMV)).toBe(false);
+  });
+});
+
 describe('按整条对话评测的汇总（#1439）', () => {
   it('按题数次数：countPassed 只数三条同时满足的那几次', async () => {
     platformDefault();
