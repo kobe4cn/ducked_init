@@ -4,7 +4,6 @@
 // 行里另带计划模式的期望（plan-modes.ts）与模型结果（跑过 runPlanCase 的 planned 为 true、解析出的模式填进 mode，失败时 mode 为 null 但仍算跑过，#423、ADR-0050），
 // 分组多算一个模式正确率——#1464 起按行里的 correct（runPlanCase 的判法：期望 clarify 的判出追问就算对）数，不再比 mode 与期望。
 // 纯函数，不读库、不走模型
-// 纯函数，不读库、不走模型
 import type { Catalog } from '../../app/.server/catalog';
 import { deriveProjection, visibleCatalog, type ProjectionClass } from '../../app/.server/catalog/projection';
 import { judgeAmbiguity, type Ambiguity } from '../../app/.server/catalog/ambiguity';
