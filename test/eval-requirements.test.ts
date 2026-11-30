@@ -1,7 +1,7 @@
 // test/eval-requirements.test.ts —— 需求评测（#279，ADR-0041）：黄金集的期望都能对着固定上下文过校验、指标与标签都有、只引用目录里有的字段；
 // runCase 用假 fetch 跑出的校验通过与结构命中：与期望一致、字段写错、不合 Schema，以及「做不到」的计分（#1210：期望做不到的样例给出 unsupported 算通过，
 // 普通样例给出 unsupported 失败于 stage unsupported）；runPlanCase（#423，ADR-0050）用假模型选计划模式：
-// 一致记对、不一致或解析失败记错，查看者条目用查看者目录（纯函数，不读库）
+// 一致记对、不一致或解析失败记错，查看者条目用查看者目录，system 带与助手同源的 memberLimits(role)（#1405）（纯函数，不读库）
 import { afterEach, describe, expect, it } from 'vitest';
 import { stringify } from 'yaml';
 import { expand } from '../app/.server/catalog';
@@ -13,7 +13,7 @@ import { CATALOG, CONTEXT, GOLDEN, GOLDEN_ALL } from '../scripts/eval-requiremen
 import { RETRIEVAL_CATALOG } from '../scripts/eval-requirements/retrieval-catalog';
 import { runCase, runPlanCase, summarize } from '../scripts/eval-requirements/score';
 import { fakeLlm, json, text } from './pipeline/llm-fixtures';
-import { MAX_FIXES } from '../app/.server/assistant/loop';
+import { MAX_FIXES, memberLimits } from '../app/.server/assistant/loop';
 import { PLAN_EXAMPLE, VALIDATE_PLAN_DESCRIPTION } from '../app/.server/assistant/tools';
 
 afterEach(() => { setLlmFetch(undefined); });
@@ -243,6 +243,22 @@ describe('计划模式评测', () => {
     expect(await runPlanCase(PROVIDER, g)).toEqual({ id: 'viewer-paid-revenue', mode: 'reuse_result', expected: 'reuse_result', correct: true, firstPass: true, passed: true, fixes: 0 });
     expect(received[0]!.body.messages[1].content).not.toContain('source:');
     expect(received[0]!.body.messages[1].content).not.toContain('table:');
+  });
+
+  it('system 末尾带与助手同源的角色限制：查看者用例含 memberLimits(viewer) 的各句，分析师用例没有数据源那句（#1405）', async () => {
+    const g = entryNamed('viewer-source-tables'); // 期望 unsupported：查看者看不到源表与血缘
+    const { received } = fakeLlm(setLlmFetch, () => json(plan('unsupported', { reason: '查看者看不到数据源和源表，要由有相应权限的成员来看' })));
+    expect(await runPlanCase(PROVIDER, g)).toEqual({ id: 'viewer-source-tables', mode: 'unsupported', expected: 'unsupported', correct: true, firstPass: true, passed: true, fixes: 0 });
+    const system = received[0]!.body.messages[0].content as string;
+    for (const line of memberLimits('viewer')) expect(system).toContain(line);
+
+    // 分析师与线上一样也带 memberLimits（只有「不能发布」一句），没有查看者的数据源那句
+    // （PLAN_MODE_RULE 里也有「看不到数据源和源表」的字样，所以负断言按整句比对，不按短语）
+    const { received: received2 } = fakeLlm(setLlmFetch, () => json(plan('reuse_result')));
+    expect(await runPlanCase(PROVIDER, entryNamed('gmv-alias'))).toEqual({ id: 'gmv-alias', mode: 'reuse_result', expected: 'reuse_result', correct: true, firstPass: true, passed: true, fixes: 0 });
+    const analystSystem = received2[0]!.body.messages[0].content as string;
+    expect(analystSystem).toContain(memberLimits('analyst')[0]);
+    expect(analystSystem).not.toContain(memberLimits('viewer')[0]);
   });
 
   it('模式不一致记错；模型回的不是 JSON 记失败于模型调用；修正 MAX_FIXES 次仍不合格时 mode 为 null 也记错，Key 不出现在结果里', async () => {

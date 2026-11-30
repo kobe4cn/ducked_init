@@ -210,7 +210,7 @@ export const PLAN_EXAMPLE: AnalysisPlan = {
 };
 
 /** 选计划模式的规则（#1227）：validate_plan 说明与能起草定义的角色的助手系统提示共用 */
-export const PLAN_MODE_RULE = `怎么选模式：能写成一个指标（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度，如「近 30 天各下单渠道的订单数」「近 30 天每个城市已支付订单金额合计」）的需求，即使带「各渠道 / 每个城市」，也仍是消费者粒度的口径，用 draft_definition 起草指标或标签定义，渠道 / 城市这类维度写进指标的 dimensions；draft_query 写工作台 SQL，只留给三种情形：数消费者人数并按属性分组（如「各地区的消费者人数」）、看源表或血缘、指标 DSL 写不出的一次性查询；需求里的指标口径有歧义（例如「客单价」没说按订单还是按人、用实付还是应付）时用 clarify 追问；只有上一轮结果的口径和这次需求完全一致时才用 reuse_result；小时粒度（如「今天每小时的下单量」）这类 DSL 和工作台都做不到的，用 unsupported 并写明原因。`;
+export const PLAN_MODE_RULE = `怎么选模式：能写成一个指标（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度，如「近 30 天各下单渠道的订单数」「近 30 天每个城市已支付订单金额合计」）的需求，即使带「各渠道 / 每个城市」，也仍是消费者粒度的口径，用 draft_definition 起草指标或标签定义，渠道 / 城市这类维度写进指标的 dimensions；draft_query 写工作台 SQL，只留给三种情形：数消费者人数并按属性分组（如「各地区的消费者人数」）、看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）、指标 DSL 写不出的一次性查询；需求里的指标口径有歧义（例如「客单价」没说按订单还是按人、用实付还是应付）时用 clarify 追问；只有上一轮结果的口径和这次需求完全一致时才用 reuse_result；小时粒度（如「今天每小时的下单量」）这类 DSL 和工作台都做不到的，用 unsupported 并写明原因。`;
 
 /** validate_plan 的工具说明（附 PLAN_MODE_RULE 与 PLAN_EXAMPLE）：助手工具与计划模式评测（scripts/eval-requirements/score.ts）共用 */
 export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：结构、步骤与选中的目录条目、口径可加性与平台能力。计划只能引用本轮 catalog_search / catalog_expand 返回过的条目或对话里最近一份计划引用过的条目，'
