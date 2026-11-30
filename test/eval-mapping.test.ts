@@ -3,6 +3,7 @@
 // 提示词带固定目录，个别项不过校验时与产品同样部分采用（带 partial 与 dropped）；自定义实体样例与产品一样不调模型，按规则草稿打分、带 rules: true（#1268）；
 // 比较前先归一化表达式（#1371）：等价写法不扣分，结果带逐字段的期望 / 实际与判定，normalizeExpr 统一 CAST / :: 与函数写法（纯函数，不读库）；
 // #1395 起带类型上下文比较：与目标同型的转换函数视同裸列名，类型不一致仍算改
+// #1408：模型把主键与外键对调时，评测与产品一样传表上下文按源表主键兜底（主键改回、对调的外键删掉，记部分采用）
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { entityOf, type FieldType } from '../app/lib/canonical-model';
@@ -206,6 +207,23 @@ describe('映射评测跑分', () => {
       ],
     });
     expect(r).not.toHaveProperty('failed');
+  });
+
+  it('模型把主键与外键对调（#1408）：评测与产品一样把表上下文传给 adoptModelDraft，主键字段改回源表主键 card_no 判 ok，对调的外键删掉判 missing，记部分采用', async () => {
+    const c = caseNamed('membership-status');
+    const draft = perfectDraft(c);
+    // 期望是 membership_id → card_no、customer_id → member_id；模型把两者对调
+    const swapped: Record<string, string> = { membership_id: 'member_id', customer_id: 'card_no' };
+    draft.fields = draft.fields.map(f => (f.field in swapped ? { ...f, expr: swapped[f.field] } : f));
+    fakeLlm(setLlmFetch, () => json(draft));
+    const r = await runCase(c, PROVIDER);
+    // 规则草稿没有 customer_id，对调的外键被删掉
+    expect(parse(draftMapping(c.profile, entityOf(c.entity)!)).fields).not.toHaveProperty('customer_id');
+    expect(r).toMatchObject({ name: 'membership-status', partial: true });
+    expect(r).not.toHaveProperty('failed');
+    expect(r.dropped).toEqual(['fields.membership_id', 'fields.customer_id']);
+    expect(r.fields).toContainEqual({ field: 'membership_id', verdict: 'ok' });
+    expect(r.fields).toContainEqual({ field: 'customer_id', verdict: 'missing', expected: 'member_id' });
   });
 
   it('redactIssues：引号片段、多余的内容换成 <值>，不带 hint 与行列', () => {
