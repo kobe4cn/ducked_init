@@ -424,7 +424,7 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
   // 「已确认」由代码判定（#1438，决议第 5 条）：成员原话里点名的口径（request 里该项不是 unknown）才算已确认。代码补的两类
   // 假设都不满足（待复核的口径成员没点名、默认指向没有对应的口径项），模型自己写的假设的 confirmed 也不再采用，一律未确认。
   // 问题与假设改在拷贝上（计划卡读的是 validate_plan 带走的 plan，传入对象不动）；status 不是 needs_clarification 时不换问题。
-  // 不传 ambiguity 的三处调用（存草稿 tools.ts、填工作台 tools.ts、评测 score.ts）拿到的 plan 与原来完全一致
+  // 不传 ambiguity 的两处调用（存草稿 tools.ts、填工作台 tools.ts）拿到的 plan 与原来完全一致（评测 score.ts 自 #1464 起带本轮歧义判定）
   const planOut = ctx.ambiguity === undefined ? plan : {
     ...plan,
     questions: status === 'needs_clarification' && askedGroups.length ? askedGroups.flatMap(g => g.questions) : plan.questions,
