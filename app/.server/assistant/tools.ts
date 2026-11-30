@@ -347,7 +347,7 @@ export const TOOLS: AssistantTool[] = [
     external: false,
     run: async (actor, { plan }, ctx) => {
       // 本轮没调 catalog_search（有 priorPlan 的后续轮 retrieved 已预先填好，或只调了 catalog_expand）时按「没有歧义」传：
-      // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台、评测三处重新校验不传
+      // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）
       const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity ?? NO_AMBIGUITY });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；

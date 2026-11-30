@@ -201,7 +201,7 @@ const modeStatus = (mode: PlanMode): PlanStatus => {
  * 硬性与口径的问题（若有）照样列出，status 取最严重的。
  * ctx.ambiguity 是本轮 catalog_search 判好的歧义分组（judgeAmbiguity 的完整结果）：纯函数不读库，歧义只能从参数传进来；
  * 传了（validate_plan 工具一律传，本轮没搜索时传空的判定）就补待复核与默认指向的假设、模型假设改为未确认；
- * 不传（存草稿、填工作台、评测的重新校验）时问题与假设原样返回，行为与 #1438 之前一致
+ * 不传（存草稿、填工作台的重新校验）时问题与假设原样返回，行为与 #1438 之前一致
  */
 export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved: ReadonlySet<string>; ambiguity?: Ambiguity }): PlanCheck {
   const issues: PlanIssue[] = [];
