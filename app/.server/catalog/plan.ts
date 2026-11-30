@@ -13,7 +13,8 @@
 // 结果 status：invalid（结构或硬性不过、口径不相容）> unsupported（mode 是 unsupported）> needs_clarification
 // （mode 是 clarify，或点名的口径声明未知 / 需复核，或选中条目落在没有默认指向的歧义组里）> valid；mode 是 clarify / unsupported
 // 时计划本身合法，但对话的下一步是追问或说明做不到，所以 status 直接取这两种。「必须追问」只对成员原话点了名的口径判
-// （ctx.memberText，#1475；拿不到原话的调用方沿用 request 字段判），knowledge 没声明的派生 unknown（如 sum / avg 的单位）
+// （ctx.memberText，#1475：有原话只看原话，不要求 request 字段已填；原话没点、request 却填了的待复核声明照样补未确认假设；
+// 拿不到原话的调用方沿用 request 字段判），knowledge 没声明的派生 unknown（如 sum / avg 的单位）
 // 不算「未声明」、不追问，mode 是 unsupported 的计划也不判追问。request 里 unit / timeMeaning / taxIncluded /
 // refundDeducted / currency 写 unknown / not_applicable 不算明确要求，跳过该项比较；含税 / 扣退款 / 币种的定义声明为
 // not_applicable（如订单数）视为相容。语义哈希读时现算，不写进条目、不存库（写进去会让 diffCatalog 判全部条目有改动）。
@@ -205,7 +206,8 @@ const modeStatus = (mode: PlanMode): PlanStatus => {
  * 传了（validate_plan 工具一律传，本轮没搜索时传空的判定）就补待复核与默认指向的假设、模型假设改为未确认；
  * 不传（存草稿、填工作台的重新校验）时问题与假设原样返回，行为与 #1438 之前一致。
  * ctx.memberText 是成员本轮的原话（#1475）：「点了名的口径」用它判（namedClaimTypes），不传（计划卡、存草稿等拿不到
- * 原话的调用方）沿用 request 字段判；两处都只改「必须追问」的判定，口径相容性照旧看 request 字段
+ * 原话的调用方）沿用 request 字段判。有原话时点名不看 request 字段：原话点了、request 没填，待复核 / 未知声明照样追问；
+ * 原话没点、request 却填了，待复核声明补未确认假设。两处都只改「必须追问」的判定，口径相容性照旧只在 request 字段写了具体值时比较
  */
 export function validatePlan(input: unknown, ctx: {
   catalog: Catalog;
@@ -308,30 +310,33 @@ export function validatePlan(input: unknown, ctx: {
   // 代码补的假设（#1438）：成员没点名的待复核声明与按默认指向的作答，都往计划卡上加未确认的假设
   const assumptions: PlanAssumption[] = [];
   let clarifyNeeded = false;
+  // 原话点了名的口径（#1475）：有原话按原话判，不看 request 字段；没原话沿用 request 字段
+  const namedInText = ctx.memberText === undefined ? undefined : namedClaimTypes(ctx.memberText);
   const checkClaim = (type: ClaimType, e: MetricEntry) => {
     const asked = plan.request[REQUEST_FIELD[type]];
-    if (asked === 'not_applicable') return;
-    if (asked === undefined || asked === 'unknown') {
+    // 没原话时 request 写 not_applicable 整项跳过（#1475 之前的行为，不补假设）
+    if (!namedInText && asked === 'not_applicable') return;
+    const concrete = asked !== undefined && asked !== 'unknown' && asked !== 'not_applicable';
+    const named = namedInText ? namedInText.has(type) : concrete;
+    const member = e.knowledge?.claims?.find(c => c.type === type);
+    if (!named) {
       // 成员没点名的口径，定义上的声明待复核时不追问（#1438）：照常复用 / 起草，计划卡补一条未确认的假设。
-      // 这个口径在 request 里是 unknown（没点名）才算未确认；点了名仍走下面的口径检查（needs_clarification，现有行为）
-      const member = e.knowledge?.claims?.find(c => c.type === type);
+      // 有原话时「原话没点、request 却填了」也算没点名，同样补假设
       if (member?.needsReview) {
         assumptions.push({
           text: member.previous ? `${claimTypeLabel(type)}待复核，原为『${claimValueLabel(type, member.previous)}』` : `${claimTypeLabel(type)}待复核，依据已变`,
           confirmed: false,
         });
       }
-      return;
     }
     const label = claimTypeLabel(type);
     const declared = claimsOf(e).get(type) ?? 'unknown';
     // 含税 / 扣退款 / 币种对这个指标不适用（如订单数）时，任何要求都相容；unit / time_meaning 维持「不相等就不合」
     if (declared === 'not_applicable' && type !== 'unit' && type !== 'time_meaning') return;
     if (declared === 'unknown') {
-      const member = e.knowledge?.claims?.find(c => c.type === type);
       // 点名的口径在定义上未知 / 待复核才追问（#1438 决议第 1 条 b；点名 #1475 起按成员原话判，没原话沿用 request 字段）：
       // knowledge 没声明的派生 unknown（如 sum / avg 的单位）不算「未声明」，追问也补不出声明，不追问、不列问题
-      if (!member || (ctx.memberText !== undefined && !namedClaimTypes(ctx.memberText).has(type))) return;
+      if (!named || !member) return;
       let why: string;
       if (member.needsReview) why = member.previous ? `需复核（原为「${claimValueLabel(type, member.previous)}」，依据已变）` : '需复核（依据已变）';
       else why = '成员声明为未知';
@@ -341,6 +346,8 @@ export function validatePlan(input: unknown, ctx: {
       raise('needs_clarification');
       return;
     }
+    // 相容性只在 request 写了具体值时比较（#1470 代拍板第 2 条），与点没点名无关
+    if (!concrete) return;
     if (declared !== asked) {
       issues.push({
         path: `request.${REQUEST_FIELD[type]}`,
