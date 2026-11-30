@@ -83,13 +83,16 @@ describe('run_query', () => {
   const C = "WITH c AS (SELECT DATE '1990-05-17' AS birthday, 'sh' AS city)";
 
   it.each([
-    ['结果列直接起别名', `${C} SELECT birthday AS d, city FROM c`],
-    ['CTE 里的别名再被外层引用', `${C}, t AS (SELECT birthday AS d, city FROM c) SELECT d, city FROM t`],
-    ['基表 / CTE 引用带列别名表', `${C} SELECT d, city FROM c AS x(d)`],
-  ])('明文敏感字段起了别名（%s）也剔除：dropped 含别名，行里没有生日取值', async (_, sql) => {
+    ['结果列直接起别名', `${C} SELECT birthday AS d, city FROM c`, 'd'],
+    ['CTE 里的别名再被外层引用', `${C}, t AS (SELECT birthday AS d, city FROM c) SELECT d, city FROM t`, 'd'],
+    ['基表 / CTE 引用带列别名表', `${C} SELECT d, city FROM c AS x(d)`, 'd'],
+    // #1393：UNPIVOT 把敏感列转成新的值列 v、结构体字段访问 s.x 追前缀段
+    ['UNPIVOT 值列', `${C} SELECT v, city FROM (UNPIVOT (SELECT birthday::varchar AS x, city FROM c) ON x INTO NAME k VALUE v)`, 'v'],
+    ['结构体字段访问 s.x', `${C} SELECT s.x AS q, city FROM (SELECT struct_pack(x := birthday) AS s, city FROM c)`, 'q'],
+  ])('明文敏感字段起了别名（%s）也剔除：dropped 含别名，行里没有生日取值', async (_, sql, alias) => {
     const out = await run(await analyst(), sql);
     expect(out.columns).toEqual(['city']);
-    expect(out.dropped).toContain('d');
+    expect(out.dropped).toContain(alias);
     expect(JSON.stringify(out.rows)).not.toContain('1990-05-17');
   });
 

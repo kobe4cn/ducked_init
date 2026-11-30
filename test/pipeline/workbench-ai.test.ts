@@ -347,6 +347,9 @@ describe('AI 解读结果', () => {
     ['结果列直接起别名', `${C} SELECT birthday AS d, city FROM c`, 'd', '1990-05-17'],
     ['CTE 里的别名再被外层引用', `${C}, t AS (SELECT birthday AS d, city FROM c) SELECT d, city FROM t`, 'd', '1990-05-17'],
     ['掩码手机号列起别名', `${C} SELECT x_mobile_mask AS m, city FROM c`, 'm', '138****0000'],
+    // #1393：UNPIVOT 把敏感列转成新的值列 v、结构体字段访问 s.x 追前缀段
+    ['UNPIVOT 值列', `${C} SELECT v, city FROM (UNPIVOT (SELECT birthday::varchar AS x, city FROM c) ON x INTO NAME k VALUE v)`, 'v', '1990-05-17'],
+    ['结构体字段访问 s.x', `${C} SELECT s.x AS q, city FROM (SELECT struct_pack(x := birthday) AS s, city FROM c)`, 'q', '1990-05-17'],
   ])('明文敏感字段起了别名（%s）也剔除：预览与确认的 dropped 都含别名，发出的行里没有明文取值', async (_, sql, alias, value) => {
     await setSamples(true);
     const { received } = modelSays('客户分布在几个城市');
@@ -585,7 +588,7 @@ describe('AI 解读结果', () => {
 describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', () => {
   // 纯函数用例：开一个 :memory: DuckDB 拿 json_serialize_sql 的解析树（与 checkWorkbenchSql 同一来源；
   // 按 DuckDB 1.5.5 的解析树核对过：select 项的 alias / column_names、CTE 的 aliases、子查询表引用的 column_name_alias、
-  // 基表 column_name_alias、STAR 的 columns / rename_list / replace_list）
+  // 基表 column_name_alias、STAR 的 columns / rename_list / replace_list、UNPIVOT 表引用的 unpivot_names 与 pivots[i].entries）
   let instance: DuckDBInstance;
   let con: DuckDBConnection;
   beforeAll(async () => { instance = await DuckDBInstance.create(':memory:'); con = await instance.connect(); });
@@ -648,5 +651,19 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     await just('WITH t(b) AS (SELECT birthday AS d FROM silver.customer) SELECT b FROM t', ['d', 'b']);
     // 递归 CTE 没有星号、别名不带反向引用：输出名取锚点（left），别名链照旧追出来
     await just('WITH RECURSIVE t(b) AS (SELECT birthday::varchar AS x FROM silver.customer UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t', ['x', 'b']);
+  });
+
+  it('UNPIVOT 的值列与结构体字段访问也追得上（#1393）；普通限定名不误报', async () => {
+    // UNPIVOT：ON 子句的列（entries 里序列化成字面量）转成 VALUE 列（顶层 unpivot_names）里的行，NAME 列 k 的取值是列名、不是数据，不标敏感；
+    // 内层 birthday::varchar AS x 先进集合，VALUE 名 v 由 ON x 接上
+    await just("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT v FROM (UNPIVOT (SELECT birthday::varchar AS x FROM c) ON x INTO NAME k VALUE v)", ['x', 'v']);
+    // 结构体字段访问 s.x：column_names 的每一段都算引用，前缀 s 是派生敏感输出（struct_pack(x := birthday)），q 由此算出
+    await just("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT s.x AS q FROM (SELECT struct_pack(x := birthday) AS s FROM c)", ['s', 'q']);
+    // ON 子句带星号（ON * / ON COLUMNS(*)，star_expr）时展开出的列静态算不出，VALUE 列一律算敏感（宁可多剔）
+    await just("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT v FROM (UNPIVOT (SELECT birthday::varchar AS x FROM c) ON * INTO NAME k VALUE v)", ['x', 'v']);
+    await just("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT v FROM (UNPIVOT (SELECT birthday::varchar AS x FROM c) ON COLUMNS(*) INTO NAME k VALUE v)", ['x', 'v']);
+    // 回归（不误报）：普通的 t.col / c.city 前缀段不命中敏感名、也不在集合里
+    await just("WITH t AS (SELECT 'x' AS city) SELECT t.city FROM t", []);
+    await just("SELECT c.city FROM (SELECT 'x' AS city) c", []);
   });
 });
