@@ -50,6 +50,16 @@ function modeTable(title: string, groups: Record<PlanMode, GroupStats>) {
   }
 }
 
+// --conversation（#1439）：按整条对话评测（决议 #1429）——在测试库建（或复用）评测租户、灌黄金目录、排空投影刷新，
+// 再用真实的 assistantTurn 按题跑一轮、按最后一份计划判定；每个模型 3 次。模型列表用 --models=a,b,c（缺省只用 reasoning 档的一个），
+// 端点与 Key 仍走平台默认三项。动态 import：不带这个参数时本文件的行为完全不变
+const ARGS = process.argv.slice(2);
+if (ARGS.includes('--conversation')) {
+  const { runConversationEval } = await import('./eval-requirements/conversation');
+  await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '');
+  process.exit(0);
+}
+
 const startedAt = new Date();
 const rows = retrievalRows(GOLDEN_ALL);
 const split = (rs: RetrievalRow[]) => ({ tuning: groupByType(rs.filter(r => !r.holdout)), holdout: groupByType(rs.filter(r => r.holdout)) });
