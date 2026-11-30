@@ -100,7 +100,7 @@ describe('分析页', () => {
     expect(html).toMatch(new RegExp(`data-snapshot="${snapshot.id}"(?:(?!</tr>).)*data-snapshot-status="incomplete">数据不完整`, 's'));
     expect(html).toMatch(new RegExp(`data-snapshot="${complete.id}"(?:(?!</tr>).)*data-snapshot-status="available">可查看`, 's'));
     expect(html).toContain(`href="/analytics/snapshots/${snapshot.id}"`);
-  });
+  }, 300_000); // 每个用例都跑 publishedIdentitySources（平均 26.8 s，docs/test-plans/test-duration-report.md），加上默认模板打开时的 gold 任务和再跑一次 gold.rfm，沙箱 8 worker 高负载下超过全局 180 s（#1415）
 
   it('已过期的快照（即使带数据不完整标记）在列表中标为已过期、没有链接，直接打开返回 404', async () => {
     const { acme, snapshot } = await rfmSnapshot();

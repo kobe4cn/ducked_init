@@ -590,7 +590,7 @@ describe('点查接口', () => {
       expect(body.snapshots.some((s: { template: string }) => s.template === 'tag:value_tier')).toBe(body.serving_version === store.version);
     }
     await expect.poll(async () => (await lookup(`/api/v1/consumers/${consumer}`, key)).body.serving_version).toBe(next.version);
-  });
+  }, 300_000); // servedTenant 要跑 publishedIdentitySources、发布指标和标签、两次 drain，用例里再删掉标签定义重建一次服务库，沙箱 8 worker 高负载下超过全局 180 s（#1415）
 });
 
 /** 这个消费者在会员数据源里的一个源端 ID */
