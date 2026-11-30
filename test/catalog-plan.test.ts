@@ -603,6 +603,22 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
     expect(checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain).status).toBe('needs_clarification');
   });
 
+  it('有原话时点名不看 request 字段（#1475）：原话点了、request 没填仍追问；原话没点、request 填了的待复核声明补未确认假设', () => {
+    const c = claimedCatalog([{ type: 'refund_deducted', value: 'unknown', previous: 'yes', needsReview: true }]);
+    // 原话说「不扣退款」、模型没填 refundDeducted：按原话判点名，仍追问
+    const named = checkClaimed(c, claimedPlan(c, { dimensions: [] }), plain, '要看不扣退款的 GMV');
+    expect(named.status).toBe('needs_clarification');
+    expect(named.clarifyNeeded).toBe(true);
+    expect(named.issues[0]!.path).toBe('request.refundDeducted');
+    expect(named.plan!.assumptions).toEqual([]);
+
+    // 原话没点、request 却填了 refundDeducted：不追问，走 #1438 的补假设
+    const unnamed = checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain, '金额单位要元');
+    expect(unnamed.status).toBe('valid');
+    expect(unnamed.clarifyNeeded).toBe(false);
+    expect(unnamed.plan!.assumptions).toEqual([{ text: '是否扣除退款待复核，原为『是』', confirmed: false }]);
+  });
+
   it('unsupported 计划选中歧义组条目也不判追问（#1475）：clarifyNeeded 保持 false，status 仍是 unsupported；clarify 模式照旧', () => {
     const unsupported = planOf(undefined, { mode: 'unsupported', reason: '目录里的口径都含税，给不了不含税的' });
     const r = checkAmbiguous(unsupported, { ambiguous: true, groups: [revenueGroup()], defaults: [] });
