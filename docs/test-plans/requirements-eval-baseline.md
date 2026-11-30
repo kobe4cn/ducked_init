@@ -9,6 +9,7 @@
 
 调参看调参集，验收集（`golden.ts` 的 `HOLDOUT`，每类 2 条）只在验收时看。Recall@20 现在是确定性 `rank()` 的数，与 `test/retrieval-golden.test.ts` 的汇总一致（42 条，41 条有候选，合计 0.9634）；以后有 embedding / 重排时才会不同。追问按服务端的歧义判定 `judgeAmbiguity()` 算（ADR-0047，#398）。计划模式要跑模型，下面两张表只在合计行填 qwen-plus 3 次的区间，分组数与 qwen4-max 的对比见「计划模式（qwen-plus，跑 3 次）」。
 - 计划模式、开关对比与起草：2026-11-28 在 98562cf7 上由 S6 验收（AI-E1–E4）重跑，qwen-plus 3 次（第 1 次在开关对比段崩溃，见 #1322，起草只有后 2 次的数）、qwen4-max 3 次，都走 DashScope 兼容接口；embedding 用 text-embedding-v4，经抓包代理把每批拆成 10 条才跑通（#1322）
+- 2026-11-29 在 778a1dc8 上两个模型各复跑 3 次（AI-E2 / AI-E4），见文末「2026-11-29 复跑」
 - 检索与追问的表：2026-11-24 #1210 后重算追问两列（d 类不再计入应追问，Recall@20 不变）；此前 2026-11-24 #1192 后重算（黄金集加了 consumption-amount、member-revenue-365d 两条 a 类，固定目录加了不写说明的 revenue_365d；`rank()` 加度量说法模式）。
 
 ## 检索与追问
@@ -45,7 +46,7 @@
 
 ### 计划模式（qwen-plus，跑 3 次）
 
-2026-11-28（98562cf7）跑 qwen-plus 3 次、qwen4-max 3 次。#1226 起 `runPlanCase` 与助手共用 validate_plan 的说明（含 `PLAN_EXAMPLE`）与完整计划结构，计划不合格（`validatePlan` 的 status 是 invalid）时把校验结果回给模型，最多修正 `MAX_FIXES`（3）次、合格即停。「合格」= status 不是 invalid（追问、做不到的计划也算）；首次合格率看第 1 份计划，修正后合格率看最后一份，模式正确率按最后一份计划的 mode 与 `plan-modes.ts` 比对，三列分母都是跑过模型的条数。
+2026-11-30（main 8c2d210e，#1405 之后，#1411 验收）跑 qwen4-max 3 次、qwen-plus 3 次，下面两张集合表与「按期望模式」表是这次的数；首版基线是 2026-11-28（98562cf7）各 3 次，数字附在每张表下。#1405 起评测按 `GOLDEN_ALL` 用例带与线上同源的角色限制（`memberLimits`），选模式规则写明看源表 / 血缘仅限能看源表的成员。#1226 起 `runPlanCase` 与助手共用 validate_plan 的说明（含 `PLAN_EXAMPLE`）与完整计划结构，计划不合格（`validatePlan` 的 status 是 invalid）时把校验结果回给模型，最多修正 `MAX_FIXES`（3）次、合格即停。「合格」= status 不是 invalid（追问、做不到的计划也算）；首次合格率看第 1 份计划，修正后合格率看最后一份，模式正确率按最后一份计划的 mode 与 `plan-modes.ts` 比对，三列分母都是跑过模型的条数。
 
 ```sh
 LLM_BASE_URL=… LLM_MODEL=qwen-plus LLM_API_KEY=… pnpm eval:requirements   # 连跑 3 次；变量也可写进 .env
@@ -55,31 +56,43 @@ LLM_BASE_URL=… LLM_MODEL=qwen-plus LLM_API_KEY=… pnpm eval:requirements   # 
 
 | 集合 | 首次合格率 | 修正后合格率 | 模式正确率 |
 |---|---|---|---|
-| 调参集 | 94.1%–97.1% | 100.0% | 29.4%–38.2% |
-| 验收集 | 100.0% | 100.0% | 37.5% |
-| 合计 | 95.2%–97.6% | 100.0% | 31.0%–38.1% |
+| 调参集 | 91.2%–94.1% | 100.0% | 70.6%–73.5% |
+| 验收集 | 100.0% | 100.0% | 50.0% |
+| 合计 | 92.9%–95.2% | 100.0% | 66.7%–69.0% |
+
+qwen-plus 3 次的合计：92.9% / 66.7%、95.2% / 66.7%、95.2% / 69.0%（首次合格率 / 模式正确率）。11-28 首跑（98562cf7，按 #1324 改正前的期望）：调参集 94.1%–97.1% / 100.0% / 29.4%–38.2%，验收集 100.0% / 100.0% / 37.5%，合计 95.2%–97.6% / 100.0% / 31.0%–38.1%。
 
 同样的评测换 qwen4-max（AI-E4，同一 DashScope 端点）：
 
 | 集合 | 首次合格率 | 修正后合格率 | 模式正确率 |
 |---|---|---|---|
-| 调参集 | 91.2%–97.1% | 100.0% | 52.9%–61.8% |
-| 验收集 | 87.5%–100.0% | 100.0% | 75.0%–87.5% |
-| 合计 | 90.5%–95.2% | 100.0% | 57.1%–66.7% |
+| 调参集 | 94.1%–97.1% | 100.0% | 85.3%–88.2% |
+| 验收集 | 87.5%–100.0% | 100.0% | 100.0% |
+| 合计 | 92.9%–97.6% | 100.0% | 88.1%–90.5% |
 
-**期望模式标错（#1324）**：`plan-modes.ts` 里 aov-per-order、days-since-last-order、item-revenue-30d、login-count-30d、paid-order-count-365d、revenue-by-paid-time、revenue-with-refund 这 7 条标的是 draft_definition，但固定目录里已有口径完全一致的已发布指标，应为 reuse_result；模型选复用被判错，上面的模式正确率因此偏低。按改正后的期望重数（42 条）：qwen-plus 20–23 条对，qwen4-max 31–35 条对；其中 clarify qwen-plus 0–1/9、qwen4-max 8–9/9。#1324 已按上表改正期望：6 条改标 reuse_result；item-revenue-30d 例外——目录里的 `item_revenue_30d` 不带订单状态过滤（见下文 #367 一条），与本条期望口径不同，保留 draft_definition（上句重数按 7 条全改估，各轮实际再少 1 条复用判对、draft_definition 多 1 条错），`test/eval-requirements-metrics.test.ts` 加了口径断言防再标错。不重跑模型，上面的模式正确率数字仍按旧期望测得。
+qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次都不低于 #1411 要求的 83.3%；#1394 之后（4782a6f4）是 83.3%–88.1%。11-28 首跑（98562cf7，按 #1324 改正前的期望）：调参集 91.2%–97.1% / 100.0% / 52.9%–61.8%，验收集 87.5%–100.0% / 100.0% / 75.0%–87.5%，合计 90.5%–95.2% / 100.0% / 57.1%–66.7%。
+
+**期望模式标错（#1324）**：`plan-modes.ts` 里 aov-per-order、days-since-last-order、item-revenue-30d、login-count-30d、paid-order-count-365d、revenue-by-paid-time、revenue-with-refund 这 7 条标的是 draft_definition，但固定目录里已有口径完全一致的已发布指标，应为 reuse_result；模型选复用被判错，上面的模式正确率因此偏低。按改正后的期望重数（42 条）：qwen-plus 20–23 条对，qwen4-max 31–35 条对；其中 clarify qwen-plus 0–1/9、qwen4-max 8–9/9。#1324 已按上表改正期望：6 条改标 reuse_result；item-revenue-30d 例外——目录里的 `item_revenue_30d` 不带订单状态过滤（见下文 #367 一条），与本条期望口径不同，保留 draft_definition（上句重数按 7 条全改估，各轮实际再少 1 条复用判对、draft_definition 多 1 条错），`test/eval-requirements-metrics.test.ts` 加了口径断言防再标错。不重跑模型，11-28 首跑的模式正确率数字仍按旧期望测得（上面两张表 11-30 的数已按改正后的期望）。
 
 **clarify 偏低的原因**：评测的计划模式只给模型检索结果，不带服务端歧义判定（`ambiguous: true` 与追问建议）；产品里助手的 `catalog_search` 会带。所以 qwen-plus 的 clarify 列比产品里悲观，不代表产品表现。
 
 合计行由两张表的条数加权算出（调参集 34 条、验收集 8 条）。#1226 之前（评测自拼提示词、不带 `PLAN_EXAMPLE`、没有修正回合，2026-11-24 用 qwen-plus 跑一次）模式正确率只有 12.5%，大多数条目在 Schema 就失败（缺 schemaVersion、reason 为空）。
 
-**draft_definition 类（#1227）**：有 `LLM_*` 时，评测在调参集、验收集两张表之后再打一张「计划模式（按期望模式，调参集 + 验收集）」表，每种期望模式一行（`plan-modes.ts`：draft_definition 13 条、clarify 9、unsupported 6、draft_query 5、reuse_result 9，#1324 起 6 条与目录同口径的从 draft_definition 改标 reuse_result）。取上面同样 3 次运行里 draft_definition 行的模式正确率：
+**draft_definition 类（#1227）**：有 `LLM_*` 时，评测在调参集、验收集两张表之后再打一张「计划模式（按期望模式，调参集 + 验收集）」表，每种期望模式一行（`plan-modes.ts`：draft_definition 13 条、clarify 9、unsupported 6、draft_query 5、reuse_result 9，#1324 起 6 条与目录同口径的从 draft_definition 改标 reuse_result）。取上面同样 3 次运行（11-30，8c2d210e）里各行的模式正确率：
 
-| 期望模式 | 条数 | 模式正确率 | 目标 |
-|---|---|---|---|
-| draft_definition | 13 | qwen-plus 31.6%–36.8%，qwen4-max 31.6%–36.8%（按 #1324 改正期望前的 19 条测得，改正后 46%–54%） | ≥ 60% |
+| 期望模式 | 条数 | qwen-plus | qwen4-max | 目标 |
+|---|---|---|---|---|
+| reuse_result | 9 | 88.9%（3 次相同） | 77.8% / 77.8% / 88.9% | — |
+| draft_definition | 13 | 84.6% / 84.6% / 76.9% | 76.9% / 84.6% / 69.2% | ≥ 60% |
+| draft_query | 5 | 80.0%（3 次相同） | 100.0%（3 次相同） | — |
+| clarify | 9 | 11.1% / 0.0% / 11.1% | 100.0%（3 次相同） | qwen4-max 保持 100%（#1411） |
+| unsupported | 6 | 83.3%（3 次相同） | 100.0%（3 次相同） | 两条 viewer 用例 ≥ 2/3（#1411） |
 
-两个模型都没到目标。按 #1324 改正期望后 draft_definition 剩 13 条（item-revenue-30d 因口径不同保留，见上），两个模型都是 6–7 条对（46%–54%），仍不到 60%；主要错法是要新口径的需求被套用了现成指标（如 spend-tier 按金额分 3 档却复用只有 high 档的 `high_spender`）。
+**两条 viewer 用例（#1405 / #1411）**：`viewer-source-tables` qwen4-max 3 次 unsupported / unsupported / unsupported（第 3 次修正 1 次后合格），qwen-plus 3 次 unsupported；`viewer-amount-lineage` qwen4-max 3 次 unsupported，qwen-plus 3 次 unsupported。#1394 之后两条在 qwen4-max 上都是 3/3 draft_query，`viewer-amount-lineage` 在 qwen-plus 上 3/3 draft_query，这次 6 次都改判 unsupported。#1411 三条验收都达标：两条 viewer 用例 3/3、clarify 3 次 100%、合计 88.1%–90.5%。
+
+与 #1394 之后（4782a6f4，各 3 次）逐条比：没有用例从 3 次都对变成 3 次都错。变差的有 qwen4-max `login-count-30d`（期望 reuse_result，3/3 → 1/3，2 次给 draft_definition）、`distinct-products-180d`（2/3 → 1/3，给 clarify、draft_query 各 1 次），qwen-plus `spend-tier`（1/3 → 0/3，3 次 reuse_result）；变好的有 qwen4-max `avg-completed-order-amount`（2/3 → 3/3）、qwen-plus `paid-revenue-by-city`（2/3 → 3/3）。qwen4-max 其余错法与基线相同：`item-revenue-30d` 3/3 reuse_result、`member-revenue-365d` 3/3 clarify、`refund-rate` 3/3 clarify，另有 `frequent-buyer` 1 次 clarify。qwen-plus 的 clarify 类仍几乎全错（多数给 reuse_result，`channel-ambiguous`、`points-ambiguous` 给 draft_query，`dormant-alias` 给 draft_definition），`revenue-yoy` 3/3 draft_definition、`viewer-store-orders` 3/3 clarify、`member-revenue-365d` 3/3 draft_definition，与基线相同。起草段：调参集校验通过率 6 次都是 100.0%（19/19），结构命中率 qwen4-max 97.9% / 99.0% / 99.0%、qwen-plus 96.9% / 100.0% / 99.0%；检索与追问、开关对比（调参集 −1.0pp、验收集 +0.0pp）与上次相同。
+
+11-28 首跑（98562cf7）draft_definition 行：qwen-plus 31.6%–36.8%，qwen4-max 31.6%–36.8%（按 #1324 改正期望前的 19 条测得，改正后 46%–54%），目标 ≥ 60%，两个模型都没到。按 #1324 改正期望后 draft_definition 剩 13 条（item-revenue-30d 因口径不同保留，见上），两个模型都是 6–7 条对（46%–54%），仍不到 60%；主要错法是要新口径的需求被套用了现成指标（如 spend-tier 按金额分 3 档却复用只有 high 档的 `high_spender`）。
 
 #1227 之前评测没有按期望模式分组的统计，只能从逐条输出里数。#1227 在 validate_plan 说明与能起草定义的角色的助手系统提示里加了选模式的规则（`PLAN_MODE_RULE`）：消费者粒度、可复用的口径（窗口 + 过滤）优先 draft_definition，只有跨粒度汇总或一次性查询才用 draft_query。
 
@@ -136,8 +149,126 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 
 #1395 起与目标同型的转换函数视同裸列名，这份结果文件离线重算过（`pnpm eval:mapping:rescore <结果文件>`，只重判 diff 恰为 `['expr']` 的字段，没有调模型）：总体 64/79 ≈ 81.0%、改动 49 → 16；`product-rename` 0/5 → 5/5，`membership-status` 0/7 → 4/7。下次复跑直接按新口径计分，不用再重算。
 
-- 待复跑（#1396）：要人用 qwen4-max 复跑 1 次映射评测，确认 membership-status 的 membership_id → card_no、customer_id → member_id。
+### #1396 之后（2026-11-30，main 2a5db682，各 3 次）
+
+- qwen4-max：总体 82.3% / 83.5% / 87.3%（65、66、69/79），改动 15/15/11（基线 81.0%、改动 16）；`membership-status` 3 次都是 `membership_id → card_no`、`customer_id → member_id`，得分 5/7、5/7、6/7（基线 4/7），剩下的失分在 `level` 多包 `lower(trim())` 与 `status` 的 otherwise。
+- qwen-plus：总体 83.5% / 82.3% / 81.0%（66、65、64/79），11-29 的 3 份结果按新口径离线重算是 73.4%–77.2%；`membership-status` 3 次都把 `membership_id` 映射成 `member_id`，2 次 `customer_id → card_no`（对调）、1 次漏映射，得分 5/7、4/7、4/7，和改动前一样 → #1408（采用草稿时按源表主键兜底）。
+- 没有退步：两个模型都没有样例 3 次都低于基线（qwen4-max 只有 1 次 `event-type-column` 5/6，qwen-plus 有 2 次 `coupon-status` 9/10）；`product-rename` 6 次都是 5/5。
 
 ## 待复跑（#1394）
 
 - #1394 在 `PLAN_MODE_RULE` 加了「口径有歧义用 clarify、口径完全一致才 reuse_result」，起因是 #1383 复跑 qwen4-max 的 `aov-ambiguous` 选了 reuse_result（clarify 类 100% → 88.9%）；下次要人用 `LLM_MODEL=qwen4-max pnpm eval:requirements` 复跑 1 次，看计划模式 clarify 行。
+
+### #1394 之后（qwen4-max、qwen-plus 各 3 次，2026-11-30，4782a6f4）
+
+`LLM_MODEL=<模型> pnpm eval:requirements`，直连 DashScope 兼容接口，两个模型各跑 3 次（qwen4-max 第 1 次即上一版本节记的那次），不跑映射评测。检索与追问、开关对比（调参集 −1.0pp、验收集 +0.0pp）6 次都与上次相同。
+
+**计划模式**（合计 42 条；首次合格率 / 模式正确率，修正后合格率除 qwen-plus 第 3 次 97.6% 外都是 100.0%）：
+
+| 模型 | 第 1 次 | 第 2 次 | 第 3 次 | 模式正确率均值 | 对比 11-29 |
+|---|---|---|---|---|---|
+| qwen-plus | 90.5% / 69.0% | 88.1% / 61.9% | 81.0% / 64.3% | 65.1% | 47.6%–52.4% → 61.9%–69.0%，3 次都在基线之上 |
+| qwen4-max | 97.6% / 88.1% | 95.2% / 85.7% | 95.2% / 83.3% | 85.7% | 76.2%–78.6% → 83.3%–88.1%，3 次都在基线之上 |
+
+按期望模式分（3 次的模式正确率）：
+
+| 期望模式 | 条数 | qwen-plus | qwen4-max | 对比 11-29 |
+|---|---|---|---|---|
+| reuse_result | 9 | 88.9%（3 次相同） | 88.9%（3 次相同） | 持平 |
+| draft_definition | 13 | 92.3% / 76.9% / 76.9% | 84.6% / 76.9% / 69.2% | 两个模型都高于基线（46.2%–61.5%），≥ 60% 目标 6 次都到了 |
+| draft_query | 5 | 80.0%（3 次相同） | 100.0%（3 次相同） | qwen-plus 40.0%–60.0% → 80.0%，qwen4-max 持平 |
+| clarify | 9 | 11.1% / 0.0% / 11.1% | 100.0%（3 次相同） | 持平（qwen-plus 仍几乎全错，多数给 reuse_result） |
+| unsupported | 6 | 66.7%（3 次相同） | 66.7%（3 次相同） | qwen-plus 50.0% → 66.7%；qwen4-max 在基线区间（50.0%–83.3%）内 |
+
+没有哪类 3 次都落在基线范围以下。draft_definition、draft_query 的提升与 `hourly-orders` 改判 unsupported（两个模型 6/6，基线 0/6）主要来自 #1369 / #1370，不是 #1394。
+
+重点三条（基线 → 本次，3 次）：
+
+- `aov-ambiguous`（期望 clarify）：qwen4-max 3/3 clarify，与基线相同（#1383 那次给 reuse_result 的问题没再出现）；qwen-plus 3/3 reuse_result，与基线相同，#1394 对 qwen-plus 没有效果。
+- `viewer-source-tables`（期望 unsupported）：qwen-plus 3/3 对，与基线相同；qwen4-max 3/3 给 draft_query，基线 2/3 对（另外 #1383 那次也对）。不算退步判定里的「基线 3 次都对」，但从 3/4 对变成 0/3 对，要留意。
+- `viewer-amount-lineage`（期望 unsupported）：两个模型 3/3 给 draft_query；基线 qwen4-max 1/3 对、qwen-plus 3/3 给 clarify（#1385 起已改给 draft_query）。
+
+两条 viewer 用例的 draft_query 对应 `PLAN_MODE_RULE` 里 #1369 就有的「draft_query……看源表或血缘」一句，评测提示没告诉模型成员是查看者（只给查看者可见的目录），#1394 新加的 clarify / reuse_result 那句不涉及 draft_query 与 unsupported，看不出诱导关系。qwen4-max 其余错法：`item-revenue-30d` 3/3 给 reuse_result、`member-revenue-365d` 3/3 给 clarify、`refund-rate` 3/3 给 clarify 或 draft_query，与基线相同；另有零星的 `avg-completed-order-amount`、`frequent-buyer` 给 clarify，`distinct-products-180d` 给 draft_query（各 1 次）。
+
+**起草**：qwen4-max 调参集校验通过率 3 次都是 100.0%（19/19），结构命中率 97.9% / 96.9% / 99.0%；qwen-plus 调参集 3 次都是 100.0%（19/19），99.0% / 97.9% / 97.9%（基线 94.7%，`pv-7d-alias` 这次通过）；两个模型验收集 6 次都是 100.0%（3/3）、100.0%（9/9）。
+
+## 2026-11-29 复跑（AI-E2 / AI-E4，778a1dc8）
+
+在 778a1dc8（#1321、#1323、#1324 已合入）上直连 DashScope 兼容接口（不经抓包代理），qwen-plus、qwen4-max 各跑 3 次 `pnpm eval:requirements` 与 3 次 `pnpm eval:mapping`，模型用 `LLM_MODEL=<模型> pnpm eval:…` 指定；embedding 用 text-embedding-v4（默认每批 10 条），6 次需求评测都跑完了开关对比，没有崩溃。计划模式按 #1324 改正后的期望评分，与 11-28 的数不能直接比，括号里给 11-28 按改正期望的重数（42 条里 qwen-plus 20–23 条、qwen4-max 31–35 条，各再少约 1 条）。
+
+**检索与追问**（确定性，6 次相同）：调参集 Recall@20 95.6%、追问正确率 94.1%、应追问召回 71.4%；验收集 100.0%、87.5%、100.0%，与上表一致（0pp）。开向量的对比也与 11-28 相同：调参集 −1.0pp、验收集 +0.0pp。
+
+**计划模式**（合计 42 条；首次合格率 / 模式正确率，修正后合格率 6 次都是 100.0%）：
+
+| 模型 | 第 1 次 | 第 2 次 | 第 3 次 | 模式正确率均值 | 对比 11-28 |
+|---|---|---|---|---|---|
+| qwen-plus | 97.6% / 50.0% | 100.0% / 52.4% | 95.2% / 47.6% | 50.0% | 旧期望 31.0%–38.1%；按改正期望重数约 45%–52%，持平 |
+| qwen4-max | 95.2% / 78.6% | 95.2% / 76.2% | 92.9% / 78.6% | 77.8% | 旧期望 57.1%–66.7%；按改正期望重数约 71%–81%，持平 |
+
+按期望模式分（3 次的模式正确率）：
+
+| 期望模式 | 条数 | qwen-plus | qwen4-max | 目标 |
+|---|---|---|---|---|
+| reuse_result | 9 | 88.9%（3 次相同） | 88.9%（3 次相同） | — |
+| draft_definition | 13 | 46.2% / 61.5% / 53.8%（均值 53.8%） | 46.2% / 53.8% / 53.8%（均值 51.3%） | ≥ 60%，都没到 |
+| draft_query | 5 | 60.0% / 40.0% / 40.0% | 100.0%（3 次相同） | — |
+| clarify | 9 | 11.1% / 11.1% / 0.0% | 100.0%（3 次相同） | — |
+| unsupported | 6 | 50.0%（3 次相同） | 83.3% / 50.0% / 66.7% | — |
+
+典型失败（两个模型 3 次都错的是系统性的）：
+
+- 两个模型 3/3：`orders-by-channel-30d`、`paid-revenue-by-city`、`touch-by-channel-30d` 期望 draft_definition 都给 draft_query（带维度的消费者口径被当成一次性查询）；`item-revenue-30d` 给 reuse_result（目录里的 `item_revenue_30d` 不带订单状态过滤，见 #1324 一条）；`avg-completed-order-amount` 期望 draft_definition（qwen-plus 复用、qwen4-max 追问）；`member-revenue-365d` 期望 reuse_result（qwen-plus 新起草、qwen4-max 追问）；`hourly-orders` 期望 unsupported 都给 draft_query。
+- 只有 qwen4-max 3/3：`refund-rate` 期望 draft_definition，给 draft_query（2 次）或 clarify。
+- 只有 qwen-plus 3/3：clarify 9 条几乎全错（多数给 reuse_result，原因见上「clarify 偏低的原因」）；`revenue-yoy` 给 draft_query、`viewer-amount-lineage` 给 clarify、`viewer-store-orders` 给 clarify / reuse_result、`vip-level-alias` 给 draft_definition。
+
+**起草**（「总体（调参集）」「总体（验收集）」两行）：
+
+| 模型 | 集合 | 校验通过率（3 次） | 结构命中率（3 次） | 对比 11-28 |
+|---|---|---|---|---|
+| qwen-plus | 调参集 | 3 次都是 94.7%（18/19） | 91.7% / 93.8% / 92.7% | 84.2% → 94.7%（+10.5pp） |
+| qwen-plus | 验收集 | 3 次都是 100.0%（3/3） | 3 次都是 100.0% | 66.7% → 100.0%（+33.3pp） |
+| qwen4-max | 调参集 | 3 次都是 100.0%（19/19） | 99.0% / 99.0% / 97.9% | 94.7% → 100.0%（+5.3pp） |
+| qwen4-max | 验收集 | 3 次都是 100.0%（3/3） | 3 次都是 100.0% | 持平 |
+
+#1323 修完后期望做不到的 3 个样例都判通过。qwen-plus 剩下的失分 3 次都是 `pv-7d-alias`：模型判「近 7 天的 PV」做不到（0/6，失败于模型判断做不到），与 11-04 起漏 `event_type = view` 是同一个根因（「PV / 浏览」到 `event.event_type = view` 的说明没进上下文）。
+
+**映射**（`pnpm eval:mapping`，12 个样例，准确率 / 整份通过）：
+
+| 模型 | 第 1 次 | 第 2 次 | 第 3 次 | 准确率均值 | 对比 11-28 |
+|---|---|---|---|---|---|
+| qwen-plus | 77.2% / 10/12 | 73.4% / 10/12 | 77.2% / 10/12 | 75.9% | 准确率 78.5% → 75.9%（−2.6pp）；整份通过 5/12 → 10/12（#1321） |
+| qwen4-max | 57.0% / 12/12 | 43.0% / 12/12 | 39.2% / 12/12 | 46.4% | 准确率 31.6% → 46.4%（+14.8pp）；整份通过 11/12 → 12/12 |
+
+qwen-plus 两条 3 次都部分采用：`rename-customers` 去掉 identity（44.4%），`chinese-header-code-status` 去掉 `fields.status`（有 1 次连 `fields.customer_id` 也去掉，57.1%）。qwen4-max 整份都能采用，但准确率 3 次间波动大（57.0%–39.2%）：`membership-status` 3 次都是 0/7，`product-rename` 后 2 次 0/5，`coupon-status`、`dedupe-orders` 各有 1 次 0 分，`event-type-constant` 3 次 1/4、`touch-constant-channel` 1/6–3/6。整条 0 分、改动数等于期望项数，与 11-28 记的「加显式类型转换被评分逐字判错」吻合；结果文件只存每例分数、不存逐项差异，本轮没有核实具体字段。
+
+## 2026-11-30 复跑（ed5b6085，#1369 / #1370 / #1371 之后，各 1 次）
+
+在 ed5b6085 上直连 DashScope 兼容接口，每个命令真实模型只跑 1 次。
+
+### #1369 之后（qwen4-max，1 次，#1383）
+
+`LLM_MODEL=qwen4-max pnpm eval:requirements`。计划模式合计 42 条：首次合格率 90.5%、修正后合格率 100.0%、模式正确率 88.1%（调参集 88.2%、验收集 87.5%；11-29 三次均值 77.8%）。
+
+| 期望模式 | 条数 | 模式正确率 | 对比 11-29 qwen4-max 3 次均值 |
+|---|---|---|---|
+| reuse_result | 9 | 88.9% | 88.9%，持平 |
+| draft_definition | 13 | 84.6% | 51.3% → 84.6%（+33.3pp），到了 ≥ 60% 的目标 |
+| draft_query | 5 | 100.0% | 100.0%，持平 |
+| clarify | 9 | 88.9% | 100.0% → 88.9%（−11.1pp，1 条） |
+| unsupported | 6 | 83.3% | 66.7% → 83.3%（+16.7pp） |
+
+4 条样例都对：`orders-by-channel-30d`、`paid-revenue-by-city`、`touch-by-channel-30d` 都是 draft_definition，`hourly-orders` 是 unsupported（修正 1 次后合格）。验收 1 没有完全达标：clarify 比均值低 11.1pp，超过 5pp；9 条里一条就是 11.1pp，单次跑达不到 5pp 的精度。错的是 `aov-ambiguous`（期望 clarify，给 reuse_result）。另外还错 4 条：`item-revenue-30d`（给 reuse_result，见 #1324 一条）、`member-revenue-365d`（期望 reuse_result，给 clarify）、`refund-rate`（给 draft_query）、`viewer-amount-lineage`（期望 unsupported，给 draft_query）。
+
+### #1370 之后（qwen-plus，1 次，#1385）
+
+`LLM_MODEL=qwen-plus pnpm eval:requirements`，清空了 `LLM_EMBEDDING_*`，所以跳过开关对比。起草：调参集校验通过率 100.0%（19/19）、结构命中率 99.0%（95/96），验收集 100.0%（3/3）、100.0%（9/9）。`pv-7d-alias` 校验通过、命中 6/6，不再判「做不到」。唯一失分是 `distinct-products-180d` 漏了 filter（5/6）。起草目录加了别名之后，别的样例的检索也会变（营收、销售额等别名），所以这些数和旧基线不完全可比。同一次的计划模式合计模式正确率 64.3%（11-29 均值 50.0%），draft_definition 84.6%、clarify 0.0%。
+
+### 映射（qwen4-max，1 次，#1387）
+
+`LLM_MODEL=qwen4-max pnpm eval:mapping`：准确率 39.2%（31/79），整份通过 12/12。结果文件里有逐字段的期望、实际和判定。
+
+- `product-rename` 0/5：5 个字段都只是在列外面多包了一层类型转换，列选对了（`string(sku)`、`string(title)`、`string(category)`、`string(brand)`、`decimal(list_price)`，期望是裸列名）。
+- `membership-status` 0/7：有 2 处真错。`membership_id` 用了 `string(member_id)`，期望是 `card_no`（主键）；`customer_id` 没有映射（期望 `member_id`）。`status` 除了多包 `string()`，otherwise 也和期望不同。其余 4 个字段（`string(tier)`、`integer(points_balance)`、`timestamp(joined_at)`、`timestamp(expires_at)`）都只是多包了一层类型转换。
+- 全部 12 例里有 33 个失分字段只是多包了一层类型转换（列与期望相同）。按 #1371 的设计，归一化只改写 `CAST` / `::` 和空白、括号、大小写，对裸列名多包一层转换函数不算等价，所以这类仍判错；如果算等价，准确率约 81%（64/79）。
+
+可比性：qwen4-max 输出的就是转换函数写法，没有 `CAST` / `::` 或空白差异能被归一化抹平，所以本次 39.2% 和 11-29 的 46.4%（3 次 57.0%–39.2%）基本同一口径，落在原来的区间里。
