@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { assistantConversations, knowledgeAliases } from '../../app/.server/db/schema';
 import { appendTurn, ASSISTANT_CONTEXT } from '../../app/.server/assistant/conversations';
+import { NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
 import { retireAlias } from '../../app/.server/knowledge/aliases';
 import { listProposals, proposeKnowledge, rejectProposal } from '../../app/.server/knowledge/proposals';
 import { decryptForTenant } from '../../app/.server/secrets';
@@ -210,10 +211,10 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     }]);
     expect(stored[0].candidates).toHaveLength(3);
 
-    // 续写一轮：交给模型的历史不含 choices
+    // 续写一轮：交给模型的历史不含 choices（问的那轮退回多了一次，#1441，续写是第 4 次请求）
     expect((await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).status).toBe(200);
-    expect(JSON.stringify(received[2].body.messages)).not.toContain('candidates');
-    expect(JSON.stringify(received[2].body.messages)).not.toContain('missing');
+    expect(JSON.stringify(received[3].body.messages)).not.toContain('candidates');
+    expect(JSON.stringify(received[3].body.messages)).not.toContain('missing');
   });
 
   it('这几种情况都不带未命中组：词超过 20 字或含空白（关键词照常命中）、词命中了条目名称', async () => {
@@ -239,13 +240,14 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     // 卡片：index 是带 chosen 的 user 消息（下标 2）的下标，未命中点选的 kind 是 alias（记为别名），名称取自分析师自己的目录
     expect(picked.askCard).toEqual({ index: 2, term: '实际支付', entryId: 'field:order.amount', name: '实付金额', kind: 'alias' });
 
-    // 服务端生成的用户消息：词从存着的未命中组反查、名称从自己的目录取（不收客户端传来的词或候选列表）
+    // 服务端生成的用户消息：词从存着的未命中组反查、名称从自己的目录取（不收客户端传来的词或候选列表）。
+    // 问的那轮检索过但没出计划卡：#1441 兜底退回一次，模型仍只答文字 → 存进对话的答复末尾带固定提示，点选是第 4 次请求
     const GENERATED = '『实际支付』指的是 〈实付金额〉（field:order.amount）';
-    const sent = received[2].body.messages
+    const sent = received[3].body.messages
       .filter((m: { role: string }) => m.role !== 'system' && m.role !== 'tool')
       .map((m: { content: string }) => m.content);
-    expect(sent).toEqual(['按实际支付看看', '先给你最接近的几个条目', GENERATED]);
-    expect(JSON.stringify(received[2].body.messages)).not.toContain('chosen');
+    expect(sent).toEqual(['按实际支付看看', `先给你最接近的几个条目\n${NO_PLAN_SUFFIX}`, GENERATED]);
+    expect(JSON.stringify(received[3].body.messages)).not.toContain('chosen');
 
     // 读回：user 消息带 chosen（kind: missing），它后面的 assistant 消息（下标 3）带一样的卡片；卡片读时组装、不存库
     const { conversation } = await (await client.get(`/assistant?id=${first.conversationId}`)).json();
@@ -287,11 +289,11 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     expect(none).not.toHaveProperty('askCard');
 
     const GENERATED = '『实际支付』不是这些候选里的任何一个';
-    const sent = received[2].body.messages
+    const sent = received[3].body.messages // 问的那轮退回过一次（#1441），「都不是」是第 4 次请求
       .filter((m: { role: string }) => m.role !== 'system' && m.role !== 'tool')
       .map((m: { content: string }) => m.content);
     expect(sent.at(-1)).toBe(GENERATED);
-    expect(JSON.stringify(received[2].body.messages)).not.toContain('chosen');
+    expect(JSON.stringify(received[3].body.messages)).not.toContain('chosen');
     const { conversation } = await (await client.get(`/assistant?id=${first.conversationId}`)).json();
     expect(conversation.messages[2]).toEqual({ role: 'user', content: GENERATED });
     expect(JSON.stringify(conversation)).not.toContain('askCard');
@@ -304,8 +306,8 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     expect((await post(client, { conversationId: ambiguousId, choice: { entryId: null } })).status).toBe(400);
     const plainId = await appendTurn(analyst, null, { userText: '客户是什么', reply: '客户是消费者实体', toolsUsed: ['catalog_search'] });
     expect((await post(client, { conversationId: plainId, choice: { entryId: null } })).status).toBe(400);
-    // 这两条 400 都没请求模型（只有「都不是」成功的那一轮多了一次请求）
-    expect(received).toHaveLength(3);
+    // 这两条 400 都没请求模型（问的那轮退回多了一次，「都不是」再加一次）
+    expect(received).toHaveLength(4);
   });
 
   it('choice 核对：点选不在候选里 / 不在自己目录里的条目、与 message 同给、entryId 不是字符串也不是 null 时 400 且不请求模型；别人的对话 404', async () => {
@@ -328,6 +330,6 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     // 别人的对话：没被分享（管理员也一样）按 404，不泄露存在性
     expect((await post(peer, { conversationId: id, choice: { entryId: 'field:order.amount' } })).status).toBe(404);
     expect((await post(peer, { conversationId: id, choice: { entryId: null } })).status).toBe(404);
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3); // 400 与 404 都不请求模型，仍只有问的那轮的 3 次（含一次退回，#1441）
   });
 });
