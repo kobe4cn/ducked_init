@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { assistantConversations, assistantConversationShares, auditLogs, dslVersions, knowledgeAliases } from '../../app/.server/db/schema';
 import { appendTurn, ASSISTANT_CONTEXT, historyTurns, type StoredMessage } from '../../app/.server/assistant/conversations';
-import { MAX_HISTORY } from '../../app/.server/assistant/loop';
+import { MAX_HISTORY, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
 import { catalogFor } from '../../app/.server/assistant/tools';
 import type { PlanCardView } from '../../app/.server/assistant/plan-card';
 import { semanticHash } from '../../app/.server/catalog/plan';
@@ -444,14 +444,16 @@ describe('助手对话', () => {
 
   it('catalog_search 判为歧义的那一轮带结构化候选（⑥-3）：POST 返回与 ?id= 读回的 assistant 消息都带 choices（词加带名称的候选），sealed 里只有密文；本轮最后一次搜索不歧义时清空；发给模型的历史不含 choices', async () => {
     const { acme, client } = await askAmbiguousRevenue();
+    // 检索后直接追问没出计划卡：#1441 兜底退回一次；模型第二次仍只追问（没出计划）就放行，答复末尾带固定提示
     const replies = [
       toolCalls({ name: 'catalog_search', args: { query: '营收' } }),
+      text('营收按哪个时间字段算？'),
       text('营收按哪个时间字段算？'),
       text('不客气'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
     const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
-    expect(first).toMatchObject({ reply: '营收按哪个时间字段算？', toolsUsed: ['catalog_search'] });
+    expect(first).toMatchObject({ reply: `营收按哪个时间字段算？\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'] });
     // 候选取自本轮的 catalog_search：两个营收指标，按成员自己的目录带名称（排名先后不作断言，按 entryId 排序后比）
     expect(first.choices).toHaveLength(1);
     expect(first.choices[0].term).toBe('营收');
@@ -473,9 +475,9 @@ describe('助手对话', () => {
     expect(stored[0].term).toBe('营收');
     expect([...stored[0].candidates].sort()).toEqual(['metric:revenue_created', 'metric:revenue_paid']);
 
-    // 续写一轮：交给模型的历史只有 role 与 content，choices 不进历史
+    // 续写一轮：交给模型的历史只有 role 与 content，choices 不进历史（退回提示与中间那次追问也不在，见下面的 #1441 用例）
     expect((await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).status).toBe(200);
-    const sent = JSON.stringify(received[2].body.messages);
+    const sent = JSON.stringify(received[3].body.messages);
     expect(sent).toContain('营收按哪个时间字段算？');
     expect(sent).not.toContain('candidates');
 
@@ -484,14 +486,47 @@ describe('助手对话', () => {
     const cleared = [
       toolCalls({ name: 'catalog_search', args: { query: '营收' } }),
       toolCalls({ name: 'catalog_search', args: { query: '消费者' } }),
+      text('客户是消费者实体'), // 检索后没出计划卡：退回一次，模型仍只答文字 → 答复末尾带固定提示
       text('客户是消费者实体'),
     ];
     fakeLlm(f => app.setLlmFetch(f), n => cleared[n - 1]);
     const second = await (await post(client, { conversationId: first.conversationId, message: '客户是什么', page: PAGE })).json();
-    expect(second).toMatchObject({ reply: '客户是消费者实体' });
+    expect(second).toMatchObject({ reply: `客户是消费者实体\n${NO_PLAN_SUFFIX}` });
     expect(second).not.toHaveProperty('choices');
     const after = await (await client.get(`/assistant?id=${first.conversationId}`)).json();
-    expect(after.conversation.messages.at(-1)).toEqual({ role: 'assistant', content: '客户是消费者实体', toolsUsed: ['catalog_search', 'catalog_search'] });
+    expect(after.conversation.messages.at(-1)).toEqual({ role: 'assistant', content: `客户是消费者实体\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search', 'catalog_search'] });
+  });
+
+  it('没出计划卡退回（#1441）：第二次请求带退回提示；退回提示与中间那次答复都不进对话历史，续写时发给模型的历史里也没有', async () => {
+    const { client } = await askAmbiguousRevenue();
+    const replies = [
+      toolCalls({ name: 'catalog_search', args: { query: '营收' } }),
+      text('营收按哪个时间字段算？'), // 检索过但没出计划卡：退回一次，提示只放进本轮 messages
+      text('这次还是没有出计划'), // 退回后仍没出计划卡：答复末尾带固定提示
+      text('不客气'),
+    ];
+    const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
+    const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
+    expect(received).toHaveLength(3);
+    // 退回提示在第三次请求里（工具执行后那次带着模型的追问与 system 的提示），不在前两次
+    expect(JSON.stringify(received[1].body.messages)).not.toContain(NO_PLAN_PROMPT);
+    expect(JSON.stringify(received[2].body.messages)).toContain(NO_PLAN_PROMPT);
+    expect(first).toMatchObject({ reply: `这次还是没有出计划\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'] });
+
+    // 读回：存下来的只有 user 与最终 assistant 消息，中间那次答复与退回提示都不在
+    const { conversation } = await (await client.get(`/assistant?id=${first.conversationId}`)).json();
+    expect(conversation.messages).toEqual([
+      { role: 'user', content: '近 30 天的营收' },
+      { role: 'assistant', content: `这次还是没有出计划\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'], choices: expect.anything() },
+    ]);
+    expect(JSON.stringify(conversation)).not.toContain('营收按哪个时间字段算？');
+    expect(JSON.stringify(conversation)).not.toContain(NO_PLAN_PROMPT);
+
+    // 续写：发给模型的历史里也没有退回提示与中间那次答复
+    expect((await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).status).toBe(200);
+    const sent = received[3].body.messages.filter((m: { role: string }) => m.role !== 'system').map((m: { content: string }) => m.content);
+    expect(sent).toEqual(['近 30 天的营收', `这次还是没有出计划\n${NO_PLAN_SUFFIX}`, '谢谢']);
+    expect(JSON.stringify(received[3].body.messages)).not.toContain(NO_PLAN_PROMPT);
   });
 
   it('choices 读回按读者自己的目录过滤（#539 的教训）：被分享的查看者看不到的源表候选不出现 id 与名称，看得到的条目照常带名称', async () => {
@@ -527,9 +562,11 @@ describe('助手对话', () => {
 
   it('POST 带 choice 点选候选（⑥-3，ADR-0046）：服务端核对后生成「按 … 理解」的用户消息继续这一轮，模型收到它；这条 user 消息带 chosen、读回可见，历史不含 chosen', async () => {
     const { client } = await askAmbiguousRevenue();
+    // 第一轮检索后直接追问：#1441 兜底退回一次，模型仍只答文字 → 存进对话的答复末尾带固定提示
     const replies = [
       toolCalls({ name: 'catalog_search', args: { query: '营收' } }),
       text('营收按哪个时间字段算？'),
+      text('好的，按支付时间算'),
       text('好的，按支付时间算'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
@@ -539,9 +576,9 @@ describe('助手对话', () => {
 
     // 服务端生成的用户消息：词从存着的 choices 反查、名称从自己的目录取（不收客户端传来的词或候选列表）
     const GENERATED = '『营收』按 〈revenue_paid〉（metric:revenue_paid）理解';
-    const sent = received[2].body.messages.filter((m: { role: string }) => m.role !== 'system' && m.role !== 'tool').map((m: { content: string }) => m.content);
-    expect(sent).toEqual(['近 30 天的营收', '营收按哪个时间字段算？', GENERATED]);
-    expect(JSON.stringify(received[2].body.messages)).not.toContain('chosen');
+    const sent = received[3].body.messages.filter((m: { role: string }) => m.role !== 'system' && m.role !== 'tool').map((m: { content: string }) => m.content);
+    expect(sent).toEqual(['近 30 天的营收', `好的，按支付时间算\n${NO_PLAN_SUFFIX}`, GENERATED]);
+    expect(JSON.stringify(received[3].body.messages)).not.toContain('chosen');
 
     // 这条 user 消息带 chosen（下一张票按它生成知识提案），读回可见
     const { conversation } = await (await client.get(`/assistant?id=${first.conversationId}`)).json();
@@ -550,14 +587,16 @@ describe('助手对话', () => {
 
   it('choice 入参核对：不在最后一条 assistant 消息的候选里、不在自己的目录里、与 message 同给、缺对话时 400 且不请求模型；别人的对话 404', async () => {
     const { analyst, client, peer } = await askAmbiguousRevenue();
+    // 第一轮检索后直接追问：#1441 兜底退回一次，模型仍只追问 → 放行（多一次请求，不影响入参核对）
     const replies = [
       toolCalls({ name: 'catalog_search', args: { query: '营收' } }),
+      text('营收按哪个时间字段算？'),
       text('营收按哪个时间字段算？'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
     const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
     const id = first.conversationId as string;
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3);
 
     // 不在候选里（目录里有的实体也不行）；与 message 同给；没给对话
     expect((await post(client, { conversationId: id, choice: { entryId: 'entity:customer' } })).status).toBe(400);
@@ -571,7 +610,7 @@ describe('助手对话', () => {
     expect((await post(client, { conversationId: stale, choice: { entryId: 'metric:gone' } })).status).toBe(400);
     // 别人的对话 404（查看者没被分享）
     expect((await post(peer, { conversationId: id, choice: { entryId: 'metric:revenue_paid' } })).status).toBe(404);
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3); // 400 与 404 都不请求模型，仍只有第一轮的 3 次
   });
 
   it('计划卡的 resultHref 只在重新校验通过时给：两次读取之间另一位成员发布了新版本，?id= 读回的卡片不是 valid、没有 resultHref（#453，ADR-0050）', async () => {
