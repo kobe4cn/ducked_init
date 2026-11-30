@@ -487,6 +487,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
 
 describe('本轮校验状态随答复返回（#1451）', () => {
   it('catalog_search 判为歧义、validate_plan 把 status 提成 needs_clarification 时 planStatus 是 needs_clarification，mode 不变', async () => {
+    platformDefault();
     const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
     const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
     // 两个营收指标同挂别名「营收」（照 assistant-tools 的歧义夹具）：选中的条目落在歧义组里，代码判成追问
@@ -636,7 +637,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     expect(turn).toEqual({
       reply: expect.stringContaining('草稿没有通过校验，未保存（已修正 3 次）'),
       toolsUsed: ['catalog_search', 'validate_plan', ...Array(MAX_FIXES + 1).fill('save_definition_draft')],
-      plan,
+      plan, planStatus: 'valid',
     });
     expect(turn.reply).toContain('```yaml\n' + BAD_METRIC + '```');
     expect(await getDb().select().from(dslVersions)).toHaveLength(before);
@@ -701,7 +702,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     ];
     const { received } = fakeLlm(setLlmFetch, n => steps[n - 1] ?? text('先澄清', TEXT_USAGE));
     const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数并保存' }], PAGE);
-    expect(turn).toEqual({ reply: '先澄清', toolsUsed: ['catalog_search', 'validate_plan', 'save_definition_draft'], plan, planStatus: 'needs_clarification' });
+    expect(turn).toEqual({ reply: '先澄清', toolsUsed: ['catalog_search', 'validate_plan', 'save_definition_draft'], plan, planStatus: 'needs_clarification', retried: true });
     const tool = received[3].body.messages.filter(m => m.role === 'tool').at(-1)!;
     expect(tool.content).toContain('计划状态是 needs_clarification（mode 是 clarify）');
     expect(tool.content).not.toContain('已过期');
@@ -753,7 +754,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     expect(turn).toEqual({
       reply: '已准备好，去工作台执行',
       toolsUsed: ['catalog_search', 'validate_plan', 'prefill_workbench', 'prefill_workbench', 'prefill_workbench'],
-      plan, workbenchSql: CITY_COUNT,
+      plan, planStatus: 'valid', workbenchSql: CITY_COUNT,
     });
     const tools = received.at(-1)!.body.messages.filter(m => m.role === 'tool');
     expect(unwrap(tools.at(-3)!.content)).toBe('已准备好填入工作台：成员点链接把 SQL 放进编辑器，自己执行');
