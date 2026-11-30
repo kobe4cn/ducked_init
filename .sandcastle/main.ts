@@ -47,7 +47,7 @@ import {
   type AgentRun, type Phase, type UsageRecord,
 } from "./models.ts";
 import { createGateQueue } from "./gate-queue.ts";
-import { blockersOf, changedFiles, type FlakySighting, flakyTickets, flakyTriage, splitChildren } from "./guide.ts";
+import { blockersOf, changedFiles, type FlakySighting, flakyTickets, flakyTriage, gateEvalEnv, needsPlanEval, splitChildren } from "./guide.ts";
 import { acceptanceSection, assistantTexts, checkAcceptanceNotes, replaceSection, restSections, runTagged } from "./pr-body.ts";
 
 // ---------------------------------------------------------------------------
@@ -302,6 +302,26 @@ fi
 stage /tmp/gate-test.log $testcmd || exit 1
 `;
 
+// 选模式评测（#1444，决议 #1429 第 6 条）：runGate 在门槛通过且改到选模式相关代码时（needsPlanEval）再跑这一段。
+// 每行输出都带 GATE_EVAL: 前缀，接在测试输出之后（gateNote 取输出最后 3000 字，放前面会被截掉）、
+// 不能出现 GATE_FLAKY 字样（reportFlaky 按它认偶发失败）。评测的完整日志留在 /tmp/gate-eval-*.log，只把结果行带出去。
+// 基线还没进仓库（等 #1445 跑出来）时跳过，不调用模型；#1445 合并后评测自动生效，不用再改代码。
+const GATE_EVAL_SCRIPT = String.raw`
+# 沙箱容器没有 pnpm 命令（hooks 装依赖用的是 npx -y pnpm@x），corepack 能按 package.json 的 packageManager 跑同一版
+pnpm() { COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm "$@"; }
+if [ ! -f scripts/eval-requirements/baseline/qwen4-max.json ] || [ ! -f scripts/eval-requirements/baseline/qwen-plus.json ]; then
+  echo "GATE_EVAL: 还没有基线（等 #1445），跳过评测"
+  exit 0
+fi
+# 计划模式评测不连库、只在崩溃时退出码非 0，只拿它当报告
+pnpm eval:requirements > /tmp/gate-eval-plan.log 2>&1 || { echo "GATE_EVAL: 计划模式评测崩溃"; tail -20 /tmp/gate-eval-plan.log; exit 1; }
+# 对话评测按 --models 对 qwen4-max、qwen-plus 各跑一遍再和基线比，退步 / 多余追问增量以退出码给出
+code=0
+pnpm eval:requirements --conversation --compare-baseline --models=qwen4-max,qwen-plus > /tmp/gate-eval-conv.log 2>&1 || code=$?
+grep -E '^(qwen4-max|qwen-plus)：|没有基线|跳过' /tmp/gate-eval-conv.log | sed 's/^/GATE_EVAL: /'
+exit $code
+`;
+
 // 门槛同一时间只跑一个（不分档位）：两个沙箱同时跑时 CPU 和 PG 都被挤满，单个用例常要 30 多秒，各跑 75–90 分钟，
 // 还容易超时失败（2026-11-23 #1141、#1160、#1166/#1167）。2026-11-24 起精简门槛也排队：和完整测试同时跑时
 // 完整 76.6 分钟（失败）、精简 37.7 分钟，比先后跑（约 33 + 21 分钟）还慢。
@@ -313,7 +333,9 @@ const gateQueue = createGateQueue();
 type ExecResult = { stdout: string; exitCode: number };
 const minutes = (ms: number) => (ms / 60_000).toFixed(1);
 
-/** 跑一次门槛：所有门槛排同一个队；用时（和排队时间）打进日志，并追加在输出末尾一行 GATE_TIME（进 PR 的 Gate 一节）。 */
+/** 跑一次门槛：所有门槛排同一个队；用时（和排队时间）打进日志，并追加在输出末尾一行 GATE_TIME（进 PR 的 Gate 一节）。
+ *  门槛通过且改到选模式相关代码（needsPlanEval）时，接着跑 GATE_EVAL_SCRIPT：输出接在 GATE_TIME 前，
+ *  非 0 退出时整体退出码也非 0 并加一行 GATE_EVAL_FAILED——gateNote 原样把它写进 PR 的 Gate 一节，退步题目就在里面。 */
 async function runGate<R extends ExecResult>(
   exec: (command: string) => Promise<R>,
   issueId: string,
@@ -328,7 +350,26 @@ async function runGate<R extends ExecResult>(
     const r = await exec(`${envPrefix({ ...env, CRM_TEST_WORKERS: GATE_WORKERS })} sh -c ${shellQuote(GATE_SCRIPT)}`);
     const took = `${gateTierName(gateTier(r.stdout))}门槛用时 ${minutes(Date.now() - started)} 分钟${waited > 5_000 ? `（之前排队 ${minutes(waited)} 分钟）` : ""}`;
     console.log(`  ⏱ #${issueId} ${took}，${r.exitCode === 0 ? "通过" : "失败"}`);
-    return { ...r, stdout: `${r.stdout}\nGATE_TIME: ${took}` };
+    // 选模式评测（#1444）：门槛通过且改到选模式相关代码时再跑一遍，也在 gateQueue 里（同一份 PG 连接预算）。
+    // LLM_API_KEY 是密钥，只在这一次 exec 的 envPrefix 里传入（gateEvalEnv）；没命中时根本不调它，testEnv 也不带。
+    let evalOut = "";
+    let code = r.exitCode;
+    if (code === 0) {
+      const changed = (await exec(`git diff --name-only "$(git merge-base HEAD ${BASE_REF})" HEAD`))
+        .stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (needsPlanEval(changed)) {
+        console.log(`  🧪 #${issueId} 改到选模式相关代码，加跑选模式评测`);
+        const e = await exec(`${envPrefix({ ...env, ...gateEvalEnv(hostEnv) })} sh -c ${shellQuote(GATE_EVAL_SCRIPT)}`);
+        // 评测输出接在测试输出后面、GATE_TIME 前面；失败加一行 GATE_EVAL_FAILED（fix 会话看到它不再重跑，见 build）
+        evalOut = `\n${e.stdout.trimEnd()}`;
+        if (e.exitCode !== 0) {
+          evalOut += "\nGATE_EVAL_FAILED";
+          code = e.exitCode;
+        }
+        console.log(`  🧪 #${issueId} 选模式评测${e.exitCode === 0 ? "通过" : "失败"}，共 ${minutes(Date.now() - started)} 分钟`);
+      }
+    }
+    return { ...r, stdout: `${r.stdout}${evalOut}\nGATE_TIME: ${took}`, exitCode: code };
   };
   return gateQueue.run(go, opts);
 }
@@ -951,7 +992,9 @@ async function build(issue: Issue) {
     const gate = () => runGate((c) => sandbox.exec(c), issue.id, env);
     let gateResult = await gate();
     let fix: sandcastle.SandboxRunResult | undefined;
-    if (gateResult.exitCode !== 0) {
+    // 选模式评测失败（GATE_EVAL_FAILED）不开 fix 会话：退步要由人判断是提示词回归还是基线该更新，
+    // 而基线只能由专门的 PR 修改（#1453）；fix 很可能去动提示词或基线，重跑一遍评测又要多花 14 题 × 3 次 × 2 个模型的费用。
+    if (gateResult.exitCode !== 0 && !gateResult.stdout.includes("GATE_EVAL_FAILED")) {
       // 给 implementer 一次修的机会（新会话），再跑一次门槛。
       fix = await run("fix", `fix-${issue.id}`, (agent) => sandbox.run({
         name: `fix-${issue.id}`,
@@ -1313,7 +1356,7 @@ async function land(issue: Issue, outcome: PromiseSettledResult<Awaited<ReturnTy
     return;
   }
   if (!result.gate.ok) {
-    leaveForHuman(issue, pr, `typecheck 或完整测试没通过（见 PR 正文的 Gate）。${notesNote}`);
+    leaveForHuman(issue, pr, `typecheck、完整测试或选模式评测没通过（见 PR 正文的 Gate）。${notesNote}`);
     console.log(`  ◐ #${issue.id} 门槛失败，留 PR #${pr}`);
     return;
   }
