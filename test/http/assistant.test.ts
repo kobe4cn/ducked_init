@@ -80,17 +80,18 @@ describe('AI 助手', () => {
       body: JSON.stringify(TURN), signal: controller.signal,
     }).then(r => r.status, () => 'aborted');
     // 等第 2 次模型请求挂起后再中止（监听器挂到已中止的 signal 上不会回放）
-    await expect.poll(() => signals.length).toBe(2);
+    // 负载下第 1、2 次模型请求之间要跑工具和多次 DB 往返，默认 1 s 不够（#1400）
+    await expect.poll(() => signals.length, { timeout: 20_000 }).toBe(2);
     controller.abort();
     // react-router 在请求中止后丢弃本轮的答复（客户端已走，看到的无关紧要），动作本身照常跑完才返回
     await pending;
-    await expect.poll(() => signals[1]?.aborted).toBe(true);
+    await expect.poll(() => signals[1]?.aborted, { timeout: 20_000 }).toBe(true);
     // 中止的这轮不调用 appendTurn：对话表里没有新行；被中止的那次请求记一行带 error 的 llm_calls
     expect(await getDb().select().from(assistantConversations).where(eq(assistantConversations.tenantId, acme))).toHaveLength(0);
     const logged = await getDb().select().from(llmCalls).where(eq(llmCalls.tenantId, acme));
     expect(logged).toHaveLength(2);
     expect(logged.at(-1)!.error).toBe('请求已取消');
-  }, 30_000);
+  }, 60_000); // poll 放宽到 20 s 后只剩 10 s 余量，负载下不够（#1400）
 
   it('同一成员同时只能有一轮：第一轮挂起时再提交 429 且不多发模型请求；别的成员互不影响；结束后可立刻再提交（#1249）', async () => {
     const acme = await newTenant('acme');
@@ -109,7 +110,7 @@ describe('AI 助手', () => {
       return text('有客户、订单等实体');
     }) as unknown as typeof fetch);
     const first = ask(viewer, TURN);
-    await expect.poll(() => calls).toBe(1);
+    await expect.poll(() => calls, { timeout: 20_000 }).toBe(1);
     // 上一轮进行中同一成员再提交：429、文案，并且不再发模型请求
     const busy = await ask(viewer, { message: '还有哪些实体？', page: TURN.page });
     expect(busy.status).toBe(429);
@@ -121,7 +122,7 @@ describe('AI 助手', () => {
     release();
     expect((await first).status).toBe(200);
     expect((await ask(viewer, { message: '还有哪些实体？', page: TURN.page })).status).toBe(200);
-  }, 30_000);
+  }, 60_000); // poll 放宽到 20 s 后只剩 10 s 余量，负载下不够（#1400）
 
   it('上一轮不管怎么结束占位都释放：空问题 400、未配置 409、不支持工具调用 422、客户端中止后，马上再提交都不是 429（#1249）', async () => {
     const acme = await newTenant('acme');
@@ -149,13 +150,13 @@ describe('AI 助手', () => {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(TURN), signal: controller.signal,
     }).then(r => r.status, () => 'aborted');
-    await expect.poll(() => signals.length).toBe(2);
+    await expect.poll(() => signals.length, { timeout: 20_000 }).toBe(2);
     controller.abort();
     await pending;
-    await expect.poll(() => signals[1]?.aborted).toBe(true);
+    await expect.poll(() => signals[1]?.aborted, { timeout: 20_000 }).toBe(true);
     fakeLlm(setLlm, () => text('有客户、订单等实体'));
     expect((await ask(viewer, TURN)).status).toBe(200);
-  }, 30_000);
+  }, 60_000); // poll 放宽到 20 s 后只剩 10 s 余量，负载下不够（#1400）
 
   it('探测结果按租户存下并带端点与模型：不支持时 GET 为 false、POST 422 不发请求；改了模型、恢复平台默认、平台默认换了模型后作废', async () => {
     platformDefault();
