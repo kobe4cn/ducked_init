@@ -11,13 +11,15 @@
 // 最后在有 LLM_* 时对有 expected 或标了期望做不到（#1210）的样例用真实模型服务走与产品相同的起草消息（固定目录）、输出 Schema 与转 YAML，打印每例与调参集 / 验收集
 // 的校验通过率与结构命中率；缺密钥跳过计划模式与起草。结果另存到 scripts/eval-requirements/out/<时间戳>-<模型名或 deterministic>.json。
 // 不连平台库，不进 CI；不打印也不保存 Key、完整 URL、请求与模型原文
-import { execSync } from 'node:child_process';
+// 另有 --conversation（按整条对话评测，决议 #1429，见下方分支注释）与它的基线 --write-baseline / --compare-baseline（#1453）：
+// baseline/ 下的基线文件进仓库，只能由专门更新基线的 PR 修改
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cmp } from '../app/lib/compare';
 import { embedBatchSize } from '../app/.server/catalog/embeddings';
 import { PLAN_MODES, type PlanMode } from '../app/.server/catalog/plan';
 import { callEmbeddings, LlmError, platformEmbeddingProvider, platformProvider } from '../app/.server/llm';
+import { baselinePath, compareBaseline, gitCommit, readBaseline, toBaseline, writeBaseline } from './eval-requirements/baseline';
 import { GOLDEN, GOLDEN_ALL, HOLDOUT } from './eval-requirements/golden';
 import { GROUP_KEYS, groupByMode, groupByType, retrievalRows, VIEWS, type GroupKey, type GroupStats, type RetrievalRow, type RetrievalVectors } from './eval-requirements/retrieval';
 import { runCase, runPlanCase, summarize, type CaseResult, type FailStage, type Summary } from './eval-requirements/score';
@@ -52,11 +54,49 @@ function modeTable(title: string, groups: Record<PlanMode, GroupStats>) {
 
 // --conversation（#1439）：按整条对话评测（决议 #1429）——在测试库建（或复用）评测租户、灌黄金目录、排空投影刷新，
 // 再用真实的 assistantTurn 按题跑一轮、按最后一份计划判定；每个模型 3 次。模型列表用 --models=a,b,c（缺省只用 reasoning 档的一个），
-// 端点与 Key 仍走平台默认三项。动态 import：不带这个参数时本文件的行为完全不变
+// 端点与 Key 仍走平台默认三项。带 --write-baseline 时按模型把结果写进 eval-requirements/baseline/<模型名>.json（#1453，真实基线由
+// #1445 跑、基线文件只能由专门更新基线的 PR 修改），带 --compare-baseline 时跑完和基线比：有退步（knownFailing 的题除外）、
+// 某个模型没有基线文件或评测被跳过（缺模型配置）都以非 0 退出；两个参数不能同时给。动态 import：不带 --conversation 时本文件的行为完全不变
 const ARGS = process.argv.slice(2);
 if (ARGS.includes('--conversation')) {
+  const writeBaselineArg = ARGS.includes('--write-baseline');
+  const compareBaselineArg = ARGS.includes('--compare-baseline');
+  if (writeBaselineArg && compareBaselineArg) {
+    console.log('--write-baseline 和 --compare-baseline 不能同时用');
+    process.exit(1);
+  }
   const { runConversationEval } = await import('./eval-requirements/conversation');
-  await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '');
+  const summaries = await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '');
+  if (writeBaselineArg || compareBaselineArg) {
+    // 评测被跳过（缺模型配置或没有模型名）时既没有基线可写、也没法和基线比
+    if (!summaries) {
+      console.log(writeBaselineArg ? '对话评测被跳过（缺模型配置），没有可写出的基线' : '对话评测被跳过（缺模型配置），无法与基线比较');
+      process.exit(1);
+    }
+    let failed = false;
+    for (const s of summaries) {
+      if (writeBaselineArg) {
+        // 已有基线的 knownFailing（#1436）原样带进新基线，手工改过的不被冲掉
+        const b = toBaseline(s, readBaseline(s.model) ?? undefined);
+        writeBaseline(b);
+        console.log(`基线已写出 ${baselinePath(s.model)}（${Object.keys(b.cases).length} 题，knownFailing ${b.knownFailing.length} 题）`);
+        continue;
+      }
+      const base = readBaseline(s.model);
+      if (!base) {
+        console.log(`${s.model}：没有基线文件 ${baselinePath(s.model)}，先用 --write-baseline 写一份再比较`);
+        failed = true;
+        continue;
+      }
+      const r = compareBaseline(base, toBaseline(s));
+      const problems: string[] = [];
+      if (r.regressions.length) problems.push(`退步 ${r.regressions.join('、')}`);
+      if (r.overClarifyDelta > 0) problems.push(`多余追问比基线多 ${r.overClarifyDelta} 次`);
+      console.log(`${s.model}：${problems.length ? problems.join('，') : '与基线持平'}（多余追问 ${r.overClarifyDelta >= 0 ? '+' : ''}${r.overClarifyDelta}）`);
+      if (!r.ok) failed = true;
+    }
+    process.exit(failed ? 1 : 0);
+  }
   process.exit(0);
 }
 
@@ -163,13 +203,7 @@ if (!provider) {
   }
 }
 
-const commit = (() => {
-  try {
-    return execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim();
-  } catch {
-    return null;
-  }
-})();
+const commit = gitCommit();
 const byId = new Map(drafts.map(r => [r.id, r]));
 const report = {
   model,
