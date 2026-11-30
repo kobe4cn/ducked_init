@@ -6,7 +6,8 @@
 // validate_plan 发给模型的参数 Schema 是剥掉条件关键字的 PLAN_SCHEMA、说明附最小示例，结构错误仍以逐条问题返回而不是 400（#1178）
 import { Ajv } from 'ajv';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { closeDb } from '../../app/.server/db/client';
+import { closeDb, getDb } from '../../app/.server/db/client';
+import { knowledgeAliases } from '../../app/.server/db/schema';
 import { catalogFor, invokeTool, PLAN_EXAMPLE, PLAN_MODE_RULE, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import type { ToolCtx } from '../../app/.server/assistant/tools';
 import { PLAN_SCHEMA, semanticHash, validatePlan } from '../../app/.server/catalog/plan';
@@ -176,6 +177,35 @@ describe('AI 助手的工具注册表', () => {
     const later = await invokeTool(author, 'validate_plan', { plan }, {}, laterCtx);
     expect(later.text).toBe('status: valid');
     expect(laterCtx.plan!.questions).toEqual(['模型自己写的问题']);
+  });
+
+  it('catalog_search 把完整的歧义判定记进 ctx.ambiguity（#1438）：歧义时 groups 与 ctx.choices 一致，再搜不歧义的词时 groups 清空', async () => {
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    // 两个营收指标同挂别名「营收」（数据取自 assistant-conversations 的 choices 歧义用例）
+    const BY_CREATED = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n';
+    const BY_PAID = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    for (const [key, yaml] of [['revenue_created', BY_CREATED], ['revenue_paid', BY_PAID]] as const) {
+      await createDefinition(author, 'metric', key, yaml);
+      await publishDefinition(reviewer, 'metric', key, 1);
+    }
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:revenue_created', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+      { tenantId: acme, targetId: 'metric:revenue_paid', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+
+    const ctx: ToolCtx = { retrieved: new Set() };
+    await invokeTool(analyst, 'catalog_search', { query: '营收' }, {}, ctx);
+    expect(ctx.ambiguity!.ambiguous).toBe(true);
+    expect(ctx.ambiguity!.groups.map(g => ({ term: g.term, candidates: g.candidates }))).toEqual(ctx.choices);
+    expect([...ctx.ambiguity!.groups[0].candidates].sort()).toEqual(['metric:revenue_created', 'metric:revenue_paid']);
+    expect(ctx.ambiguity!.groups[0].questions.length).toBeGreaterThan(0);
+    expect(ctx.ambiguity!.defaults).toEqual([]);
+
+    // 同一轮再搜不歧义的词（按名称命中实体）：只认最后一次搜索，歧义组清空
+    await invokeTool(analyst, 'catalog_search', { query: '消费者' }, {}, ctx);
+    expect(ctx.ambiguity!.ambiguous).toBe(false);
+    expect(ctx.ambiguity!.groups).toEqual([]);
   });
 
   it('validate_plan 本轮没搜索（只有预先填好的 retrieved、ctx 没有 ambiguity）时也补未点名的待复核假设，模型的假设改为未确认（#1438 验收标准 2）', async () => {
