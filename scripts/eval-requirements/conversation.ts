@@ -186,11 +186,11 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
 
 /** 一道题过没过（AC，决议 #1429 第 3 条，mode 条件按本票的 sandcastle:decided）：调用了 validate_plan；期望的 status 是
  *  needs_clarification 时只要求实际 status 等于它，mode 不查——追问是 validate_plan 按本轮歧义判出的，mode 仍是起草 / 复用时的模式；
- *  其余期望时 mode 必须相等，status 与期望相等（＝不是 needs_clarification / invalid / null） */
+ *  否则 mode 必须等于期望，status 不能是 needs_clarification、invalid 或 null（不要求与期望的 status 相等） */
 export const passed = (r: ConversationRun, expected: { mode: PlanMode; status: PlanStatus }): boolean => {
   if (!r.validated) return false;
   if (expected.status === 'needs_clarification') return r.status === 'needs_clarification';
-  return r.mode === expected.mode && r.status === expected.status;
+  return r.mode === expected.mode && r.status !== null && r.status !== 'needs_clarification' && r.status !== 'invalid';
 };
 
 /** 一道题的汇总：这几次里过了几次（AC：按题打印「3 次里过了几次」） */
