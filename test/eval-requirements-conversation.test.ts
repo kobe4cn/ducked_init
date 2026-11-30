@@ -4,7 +4,7 @@
 // passed 的三条同时满足）与按题的次数汇总（countPassed）都对；模型服务没配置时记 failed 不抛错。
 // 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），在 beforeAll 里做一次，各用例共用
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { CatalogEntry } from '../app/.server/catalog';
+import type { MetricEntry } from '../app/.server/catalog';
 import { catalogFor } from '../app/.server/assistant/tools';
 import { semanticHash } from '../app/.server/catalog/plan';
 import { closeDb } from '../app/.server/db/client';
@@ -28,7 +28,7 @@ beforeAll(async () => {
 }, 300_000);
 
 /** 复用计划：选中一个已发布的指标（version 与语义哈希取自当前目录），answer 一步 */
-const reusePlan = (entry: CatalogEntry) => ({
+const reusePlan = (entry: MetricEntry) => ({
   schemaVersion: 1, mode: 'reuse_result' as const,
   selected: [{ id: entry.id, version: entry.version, semanticHash: semanticHash(entry) }],
   request: { dimensions: [] },
@@ -43,13 +43,16 @@ const clarifyPlan = (questions: string[]) => ({
 
 /** 模型桩：第一轮 catalog_search（把条目带进本轮候选集合），第二轮按给定的计划调 validate_plan，第三轮给文字答复 */
 const stubSearchThenPlan = (plan: unknown) =>
-  fakeLlm(setLlmFetch, n => (n === 1
-    ? toolCalls({ name: 'catalog_search', args: { query: '口径' } })
-    : n === 2 ? toolCalls({ name: 'validate_plan', args: { plan } }) : text('按计划回答')));
+  fakeLlm(setLlmFetch, n => {
+    if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: '口径' } });
+    if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan } });
+    return text('按计划回答');
+  });
 
 const metricEntry = async (id: string) => {
   const e = (await catalogFor(tenant.analyst)).entries.find(x => x.id === id);
   if (!e) throw new Error(`目录里没有 ${id}，评测租户的黄金目录没灌好`);
+  if (e.kind !== 'metric') throw new Error(`${id} 不是指标条目`);
   return e;
 };
 
