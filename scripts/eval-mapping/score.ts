@@ -161,8 +161,10 @@ export async function runCase(c: GoldenCase, provider: LlmProvider): Promise<Cas
     return { ...base, ...scoreCase(got.plan), rules: true };
   }
   let out: ModelDraft;
+  // 同一份表上下文既发给模型、也传给 adoptModelDraft 按源表主键兜底（#1408）
+  const context = buildTableContext(c.profile);
   try {
-    out = await callModel<ModelDraft>(provider, modelDraftMessages(buildTableContext(c.profile), c.entity, rulesYaml, CATALOG), MODEL_DRAFT_SCHEMA);
+    out = await callModel<ModelDraft>(provider, modelDraftMessages(context, c.entity, rulesYaml, CATALOG), MODEL_DRAFT_SCHEMA);
   } catch (e) {
     if (e instanceof LlmError) return fail('model', e.message);
     throw e;
@@ -171,7 +173,7 @@ export async function runCase(c: GoldenCase, provider: LlmProvider): Promise<Cas
   const r = await adoptModelDraft(rulesYaml, out, (y) => {
     const g = check(y);
     return g.ok ? [] : g.issues;
-  });
+  }, context);
   if (r.status === 'rejected') return fail('mapping', `映射校验不过：${r.issues.length} 个问题`, r.issues);
   const got = check(r.yaml);
   if (!got.ok) throw new Error(`样例 ${c.name} 采用的映射不过校验`);

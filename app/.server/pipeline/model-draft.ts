@@ -2,12 +2,15 @@
 // 模型必须遵守的输出 Schema（字段对应、值字典、去重键、身份打通规则，每项带置信度与理由），以及把模型输出转成映射 YAML：
 // 以规则草稿为底，保留 table / entity / extensions 等其他顶层键，fields / dedupe / identity 整体换成模型给的，理由写成行尾注释。
 // 非 customer 实体不让模型写 identity，写了也忽略（#1321）：提示词不列它的输出格式与规则，模型输出里的 identity 不进 YAML。
+// 采用前先按源表单列主键兜底主键字段（#1408）：较弱的模型会把主键与外键对调，主键字段映射的不是源表主键列时改成源表主键列，
+// 对调的外键（映射的恰好是主键列的其余字段）退回规则草稿，改过的项在 items 里带 dropped 说明、整份记 partial。
 // 转出的 YAML 仍要过映射校验（checkMappingDraft），保存、空跑与双人发布照旧。
 // 传了语义目录（ADR-0041）时，user 前面加上目录分层上下文（#855：第一层分组、相关分组的组内列表，目标实体组最前）、目标实体与它的各字段条目、
 // 按表名与列名搜出的条目，字段口径以目录为准；不传时消息与原来一致（scripts/eval-mapping 照旧）。
 // 另有断言建议：把表上下文与当前映射 YAML 发给模型，模型返回自定义断言列表（每条带置信度与理由），只换掉 YAML 的 assertions 块
-import { Document, isCollection, isScalar, parseDocument, Scalar, YAMLMap, YAMLSeq } from 'yaml';
-import { FUNCTIONS } from '../../lib/mapping-expr';
+import { Document, isCollection, isMap, isScalar, type Node, parseDocument, Scalar, YAMLMap, YAMLSeq } from 'yaml';
+import { entityOf } from '../../lib/canonical-model';
+import { FUNCTIONS, kindOf, parseExpression, referencedColumns, ref } from '../../lib/mapping-expr';
 import { CAPABILITIES } from '../catalog/capabilities';
 import { estimateTokens, expand, layeredContext, OVERVIEW_TOKENS, toMarkdown, type Catalog, type CatalogEntry } from '../catalog';
 import { deriveProjection } from '../catalog/projection';
@@ -255,26 +258,109 @@ export function dropItems(rulesYaml: string, yaml: string, items: DraftItem[], i
   }
   return {
     yaml: doc.toString({ nullStr: 'null', lineWidth: 0 }),
-    items: items.map(i => (dropped.has(i.path) ? { ...i, dropped: dropped.get(i.path)!.join('；') } : i)),
+    // 同一项可能先被主键兜底改回（#1408）、又被校验去掉：两条说明用「；」合起来，不覆盖
+    items: items.map(i => {
+      if (!dropped.has(i.path)) return i;
+      const note = dropped.get(i.path)!.join('；');
+      return { ...i, dropped: i.dropped ? `${i.dropped}；${note}` : note };
+    }),
   };
 }
 
-/** adoptModelDraft 的结果：整份通过、部分采用（dropped 是去掉的项的路径，issues 是第一次校验的问题数）或整份不采用 */
+/** 字段节点引用的源列（去重）：标量节点直接取表达式，对象节点取 expr；不是字段节点或表达式解析不了时为 null */
+function columnsOf(node: Node | null | undefined): string[] | null {
+  let src: unknown = null;
+  if (isMap(node)) src = node.get('expr');
+  else if (isScalar(node)) src = node.value;
+  if (typeof src !== 'string') return null;
+  try {
+    return [...new Set(referencedColumns(parseExpression(src)).map(c => c.name))];
+  } catch {
+    return null;
+  }
+}
+
+/** 字段节点引用的源列去重后是不是恰好这几列 */
+function referencesOnly(node: Node | null | undefined, names: string[]): boolean {
+  const cols = columnsOf(node);
+  return cols != null && cols.length === names.length && names.every(n => cols.includes(n));
+}
+
+/**
+ * 采用模型草稿时按源表主键兜底主键字段（#1408）：较弱的模型会把主键与外键对调（如 memberships 的主键列是 card_no，
+ * 模型却把 membership_id 映到 member_id、把 customer_id 映到 card_no），主键选错时合并会按错的列去重与关联。
+ * 源表与目标实体都是单列主键、模型给主键字段映射的不是源表主键列时改成源表主键列：规则草稿的同名字段引用的正是主键列时
+ * 用它的节点（连同依据注释），否则按列类型生成（文本列 ref(pk)、其他 string(ref(pk))）；主键被改回后，映射的恰好是主键列的
+ * 其余字段（对调的外键）退回规则草稿的同名字段，没有就删掉。改过的项在 items 里带 dropped 说明，fixed 是它们的路径。
+ * 源表主键是多列或没有、实体不是标准实体或多列主键、模型没给主键字段、没传 source 时原样返回（yaml 字符串不重新序列化）
+ */
+function fixPrimaryKey(
+  rulesYaml: string, yaml: string, items: DraftItem[], source?: Pick<TableContext, 'primaryKey' | 'columns'>,
+): { yaml: string; items: DraftItem[]; fixed: string[] } {
+  if (!source || source.primaryKey.length !== 1) return { yaml, items, fixed: [] };
+  const doc = parseDocument(yaml);
+  const entity = entityOf(String(doc.get('entity')));
+  const pk = source.primaryKey[0];
+  if (!entity || entity.key.length !== 1) return { yaml, items, fixed: [] };
+  const fields = doc.get('fields', true);
+  if (!isMap(fields)) return { yaml, items, fixed: [] };
+  const rulesFields = parseDocument(rulesYaml).get('fields', true);
+  const fromRules = (name: string) => (isMap(rulesFields) ? rulesFields.get(name, true) : null);
+  const keyNode = fields.get(entity.key[0], true);
+  if (keyNode == null || referencesOnly(keyNode, [pk])) return { yaml, items, fixed: [] };
+
+  const fixed: string[] = [`fields.${entity.key[0]}`];
+  const mark = (path: string, dropped: string): DraftItem[] => items.map(i => (i.path === path ? { ...i, dropped } : i));
+  const modelCols = columnsOf(keyNode);
+  const from = fromRules(entity.key[0]);
+  if (from != null && referencesOnly(from, [pk])) fields.set(entity.key[0], from);
+  else {
+    // 按源列类型生成，写法照规则草稿给主键拼表达式的地方（mapping-draft.ts）
+    const type = source.columns.find(c => c.name === pk)?.type;
+    const expr = new Scalar(kindOf(type ?? '') === 'text' ? ref(pk) : `string(${ref(pk)})`);
+    expr.comment = lineComment(`源表主键 ${pk}`);
+    fields.set(entity.key[0], expr);
+  }
+  items = mark(`fields.${entity.key[0]}`, `主键应映射源表主键 ${pk}${modelCols ? `，模型映射的是 ${modelCols.join(' + ')}` : ''}，已改回`);
+
+  // 主键已改回：映射的恰好是主键列的其余字段（对调的外键）退回规则草稿，没有可退的就删掉（遍历副本，删掉不影响遍历）
+  for (const pair of [...fields.items]) {
+    const name = String(pair.key);
+    if (name === entity.key[0] || !referencesOnly(pair.value as Node | undefined, [pk])) continue;
+    fixed.push(`fields.${name}`);
+    const from = fromRules(name);
+    if (from != null && !referencesOnly(from, [pk])) {
+      fields.set(name, from);
+      items = mark(`fields.${name}`, `映射了源表主键 ${pk}，主键已改回，退回规则草稿`);
+    } else {
+      fields.delete(name);
+      items = mark(`fields.${name}`, `映射了源表主键 ${pk}，主键已改回，规则草稿没有这个字段，已删掉`);
+    }
+  }
+  return { yaml: doc.toString({ nullStr: 'null', lineWidth: 0 }), items, fixed };
+}
+
+/** adoptModelDraft 的结果：整份通过、部分采用（dropped 是去掉或兜底改回的项的路径，issues 是第一次校验的问题数）或整份不采用 */
 export type AdoptedDraft =
   | { status: 'full' | 'partial'; yaml: string; items: DraftItem[]; dropped: string[]; issues: number }
   | { status: 'rejected'; issues: MappingIssue[] };
 
 /**
- * 模型输出 → 采用的映射 YAML（产品的 modelDraftFor 与映射评测共用）：转 YAML 后用 check 校验，通过就是 full；
- * 不过时用 dropItems 去掉有问题的个别项再校验一次，通过就是 partial；定位不到个别项（dropItems 返回 null）时带第一次的问题、
- * 第二次仍不过时带第二次的问题，都是 rejected。check 返回问题列表，空数组表示通过
+ * 模型输出 → 采用的映射 YAML（产品的 modelDraftFor 与映射评测共用）：转 YAML 后先按源表主键兜底主键字段（#1408），
+ * 再用 check 校验（校验的是兜底后的 YAML），通过就是 full（兜底改回过项时是 partial）；不过时用 dropItems 去掉有问题的
+ * 个别项再校验一次，通过就是 partial；定位不到个别项（dropItems 返回 null）时带第一次的问题、第二次仍不过时带第二次的问题，
+ * 都是 rejected。check 返回问题列表，空数组表示通过
  */
 export async function adoptModelDraft(
   rulesYaml: string, out: ModelDraft, check: (yaml: string) => MappingIssue[] | Promise<MappingIssue[]>,
+  source?: Pick<TableContext, 'primaryKey' | 'columns'>,
 ): Promise<AdoptedDraft> {
-  const { yaml, items } = modelOutputToYaml(rulesYaml, out);
+  const model = modelOutputToYaml(rulesYaml, out);
+  const { yaml, items, fixed } = fixPrimaryKey(rulesYaml, model.yaml, model.items, source);
   const issues = await check(yaml);
-  if (!issues.length) return { status: 'full', yaml, items, dropped: [], issues: 0 };
+  if (!issues.length) return fixed.length
+    ? { status: 'partial', yaml, items, dropped: fixed, issues: 0 }
+    : { status: 'full', yaml, items, dropped: [], issues: 0 };
   const partial = dropItems(rulesYaml, yaml, items, issues);
   if (!partial) return { status: 'rejected', issues };
   const again = await check(partial.yaml);
