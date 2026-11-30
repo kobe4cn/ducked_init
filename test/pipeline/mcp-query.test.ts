@@ -89,6 +89,9 @@ describe('run_query', () => {
     // #1393：UNPIVOT 把敏感列转成新的值列 v、结构体字段访问 s.x 追前缀段
     ['UNPIVOT 值列', `${C} SELECT v, city FROM (UNPIVOT (SELECT birthday::varchar AS x, city FROM c) ON x INTO NAME k VALUE v)`, 'v'],
     ['结构体字段访问 s.x', `${C} SELECT s.x AS q, city FROM (SELECT struct_pack(x := birthday) AS s, city FROM c)`, 'q'],
+    // #1403：集合运算右边没起别名的表达式、递归 CTE 不带列别名表，敏感也传到左边的输出名（带 city 让恰好 city 一列照常返回）
+    ['集合运算右边无别名表达式', `${C} SELECT 'a' AS v, city FROM c UNION ALL SELECT birthday::varchar, city FROM c`, 'v'],
+    ['递归 CTE 不带列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday, 'sh' AS city), r AS (SELECT NULL::varchar AS v, city FROM c UNION ALL SELECT birthday::varchar, c.city FROM c, r WHERE r.v IS NULL) SELECT v, city FROM r`, 'v'],
   ])('明文敏感字段起了别名（%s）也剔除：dropped 含别名，行里没有生日取值', async (_, sql, alias) => {
     const out = await run(await analyst(), sql);
     expect(out.columns).toEqual(['city']);
