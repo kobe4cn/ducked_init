@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { blockersOf, changedFiles, flakyFailures, flakySignature, flakyEnvironmental, flakyTickets, flakyTriage, splitChildren } from '../.sandcastle/guide';
+import { blockersOf, changedFiles, flakyFailures, flakySignature, flakyEnvironmental, flakyTickets, flakyTriage, gateEvalEnv, needsPlanEval, splitChildren } from '../.sandcastle/guide';
 
 const guide = (lines: string) => `## What to build\n\n改 \`app/x.ts:1\`。\n\n## Implementation guide\n\n${lines}\n\n## Blocked by\n\n- #1\n`;
 
@@ -238,5 +238,49 @@ describe('Sandcastle 偶发失败开不开票 flakyTriage / flakyEnvironmental',
   it('(d) 已有老票的组照旧追加，不管是不是超时类', () => {
     const known = { ...timeout, existing: 1230 };
     expect(flakyTriage([known], [], '1200', now)).toMatchObject({ ticket: [known], deferred: [] });
+  });
+});
+
+describe('Sandcastle 选模式评测门槛 needsPlanEval / gateEvalEnv', () => {
+  it('needsPlanEval：改到助手工具、对话循环、计划校验或 scripts/eval-requirements 下都命中', () => {
+    expect(needsPlanEval(['app/routes/x.tsx', 'app/.server/assistant/tools.ts'])).toBe(true);
+    expect(needsPlanEval(['app/.server/assistant/loop.ts'])).toBe(true);
+    expect(needsPlanEval(['app/.server/catalog/plan.ts'])).toBe(true);
+    expect(needsPlanEval(['scripts/eval-requirements/baseline.ts'])).toBe(true);
+    expect(needsPlanEval(['scripts/eval-requirements/conversation.ts'])).toBe(true);
+  });
+
+  it('needsPlanEval：只改别的页面（路由、文档）不命中', () => {
+    expect(needsPlanEval(['app/routes/x.tsx', 'CONTEXT.md'])).toBe(false);
+    expect(needsPlanEval([])).toBe(false);
+  });
+
+  it('needsPlanEval：只改测试文件不命中（哪怕测试文件名带 eval-requirements / assistant）', () => {
+    expect(needsPlanEval(['test/eval-requirements-baseline.test.ts', 'test/assistant-loop.test.ts'])).toBe(false);
+  });
+
+  it('gateEvalEnv：只取有值的端点三项、LLM_TIMEOUT_SECONDS 与 LLM_REASONING_*，S3_* / LLM_EMBEDDING_* / LLM_FAST_* 和空值不带', () => {
+    expect(
+      gateEvalEnv({
+        S3_ENDPOINT: 'http://127.0.0.1:9000',
+        LLM_BASE_URL: 'https://api.example.com/v1',
+        LLM_MODEL: 'qwen-plus',
+        LLM_API_KEY: 'sk-test',
+        LLM_TIMEOUT_SECONDS: '120',
+        LLM_REASONING_MODEL: 'qwen4-max',
+        LLM_REASONING_FAST_MODEL: 'qwen-flash',
+        LLM_REASONING_X: '',
+        LLM_EMBEDDING_MODEL: 'text-embedding-v3',
+        LLM_EMBEDDING_BASE_URL: 'https://api.example.com/v1',
+        LLM_FAST_MODEL: 'qwen-flash',
+      }),
+    ).toEqual({
+      LLM_BASE_URL: 'https://api.example.com/v1',
+      LLM_MODEL: 'qwen-plus',
+      LLM_API_KEY: 'sk-test',
+      LLM_TIMEOUT_SECONDS: '120',
+      LLM_REASONING_MODEL: 'qwen4-max',
+      LLM_REASONING_FAST_MODEL: 'qwen-flash',
+    });
   });
 });
