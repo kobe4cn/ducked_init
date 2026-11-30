@@ -42,7 +42,7 @@ describe('eval:requirements 的检索与追问指标', () => {
   it('计划模式正确率：按 correct 记对的条数 / 跑过模型的条数（#1464 起期望 clarify 的判出追问就算对，mode 不一致也可对），跑了但失败（mode 为 null）算错，没跑的不计入，一条都没跑为 null', () => {
     const g = groupByType([
       row('p1', 'a', null, false, false, 'clarify', 'clarify', true, false, false, true), // 一致且记对
-      row('p2', 'a', null, false, false, 'reuse_result', 'clarify', true, false, false, false), // 期望追问没判出（mode 一致也不对）
+      row('p2', 'a', null, false, false, 'reuse_result', 'clarify', true, false, false, false), // 期望追问没判出，记错
       row('p3', 'a', null, false, false), // 没跑模型：不计入
       row('p4', 'a', null, false, false, null, 'clarify', true), // 跑了但失败：算错、进分母
       row('b1', 'b', 0, false, false, 'draft_definition', 'draft_definition', true, false, false, true), // 一致
