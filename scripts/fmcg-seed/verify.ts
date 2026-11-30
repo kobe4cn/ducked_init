@@ -15,6 +15,7 @@ import { parse } from 'yaml';
 import { closeDb } from '../../app/.server/db/client';
 import { lakeReady, lakeRow, lakeSpecOf } from '../../app/.server/lake';
 import { tenantIdBySlug } from '../../app/.server/tenants';
+import { compareVerdict } from './compare-verdict';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -252,6 +253,10 @@ try {
 
   // ---------- 5. 指标与标签 ----------
   if (step('metrics')) {
+    // 真值数据截止日：三类事实的最大日期取最大（#1457）。快照的 asOf 晚于它时，按天窗口的指标期望与实际都查不出行、
+    // 该项核对是空跑。不用 meta.data_end：那是造数记的口径，这里按真值事实自己算
+    const [{ d: dataEnd }] = await q<{ d: string | null }>(`SELECT max(d)::VARCHAR AS d FROM
+      (SELECT max(created_utc::DATE) d FROM t.ord UNION ALL SELECT max(scan_utc::DATE) FROM t.scan UNION ALL SELECT max(occurred_utc::DATE) FROM t.event)`);
     const win = (col: string, days: number, asOf: string) => `${col}::DATE > DATE ${lit(asOf)} - ${days} AND ${col}::DATE <= DATE ${lit(asOf)}`;
     const PAID = `status IN ('paid', 'shipped', 'completed')`;
     // 每类事实对应到期望消费者，再经 gcons 到平台的统一消费者
@@ -325,17 +330,23 @@ try {
       LEFT JOIN ${table}_e e USING (consumer_id) LEFT JOIN ${table}_a a ON a.consumer_id = g.consumer_id ${dims.map(d => `AND a.${ident(d)} = e.${ident(d)}`).join(' ')}
       WHERE p.archetype = 'probe' AND (e.value IS NOT NULL OR a.value IS NOT NULL) ORDER BY p.pid`);
 
-    /** 期望表 <name>_e 与快照表 <name>_a 逐行比对 */
-    async function compare(title: string, name: string, dims: string[], valueCmp: string) {
+    // 空跑的项的标题（#1457）：期望与实际都是 0 行、没比到东西的指标 / 标签，metrics 一节结束时一并列出
+    const vacuous: string[] = [];
+    /** 期望表 <name>_e 与快照表 <name>_a 逐行比对；note 是 asOf 晚于数据截止日的提示（#1457） */
+    async function compare(title: string, name: string, dims: string[], valueCmp: string, note?: string) {
       const on = ['consumer_id', ...dims];
       const [r] = await q<Record<string, number>>(`SELECT
         (SELECT count(*) FROM ${name}_e) AS 期望行数, (SELECT count(*) FROM ${name}_a) AS 实际行数,
         count(*) FILTER (WHERE a.consumer_id IS NULL) AS 快照里缺, count(*) FILTER (WHERE e.consumer_id IS NULL) AS 快照里多,
         count(*) FILTER (WHERE e.consumer_id IS NOT NULL AND a.consumer_id IS NOT NULL AND ${valueCmp}) AS 取值不符
         FROM ${name}_e e FULL JOIN ${name}_a a USING (${on.join(', ')})`);
-      const ok = Number(r!.快照里缺) === 0 && Number(r!.快照里多) === 0 && Number(r!.取值不符) === 0;
-      show(`${title} ${ok ? '✔' : '✘'}`, [r]);
-      if (!ok) {
+      const verdict = compareVerdict(r!);
+      if (verdict === 'vacuous') vacuous.push(title);
+      const mark = { pass: '✔', vacuous: '⚠ 空跑', mismatch: '✘' }[verdict];
+      console.log(`\n== ${title} ${mark}`);
+      if (note !== undefined) console.log(note);
+      console.table([r]);
+      if (verdict === 'mismatch') {
         show('不符的前 5 行', await q(`SELECT consumer_id[:12] AS consumer, ${dims.map(d => `${ident(d)}, `).join('')}e.value AS 期望, a.value AS 实际
           FROM ${name}_e e FULL JOIN ${name}_a a USING (${on.join(', ')})
           WHERE e.consumer_id IS NULL OR a.consumer_id IS NULL OR ${valueCmp} LIMIT 5`));
@@ -349,6 +360,12 @@ try {
       const [kind, key] = s.template.split(':') as [string, string];
       const label = `${kind === 'metric' ? '指标' : '标签'} ${key} 第 ${s.version} 版（asOf ${s.as_of}，快照 ${s.table}）`;
       const [schema, table] = s.table.split('.') as [string, string];
+      // asOf 晚于数据截止日时在标题下提示（#1457）：相差的天数 N 以内，窗口不超过 N 天的指标两边都查不出行、一定空跑。
+      // 不逐个解析指标的窗口，N 就取相差的天数；as_of 来自 params，可能带时间，先截到日
+      const asOf = s.as_of.slice(0, 10);
+      const note = dataEnd && asOf > dataEnd
+        ? `asOf ${asOf} 晚于数据截止日 ${dataEnd}，近 ${Math.round((Date.parse(asOf) - Date.parse(dataEnd)) / 86_400_000)} 天窗口内没有数据`
+        : undefined;
       if (!(await q(`SELECT 1 FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = ${lit(schema)} AND table_name = ${lit(table)}`)).length) {
         console.log(`\n== ${label}：快照表不在数据湖里（数据湖被重置过？），跳过`);
         continue;
@@ -359,7 +376,7 @@ try {
         const { dims } = EXPECTED[key];
         await expectedMetric(key, s.as_of, 'm');
         await con.run(`CREATE OR REPLACE TEMP TABLE m_a AS SELECT * FROM lake.${s.table.split('.').map(ident).join('.')}`);
-        await compare(label, 'm', dims, 'abs(e.value::DOUBLE - a.value::DOUBLE) >= 0.005');
+        await compare(label, 'm', dims, 'abs(e.value::DOUBLE - a.value::DOUBLE) >= 0.005', note);
         show(`${key} 探针`, await probeRows('m', dims));
       } else {
         type Item = { metric: string } & Record<string, number | string>;
@@ -395,12 +412,14 @@ try {
         await con.run(`CREATE OR REPLACE TEMP TABLE tg_e AS SELECT u.consumer_id, CASE ${cases} ELSE ${sqlv(tag.default)} END AS value
           FROM (SELECT DISTINCT consumer_id FROM lake.silver._identities) u ${keys.map((_, i) => `LEFT JOIN tm${i}_e tm${i} ON tm${i}.consumer_id = u.consumer_id`).join(' ')}`);
         await con.run(`CREATE OR REPLACE TEMP TABLE tg_a AS SELECT consumer_id, tag_value::VARCHAR AS value FROM lake.${s.table.split('.').map(ident).join('.')}`);
-        await compare(label, 'tg', [], 'e.value IS DISTINCT FROM a.value');
+        await compare(label, 'tg', [], 'e.value IS DISTINCT FROM a.value', note);
         show(`${key} 各取值人数（期望 / 实际）`, await q(`SELECT coalesce(e.value, a.value) AS 取值, e.n AS 期望, a.n AS 实际 FROM
           (SELECT value, count(*) AS n FROM tg_e GROUP BY 1) e FULL JOIN (SELECT value, count(*) AS n FROM tg_a GROUP BY 1) a USING (value) ORDER BY 1`));
         show(`${key} 探针`, await probeRows('tg', []));
       }
     }
+    // 空跑的一并提醒：这些项 0 缺 0 多 0 不符只是窗口内没有数据、没比到东西（#1457）
+    if (vacuous.length) show('空跑（窗口内没有数据，没比到东西）', vacuous.map(t => ({ 项: t })));
     if (!snaps.length) console.log('\n还没有指标或标签的快照');
   }
 
