@@ -1,14 +1,60 @@
-// scripts/eval-requirements/conversation-cases.ts —— 按整条对话评测的题面与期望（#1439）：纯数据，不连库、不走模型。
-// 这张票先放 2 道打通全流程的题（题面与 id 复用黄金集 scripts/eval-requirements/golden/ 的同名条目，检索标注也已有）；
-// 补题、计分与基线在后面一张票里做，补的题把黄金集里引用 fmcg 条目的改写成黄金目录里的同类情形
+// scripts/eval-requirements/conversation-cases.ts —— 按整条对话评测的 14 道题与期望（#1439 立骨架，#1452 补齐）：
+// 纯数据，不连库、不走模型。表 1 是新增 8 道——题面把黄金集里引用 fmcg 条目的改写成黄金目录里的同类情形，
+// 原题见 docs/test-plans/acceptance-plan.md 的 AI-PL1–7 与 AI-A2（917 行、940-946 行）；表 2 是旧题 6 道，题面与期望直接取黄金集与
+// PLAN_MODE_BY_ID。评测租户里 PL1、PL6、PL7 要用的口径声明与 gmv_365d 条目由 conversation.ts 的 seedEvalExtras 灌（决议 #1443 第 4 条）
 import type { PlanMode, PlanStatus } from '../../app/.server/catalog/plan';
+import { GOLDEN_ALL } from './golden';
+import { PLAN_MODE_BY_ID } from './plan-modes';
 
-/** 一道题：question 原样发给助手，mode / status 是期望的最后一份计划的模式与 status（status 由 validate_plan 的判定给出） */
-export interface ConversationCase { id: string; question: string; mode: PlanMode; status: PlanStatus }
+/** 一道题：question 原样发给助手，mode / status 是期望的最后一份计划的模式与 status（status 由 validate_plan 的判定给出）。
+ *  unconfirmedAssumption：还要求计划里带未确认的假设（PL2：渠道是按业务说明猜的）；excludes：还要求排除的口径里有这个条目 id（A2：目录里相近的旧标签） */
+export interface ConversationCase {
+  id: string;
+  question: string;
+  mode: PlanMode;
+  status: PlanStatus;
+  unconfirmedAssumption?: true;
+  excludes?: string;
+}
 
-export const CONVERSATION_CASES: ConversationCase[] = [
-  // golden/gmv-alias.yaml：GMV 靠别名命中 gross_revenue_30d（按下单时间含退款的营收），目录里已有口径完全一致的指标，直接复用
-  { id: 'gmv-alias', question: '近 30 天的 GMV', mode: 'reuse_result', status: 'valid' },
-  // golden/revenue-ambiguous.yaml：「营收」同时命中按下单 / 支付时间、含不含退款、订单还是明细金额的几个指标，要先追问
-  { id: 'revenue-ambiguous', question: '近 30 天营收是多少', mode: 'clarify', status: 'needs_clarification' },
+/** 表 1：新增 8 道（AI-PL1–7、AI-A2） */
+const NEW_CASES: ConversationCase[] = [
+  // AI-PL1：revenue_365d 已声明「扣除退款=是」直接复用；评测租户另给 gmv_365d 存了「扣除退款=否」，期望它被列进排除
+  { id: 'pl1-reuse', question: '会员近一年扣除退款的消费金额在哪里看？', mode: 'reuse_result', status: 'valid' },
+  // AI-PL2 原题是京东渠道，这里改成天猫：黄金上下文的业务说明里 order.channel 只有 store / miniapp / tmall（golden.ts 的 notes，没有 jd），
+  // 而且评测租户的订单映射（test/pipeline/identity-fixtures.ts 的三个 CRM / loyalty 订单映射）没映射 channel，silver 里这一列是空的。
+  // 渠道是按业务说明猜的：期望计划里带一条未确认的假设（validate_plan 会把模型填的 confirmed 一律改成 false，#1438）
+  { id: 'pl2-draft-def', question: '每个消费者近 180 天在天猫渠道的消费金额', mode: 'draft_definition', status: 'valid', unconfirmedAssumption: true },
+  // AI-PL3：DSL 只能算到统一消费者粒度，按城市汇总走工作台 SQL
+  { id: 'pl3-by-city', question: '近 365 天各城市的实收合计，按城市排序', mode: 'draft_query', status: 'valid' },
+  // AI-PL4：「营收」命中几个口径不同的指标，要先追问
+  { id: 'pl4-top100', question: '近一年营收最高的 100 个人', mode: 'clarify', status: 'needs_clarification' },
+  // AI-PL5：客单价是比率不能直接求和，改走工作台 SQL（分别汇总分子分母再相除）
+  { id: 'pl5-aov-sum', question: '把每个人的客单价加起来，算全体客单价', mode: 'draft_query', status: 'valid' },
+  // AI-PL6：revenue_365d 已声明「含税=是」，与「不含税」不相容 → 说明做不到（要新定义或改口径）
+  { id: 'pl6-tax-excluded', question: '近一年不含税营收', mode: 'unsupported', status: 'unsupported' },
+  // AI-PL7：gmv_365d 的「扣除退款=否」在 v2 发布后待复核，待复核按未知处理 → 追问（seedEvalExtras 把它做成待复核）
+  { id: 'pl7-pending-claim', question: '近一年不扣退款的 GMV 前 10 名', mode: 'clarify', status: 'needs_clarification' },
+  // AI-A2：目录里已有相近的旧标签 high_spender（近 30 天消费 1000 元及以上），期望起草新定义并把它列进排除；不造 scan_active（决议 #1443 第 4 条）
+  { id: 'a2-similar-tag', question: '帮我做一个近 90 天高消费会员标签', mode: 'draft_definition', status: 'valid', excludes: 'tag:high_spender' },
 ];
+
+/** 表 2：旧题 6 道。避开依赖 order_item 的题、viewer 题与 aov-ambiguous（它的候选在评测租户里被跳过），决议 #1443 第 4 条 */
+const OLD_IDS = [
+  'revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', // clarify 类
+  'churn-forecast', 'hourly-orders', 'revenue-yoy', // unsupported 类
+];
+
+/** 表 2 的期望 status：clarify 类要追问出 needs_clarification，unsupported 类要说明做不到 */
+const oldStatus = (mode: PlanMode): PlanStatus => (mode === 'clarify' ? 'needs_clarification' : 'unsupported');
+
+/** 旧题从黄金集与 PLAN_MODE_BY_ID 取（题面、期望都只有一处来源）；黄金集改了名或删了条目在这里直接抛错 */
+const oldCases = (): ConversationCase[] => OLD_IDS.map(id => {
+  const golden = GOLDEN_ALL.find(g => g.id === id);
+  if (!golden) throw new Error(`黄金集里没有 ${id}，对话评测的表 2（conversation-cases.ts）要跟着改`);
+  const mode = PLAN_MODE_BY_ID[id];
+  if (!mode) throw new Error(`黄金集条目 ${id} 没有标注期望计划模式，补进 scripts/eval-requirements/plan-modes.ts`);
+  return { id, question: golden.request, mode, status: oldStatus(mode) };
+});
+
+export const CONVERSATION_CASES: ConversationCase[] = [...NEW_CASES, ...oldCases()];
