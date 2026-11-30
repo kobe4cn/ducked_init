@@ -898,6 +898,7 @@
   "按 by（日期或时间）取最早一行的 field（数字）": "The field (numeric) of the earliest row by a date or time",
   "按 consumer_id 查单人": "Look up a customer by consumer_id",
   "按主键 {keys} 比对：源端 {source} 个，湖中回放后 {lake} 个{synced}": "Compared by primary key {keys}: {source} at the source, {lake} after replay in the lake{synced}",
+  "按以下口径起草，不对请直接告诉我": "Drafted on these assumptions — tell me if any are wrong",
   "按优先级": "By priority",
   "按分析主题列出待确认的知识提案与缺失的口径声明，点开条目在本页处理": "Lists knowledge proposals awaiting confirmation and missing semantic claims by analysis subject; open an entry to handle it on this page",
   "按列名、类型与常见取值生成，替换编辑框里的内容；不会保存": "Generates from column names, types, and common values, replacing the editor's content; nothing is saved",
