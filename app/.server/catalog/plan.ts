@@ -4,12 +4,15 @@
 // PLAN_ACTIONS、每种动作有自己的输入约束）、硬性（选中条目必须来自本次检索、在目录里，版本与语义哈希和当前一致；
 // excluded 只查 id 来自本次检索且不与 selected 重复，不查目录，#539）、
 // 口径（reuse_result 与 draft_query 选中的指标，用户明确要求的单位 / 时间含义 / 含税 / 扣退款 / 币种与口径声明比较；
-// 窗口天数只对 reuse_result 比较——draft_query 自己写 SQL，窗口按要求写即可，#1184）、可加性（aggregate 的
+// 窗口天数只对 reuse_result 比较——draft_query 自己写 SQL，窗口按要求写即可，#1184）、代码判定的追问与补假设（#1438，
+// 决议 #1430：ctx.ambiguity 传本轮检索的歧义分组，选中的条目落在没有生效默认指向的组里时 status 改成 needs_clarification、
+// 问题换成检索给出的候选对比；成员没点名的待复核声明与按默认指向的作答各补一条未确认的假设，模型填的 confirmed 不再采用，
+// clarifyNeeded 只在代码判定必须追问时为 true）、可加性（aggregate 的
 // sum / avg 不能作用在比率 / 去重计数 / 最新值这类不可加的度量上）、平台能力（DSL 只能算到统一消费者粒度）。
 // 接入助手工具在 ⑮。
 // 结果 status：invalid（结构或硬性不过、口径不相容）> unsupported（mode 是 unsupported）> needs_clarification
-// （mode 是 clarify，或口径声明未知 / 需复核）> valid；mode 是 clarify / unsupported 时计划本身合法，
-// 但对话的下一步是追问或说明做不到，所以 status 直接取这两种。request 里 unit / timeMeaning / taxIncluded /
+// （mode 是 clarify，或口径声明未知 / 需复核，或选中条目落在没有默认指向的歧义组里）> valid；mode 是 clarify / unsupported
+// 时计划本身合法，但对话的下一步是追问或说明做不到，所以 status 直接取这两种。request 里 unit / timeMeaning / taxIncluded /
 // refundDeducted / currency 写 unknown / not_applicable 不算明确要求，跳过该项比较；含税 / 扣退款 / 币种的定义声明为
 // not_applicable（如订单数）视为相容。语义哈希读时现算，不写进条目、不存库（写进去会让 diffCatalog 判全部条目有改动）。
 // 纯函数：同样的计划与目录每次结果相同
@@ -19,7 +22,7 @@ import { sha256 } from '../auth';
 import { stableJson } from '../knowledge/basis';
 import { describeSchemaError } from '../pipeline/mapping-spec';
 import { CONSUMER_ENTITY } from '../pipeline/dsl/metric-spec';
-import { claimsOf } from './ambiguity';
+import { claimsOf, type Ambiguity } from './ambiguity';
 import { expand, type Catalog, type CatalogEntry, type MetricEntry } from './index';
 import { stripEntryStats } from './versions';
 
@@ -85,8 +88,15 @@ export type PlanStatus = 'valid' | 'needs_clarification' | 'unsupported' | 'inva
  *  kind 是问题类型，给助手按结构判断用（isHiddenIssue），不随 message 文字翻译（ADR-0060） */
 export interface PlanIssue { path: string; entryId?: string; message: string; next?: string; kind?: 'hidden' }
 
-/** 校验结果：结构合法时 plan 是原样解析回的计划，否则为 null */
-export interface PlanCheck { status: PlanStatus; plan: AnalysisPlan | null; issues: PlanIssue[] }
+/** 校验结果：结构合法时 plan 是原样解析回的计划（ctx.ambiguity 有值时是补过问题与假设的拷贝），否则为 null */
+export interface PlanCheck {
+  status: PlanStatus;
+  plan: AnalysisPlan | null;
+  issues: PlanIssue[];
+  /** 代码判定必须追问（#1438）：选中的条目落在没有生效默认指向的歧义组里，或点名的口径在定义上未知 / 待复核。
+   *  模型自己选 clarify 不算，供兜底票 #1441 区分两种 needs_clarification */
+  clarifyNeeded: boolean;
+}
 
 /** 语义哈希：去掉统计后的条目（stripEntryStats）稳定 JSON 的 sha256 */
 export const semanticHash = (e: CatalogEntry): string => sha256(stableJson(stripEntryStats(e)));
@@ -187,10 +197,12 @@ const modeStatus = (mode: PlanMode): PlanStatus => {
 };
 
 /**
- * 校验一份分析计划。结构不合法时 plan 为 null；结构合法时原样解析回 plan，
- * 硬性与口径的问题（若有）照样列出，status 取最严重的
+ * 校验一份分析计划。结构不合法时 plan 为 null；结构合法时原样解析回 plan（ctx.ambiguity 有值时问题与假设由代码补齐，#1438），
+ * 硬性与口径的问题（若有）照样列出，status 取最严重的。
+ * ctx.ambiguity 是本轮 catalog_search 判好的歧义分组（judgeAmbiguity 的完整结果）：纯函数不读库，歧义只能从参数传进来；
+ * 不传（存草稿、填工作台、评测的重新校验）时问题与假设原样返回，行为与 #1438 之前一致
  */
-export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved: ReadonlySet<string> }): PlanCheck {
+export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved: ReadonlySet<string>; ambiguity?: Ambiguity }): PlanCheck {
   const issues: PlanIssue[] = [];
   if (!validateSchema(input)) {
     const seen = new Set<string>();
@@ -202,7 +214,7 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
       seen.add(`${issue.path}\n${issue.message}`);
       issues.push(issue);
     }
-    return { status: 'invalid', plan: null, issues };
+    return { status: 'invalid', plan: null, issues, clarifyNeeded: false };
   }
   const plan = input as AnalysisPlan;
 
@@ -227,7 +239,7 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
       }
     }
   }
-  if (issues.length) return { status: 'invalid', plan: null, issues };
+  if (issues.length) return { status: 'invalid', plan: null, issues, clarifyNeeded: false };
 
   // 硬性检查：引用的条目必须来自本次检索、在可见目录里，版本与语义哈希与当前一致
   const KIND_LABEL: Record<string, string> = { metric: '指标', tag: '标签', template: '模板' };
@@ -282,9 +294,24 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
     refund_deducted: 'refundDeducted',
     currency: 'currency',
   } as const satisfies Record<ClaimType, keyof PlanRequest>;
+  // 代码补的假设（#1438）：成员没点名的待复核声明与按默认指向的作答，都往计划卡上加未确认的假设
+  const assumptions: PlanAssumption[] = [];
+  let clarifyNeeded = false;
   const checkClaim = (type: ClaimType, e: MetricEntry) => {
     const asked = plan.request[REQUEST_FIELD[type]];
-    if (asked === undefined || asked === 'unknown' || asked === 'not_applicable') return;
+    if (asked === 'not_applicable') return;
+    if (asked === undefined || asked === 'unknown') {
+      // 成员没点名的口径，定义上的声明待复核时不追问（#1438）：照常复用 / 起草，计划卡补一条未确认的假设。
+      // 这个口径在 request 里是 unknown（没点名）才算未确认；点了名仍走下面的口径检查（needs_clarification，现有行为）
+      const member = e.knowledge?.claims?.find(c => c.type === type);
+      if (member?.needsReview) {
+        assumptions.push({
+          text: member.previous ? `${claimTypeLabel(type)}待复核，原为『${claimValueLabel(type, member.previous)}』` : `${claimTypeLabel(type)}待复核，依据已变`,
+          confirmed: false,
+        });
+      }
+      return;
+    }
     const label = claimTypeLabel(type);
     const declared = claimsOf(e).get(type) ?? 'unknown';
     // 含税 / 扣退款 / 币种对这个指标不适用（如订单数）时，任何要求都相容；unit / time_meaning 维持「不相等就不合」
@@ -296,6 +323,8 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
       else if (member) why = '成员声明为未知';
       else why = '未声明';
       issues.push({ path: `request.${REQUEST_FIELD[type]}`, entryId: e.id, message: `定义的「${label}」口径未知：${why}`, next: `先追问成员确认${label}口径` });
+      // 点名的口径在定义上未知 / 待复核：代码判定必须追问（#1438 决议第 1 条 b），clarifyNeeded 记下来给兜底票用
+      clarifyNeeded = true;
       raise('needs_clarification');
       return;
     }
@@ -324,6 +353,21 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
         raise('invalid');
       }
     }
+  }
+
+  // 代码判定的追问与补假设（#1438，决议 #1430）：只看选中条目所在的组。组能进 ambiguity.groups 就说明它的默认指向没生效
+  // （judgeAmbiguity 里有默认的组不进 groups、记进 defaults），选中的条目落在里面时计划改成追问：status 提到
+  // needs_clarification（有更严重的问题仍取更严重的），问题换成检索给出的候选对比，不用模型自己写的问题；检索里其他
+  // 没用到的歧义词不算。默认指向的组不追问，计划按默认条目作答（selected 里有 defaults 里的条目）时补一条「按默认口径 …」的假设
+  const picked = new Set(plan.selected.map(s => s.id));
+  const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g => g.candidates.some(id => picked.has(id)));
+  if (askedGroups.length) {
+    clarifyNeeded = true;
+    raise('needs_clarification');
+  }
+  for (const { term, entryId } of ctx.ambiguity?.defaults ?? []) {
+    if (!picked.has(entryId)) continue;
+    assumptions.push({ text: `按默认口径 ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
   }
 
   // 可加性检查（ADR-0050）：比率、去重计数、最新 / 最早值不能在分组上直接求和或平均——沿 inputs 追到 selected 条目
@@ -376,5 +420,14 @@ export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved:
     raise('unsupported');
   }
 
-  return { status, plan, issues };
+  // 「已确认」由代码判定（#1438，决议第 5 条）：成员原话里点名的口径（request 里该项不是 unknown）才算已确认。代码补的两类
+  // 假设都不满足（待复核的口径成员没点名、默认指向没有对应的口径项），模型自己写的假设的 confirmed 也不再采用，一律未确认。
+  // 问题与假设改在拷贝上（计划卡读的是 validate_plan 带走的 plan，传入对象不动）；status 不是 needs_clarification 时不换问题。
+  // 不传 ambiguity 的三处调用（存草稿 tools.ts、填工作台 tools.ts、评测 score.ts）拿到的 plan 与原来完全一致
+  const planOut = ctx.ambiguity === undefined ? plan : {
+    ...plan,
+    questions: status === 'needs_clarification' && askedGroups.length ? askedGroups.flatMap(g => g.questions) : plan.questions,
+    assumptions: [...plan.assumptions.map(a => a.confirmed ? { ...a, confirmed: false } : a), ...assumptions],
+  };
+  return { status, plan: planOut, issues, clarifyNeeded };
 }

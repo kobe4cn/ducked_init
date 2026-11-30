@@ -5,6 +5,7 @@
 // 成员声明与可加性的用例手工构造 CatalogInput（不动黄金集的目录）
 import { describe, expect, it } from 'vitest';
 import { buildCatalog, type Catalog, type MetricEntry } from '../app/.server/catalog';
+import type { Ambiguity, AmbiguityGroup } from '../app/.server/catalog/ambiguity';
 import { planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan } from '../app/.server/catalog/plan';
 import type { Claim } from '../app/.server/knowledge/catalog';
 import { RETRIEVAL_CATALOG } from '../scripts/eval-requirements/retrieval-catalog';
@@ -29,6 +30,23 @@ function planOf(id = 'metric:revenue_30d', over: Partial<AnalysisPlan> = {}): An
 
 const check = (input: unknown, retrieved: ReadonlySet<string> = new Set(['metric:revenue_30d'])) =>
   validatePlan(input, { catalog: RETRIEVAL_CATALOG, retrieved });
+
+/** 挂了成员口径声明的目录：rev 的定义与 RETRIEVAL_CATALOG 里 revenue_30d 相同（窗口 created_at 30 天），版本是 3；口径检查与 #1438 的假设用例共用 */
+const claimedCatalog = (claims: Claim[]): Catalog => buildCatalog({
+  definitions: [{ kind: 'metric', key: 'rev', version: 3, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE }],
+  knowledge: { byTarget: new Map([['metric:rev', { claims }]]) },
+});
+const claimedPlan = (c: Catalog, request: AnalysisPlan['request']): AnalysisPlan => ({
+  schemaVersion: 1,
+  mode: 'reuse_result',
+  selected: [{ id: 'metric:rev', version: 3, semanticHash: semanticHash(entryOf(c, 'metric:rev')) }],
+  request,
+  steps: [],
+  assumptions: [],
+  questions: [],
+});
+const checkClaimed = (c: Catalog, plan: AnalysisPlan, ambiguity?: Ambiguity) =>
+  validatePlan(plan, { catalog: c, retrieved: new Set(['metric:rev']), ...(ambiguity && { ambiguity }) });
 
 describe('分析计划校验 validatePlan()：结构', () => {
   it('缺字段、未知 mode、unit / timeMeaning 不在登记值里都返回 invalid，问题带 JSON 路径，plan 为 null', () => {
@@ -207,22 +225,6 @@ describe('分析计划校验 validatePlan()：硬性检查', () => {
 });
 
 describe('分析计划校验 validatePlan()：口径检查', () => {
-  /** 挂了成员口径声明的目录：rev 的定义与 RETRIEVAL_CATALOG 里 revenue_30d 相同（窗口 created_at 30 天），版本是 3 */
-  const claimedCatalog = (claims: Claim[]): Catalog => buildCatalog({
-    definitions: [{ kind: 'metric', key: 'rev', version: 3, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE }],
-    knowledge: { byTarget: new Map([['metric:rev', { claims }]]) },
-  });
-  const claimedPlan = (c: Catalog, request: AnalysisPlan['request']): AnalysisPlan => ({
-    schemaVersion: 1,
-    mode: 'reuse_result',
-    selected: [{ id: 'metric:rev', version: 3, semanticHash: semanticHash(entryOf(c, 'metric:rev')) }],
-    request,
-    steps: [],
-    assumptions: [],
-    questions: [],
-  });
-  const checkClaimed = (c: Catalog, plan: AnalysisPlan) => validatePlan(plan, { catalog: c, retrieved: new Set(['metric:rev']) });
-
   it('reuse_result 选 revenue_30d（下单时间）而要求 pay_time 时返回 invalid，next 提示改选定义或 draft_definition', () => {
     const r = check(planOf(undefined, { request: { dimensions: [], timeMeaning: 'pay_time' } }));
     expect(r.status).toBe('invalid');
@@ -476,5 +478,100 @@ describe('分析计划校验 validatePlan()：可加性与平台能力', () => {
     expect(r.status).toBe('invalid');
     expect(r.plan).toBeNull();
     expect(r.issues.some(i => i.path === 'steps.1.inputs.0' && i.message.includes('fetch'))).toBe(true);
+  });
+});
+
+describe('分析计划校验 validatePlan()：代码判定的追问与假设（#1438，决议 #1430）', () => {
+  /** 「营收」在检索里挂在两个指标上的歧义组（构造照 test/catalog-ambiguity.test.ts 的判法；validatePlan 是纯函数，只吃判好的 Ambiguity） */
+  const revenueGroup = (over: Partial<AmbiguityGroup> = {}): AmbiguityGroup => ({
+    term: '营收',
+    candidates: ['metric:revenue_30d', 'metric:revenue_paid_30d'],
+    diffs: [{ dimension: 'filter', label: '过滤', values: { 'metric:revenue_30d': '无', 'metric:revenue_paid_30d': '订单状态：已支付' } }],
+    questions: ['营收的过滤条件是订单状态：已支付还是无？'],
+    ...over,
+  });
+  const checkAmbiguous = (plan: AnalysisPlan, ambiguity: Ambiguity) => validatePlan(plan, {
+    catalog: RETRIEVAL_CATALOG,
+    retrieved: new Set(['metric:revenue_30d', 'metric:revenue_paid_30d']),
+    ambiguity,
+  });
+  /** 没有歧义的检索：validate_plan 带上本轮检索的歧义判定，代码才补问题与假设（不带的重新校验原样返回，#1438） */
+  const plain: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
+
+  it('选中条目落在没有默认指向的歧义组里时返回 needs_clarification，问题换成检索给出的候选对比，clarifyNeeded 为 true', () => {
+    const plan = planOf(undefined, { questions: ['模型自己写的问题'] });
+    const r = checkAmbiguous(plan, { ambiguous: true, groups: [revenueGroup()], defaults: [] });
+    expect(r.status).toBe('needs_clarification');
+    expect(r.plan!.questions).toEqual(['营收的过滤条件是订单状态：已支付还是无？']);
+    expect(r.issues).toEqual([]);
+    expect(r.clarifyNeeded).toBe(true);
+    expect(plan.questions).toEqual(['模型自己写的问题']); // 传入的计划对象不动，改动都在拷贝上
+
+    // 模型自己选了 clarify 也一样：问题仍由检索给出
+    const clarify = checkAmbiguous(
+      planOf(undefined, { mode: 'clarify', questions: ['模型自己写的问题'] }),
+      { ambiguous: true, groups: [revenueGroup()], defaults: [] },
+    );
+    expect(clarify.status).toBe('needs_clarification');
+    expect(clarify.plan!.questions).toEqual(['营收的过滤条件是订单状态：已支付还是无？']);
+    // 没有代码判定的追问时（模型自己选 clarify、本轮没有歧义），clarifyNeeded 是 false（#1441 靠它区分两种 needs_clarification）
+    expect(check(planOf(undefined, { mode: 'clarify', questions: ['模型自己写的问题'] })).clarifyNeeded).toBe(false);
+  });
+
+  it('歧义词没被计划用到时不改状态、不改问题，clarifyNeeded 为 false', () => {
+    const plan = planOf(undefined, { questions: ['模型自己写的问题'] });
+    const r = checkAmbiguous(plan, {
+      ambiguous: true,
+      groups: [revenueGroup({ candidates: ['metric:gross_revenue_30d', 'metric:item_revenue_30d'] })],
+      defaults: [],
+    });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.questions).toEqual(['模型自己写的问题']);
+    expect(r.clarifyNeeded).toBe(false);
+    expect(r.plan!.assumptions).toEqual([]);
+  });
+
+  it('歧义词有生效的默认指向、计划按默认条目作答时不改状态，补一条未确认的假设', () => {
+    const name = entryOf(RETRIEVAL_CATALOG, 'metric:revenue_30d').name;
+    const r = checkAmbiguous(planOf(), { ambiguous: false, groups: [], defaults: [{ term: '营收', entryId: 'metric:revenue_30d' }] });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.assumptions).toEqual([{ text: `按默认口径 ${name} 理解『营收』`, confirmed: false }]);
+    expect(r.clarifyNeeded).toBe(false);
+    // 默认条目没被选中时不补
+    const unused = checkAmbiguous(planOf(), { ambiguous: false, groups: [], defaults: [{ term: '营收', entryId: 'metric:gross_revenue_30d' }] });
+    expect(unused.plan!.assumptions).toEqual([]);
+  });
+
+  it('成员没点名的口径在定义上待复核时不追问，补一条未确认的假设（原值在 previous）', () => {
+    const c = claimedCatalog([{ type: 'refund_deducted', value: 'unknown', previous: 'no', needsReview: true }]);
+    const r = checkClaimed(c, claimedPlan(c, { dimensions: [] }), plain);
+    expect(r.status).toBe('valid');
+    expect(r.issues).toEqual([]);
+    expect(r.plan!.assumptions).toEqual([{ text: '是否扣除退款待复核，原为『否』', confirmed: false }]);
+    expect(r.clarifyNeeded).toBe(false);
+
+    // 原值不在（依据已变）时不写原值
+    const changed = claimedCatalog([{ type: 'refund_deducted', value: 'unknown', needsReview: true }]);
+    expect(checkClaimed(changed, claimedPlan(changed, { dimensions: [] }), plain).plan!.assumptions)
+      .toEqual([{ text: '是否扣除退款待复核，依据已变', confirmed: false }]);
+  });
+
+  it('点名的待复核口径仍是 needs_clarification（现有行为）且 clarifyNeeded 为 true；声明没有待复核就不补假设', () => {
+    const c = claimedCatalog([{ type: 'refund_deducted', value: 'unknown', previous: 'yes', needsReview: true }]);
+    const named = checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain);
+    expect(named.status).toBe('needs_clarification');
+    expect(named.issues[0]!.path).toBe('request.refundDeducted');
+    expect(named.clarifyNeeded).toBe(true);
+    expect(named.plan!.assumptions).toEqual([]);
+
+    const ordinary = claimedCatalog([{ type: 'refund_deducted', value: 'no' }]);
+    expect(checkClaimed(ordinary, claimedPlan(ordinary, { dimensions: [] }), plain).plan!.assumptions).toEqual([]);
+  });
+
+  it('模型自己写的假设一律改成未确认；不传 ambiguity 的调用（存草稿、填工作台、评测）行为不变', () => {
+    const plan = planOf(undefined, { assumptions: [{ text: '按统一消费者计人数', confirmed: true }] });
+    expect(checkAmbiguous(plan, { ambiguous: false, groups: [], defaults: [] }).plan!.assumptions)
+      .toEqual([{ text: '按统一消费者计人数', confirmed: false }]);
+    expect(check(plan).plan!.assumptions).toEqual([{ text: '按统一消费者计人数', confirmed: true }]);
   });
 });

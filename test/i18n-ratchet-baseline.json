@@ -16,7 +16,7 @@
     "app/.server/catalog/embeddings.ts": 4,
     "app/.server/catalog/expand.ts": 4,
     "app/.server/catalog/index.ts": 50,
-    "app/.server/catalog/plan.ts": 28,
+    "app/.server/catalog/plan.ts": 30,
     "app/.server/catalog/projection.ts": 1,
     "app/.server/catalog/rank.ts": 2,
     "app/.server/catalog/tx.ts": 2,
