@@ -277,7 +277,8 @@ describe('助手对话', () => {
         { id: 'metric:revenue_30d', name: metric.name, description: metric.description, asOf: '暂无快照' },
         { id: 'table:CRM/orders', name: table.name, description: table.description, asOf: table.stats?.at ?? '暂无快照' },
       ],
-      assumptions: [{ text: '金额按下单时间统计', confirmed: true }, { text: '退款另算', confirmed: false }],
+      // 模型自己写的假设一律按未确认处理（#1438）：计划里填的 confirmed: true 在卡片上是 false
+      assumptions: [{ text: '金额按下单时间统计', confirmed: false }, { text: '退款另算', confirmed: false }],
       request: { windowDays: 30, dimensions: ['order.amount'], population: '全部订单' },
       issues: [], questions: [],
     });
@@ -306,7 +307,8 @@ describe('助手对话', () => {
     // 卡片只读时组装、不写库：解密后的消息体仍存着 plan，但没有 planCard，也没有卡片才有的文字
     const [row] = await getDb().select().from(assistantConversations).where(eq(assistantConversations.tenantId, acme));
     const body = (await decryptForTenant(acme, ASSISTANT_CONTEXT, row.sealed)).body;
-    expect(JSON.parse(body).messages[1].plan).toEqual(plan);
+    // 存的是 validate_plan 带走的计划：模型写的假设已改为未确认（#1438），其余与模型给的一致
+    expect(JSON.parse(body).messages[1].plan).toEqual({ ...plan, assumptions: plan.assumptions.map(a => ({ ...a, confirmed: false })) });
     expect(body).not.toContain('planCard');
     expect(body).not.toContain('暂无快照');
     expect(body).not.toContain('计划已通过校验');
