@@ -13,6 +13,7 @@
 // prefill_workbench（#424 选 A）把 draft_query 计划写好的 SQL 准备填进工作台：同样对最新目录重新校验计划（没有计划时拒绝，与存草稿不同），
 // SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）
 import { Ajv, type ValidateFunction } from 'ajv';
+import { createHash } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { data } from 'react-router';
 import { parse } from 'yaml';
@@ -205,7 +206,7 @@ function mappingTable(yaml: string): unknown {
 /** prefill_workbench 接受的 SQL 上限：工作台路由 ?sql= 超过这个字数会被忽略（app/routes/workbench.tsx 的 MAX_SQL_PARAM 同值，不从路由文件导入） */
 const MAX_PREFILL_SQL = 20_000;
 
-/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：按城市数消费者人数——PLAN_MODE_RULE 里 draft_query 的第一种情形；字段没有 version；fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
+/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：按城市数消费者人数——判定表第 3 行 draft_query 的第一种情形；字段没有 version；fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
 export const PLAN_EXAMPLE: AnalysisPlan = {
   schemaVersion: 1,
   mode: 'draft_query',
@@ -216,8 +217,24 @@ export const PLAN_EXAMPLE: AnalysisPlan = {
   questions: [],
 };
 
-/** 选计划模式的规则（#1227）：validate_plan 说明与能起草定义的角色的助手系统提示共用 */
-export const PLAN_MODE_RULE = `怎么选模式：能写成一个指标（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度，如「近 30 天各下单渠道的订单数」「近 30 天每个城市已支付订单金额合计」）的需求，即使带「各渠道 / 每个城市」，也仍是消费者粒度的口径，用 draft_definition 起草指标或标签定义，渠道 / 城市这类维度写进指标的 dimensions；draft_query 写工作台 SQL，只留给三种情形：数消费者人数并按属性分组（如「各地区的消费者人数」）、看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）、指标 DSL 写不出的一次性查询；需求里的指标口径有歧义（例如「客单价」没说按订单还是按人、用实付还是应付）时用 clarify 追问；只有上一轮结果的口径和这次需求完全一致时才用 reuse_result；小时粒度（如「今天每小时的下单量」）这类 DSL 和工作台都做不到的，用 unsupported 并写明原因。`;
+/** 选计划模式的规则（#1227、#1442，决议 #1435）：validate_plan 说明与能起草定义的角色的助手系统提示共用。
+ *  判定表从上到下取第一个命中的分支，后面附对照示例（一句需求配一个模式）；口径没说清按默认口径起草，要不要追问由 validate_plan 告诉模型，不让模型自己拿主意 */
+export const PLAN_MODE_RULE = [
+  '怎么选模式：按下面的判定表从上到下，取第一个命中的分支。',
+  '口径没说清时按默认口径起草，把口径写进 assumptions；需要追问时平台会在 validate_plan 的结果里告诉你。',
+  '1. 平台做不到的口径：小时粒度这类指标 DSL 和工作台都写不出的，用 unsupported 并写明原因与建议的下一步。',
+  '2. 只有上一轮结果的口径和这次需求完全一致时才用 reuse_result。',
+  '3. draft_query 写工作台 SQL，只留给三种情形：数消费者人数并按属性分组；看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）；指标 DSL 写不出、工作台能查的一次性查询。',
+  `4. 其余能写成指标的需求（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度），即使带「各渠道 / 每个城市」，也仍是消费者粒度的口径，用 draft_definition 起草指标或标签定义，渠道 / 城市这类维度写进指标的 dimensions。`,
+  '5. clarify 只在平台要求时用：validate_plan 返回 needs_clarification 才把计划里的问题逐条向成员追问，不要自己决定要不要追问口径。',
+  '对照示例（一句需求配一个模式）：',
+  '「本周每分钟的下单笔数」→ unsupported：分钟粒度指标 DSL 和工作台都写不出；',
+  '「就用刚才那份结果的口径再给我看一遍」→ reuse_result：和上一轮结果的口径完全一致；',
+  '「近 60 天下过单的会员里，各会员等级分别有多少人」→ draft_query：数消费者人数并按属性分组；',
+  '「近 45 天各会员等级的下单笔数」→ draft_definition：能写成指标，等级写进指标的 dimensions；',
+  '「把近一年两次大促的下单数按周排成一张表」→ draft_query：指标 DSL 写不出的一次性查询；',
+  '「这笔统计的源表里有哪些列」→ draft_query：看源表，仅限能看源表的成员。',
+].join('\n');
 
 /** validate_plan 的工具说明（附 PLAN_MODE_RULE 与 PLAN_EXAMPLE）：助手工具与计划模式评测（scripts/eval-requirements/score.ts）共用 */
 export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：结构、步骤与选中的目录条目、口径可加性与平台能力。计划只能引用本轮 catalog_search / catalog_expand 返回过的条目或对话里最近一份计划引用过的条目，'
@@ -225,6 +242,9 @@ export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：�
   + '可选的 rationale 说明为何选；原因里不要写目录以外的名称。返回 status（valid / needs_clarification / unsupported / invalid）与逐条问题。'
   + PLAN_MODE_RULE
   + `最小合法示例（draft_query）：${JSON.stringify(PLAN_EXAMPLE)}`;
+
+/** 选模式提示词的版本号（#1442）：完整 validate_plan 说明的 sha256 前 8 位，随 assistant_turn 日志打出；不改 crypto 的复用（决议：tools.ts 只 type import auth.ts，值导入会把评测脚本拖进 db、mailer） */
+export const planPromptVersion = createHash('sha256').update(VALIDATE_PLAN_DESCRIPTION).digest('hex').slice(0, 8);
 
 /** validate_plan 返回给模型的文本：status 一行加逐条问题；助手工具与计划模式评测的修正回合共用 */
 export function planCheckText(check: PlanCheck): string {
@@ -270,7 +290,7 @@ export const TOOLS: AssistantTool[] = [
   },
   {
     name: 'catalog_search',
-    description: '按关键词、别名与名称搜索目录条目，返回展开后的条目、命中理由与歧义判定；ambiguous 为 true 时，先用给出的追问问清楚口径，再继续；'
+    description: '按关键词、别名与名称搜索目录条目，返回展开后的条目、命中理由与歧义判定；ambiguous 为 true 时按默认口径继续、把口径写进 assumptions，要不要追问看 validate_plan 的结果；'
       + '输出里有「默认口径：」行时，回答里要写明按哪个默认口径理解了哪个词；'
       + '输出里有「vector_fallback:」行时，表示向量一路没用上（结果只来自关键词），其中 not_ready 表示向量还没补算好，结果只来自关键词',
     inputSchema: {

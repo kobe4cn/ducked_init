@@ -5,13 +5,15 @@
 // 分层总览（#854）：catalog_overview 只给第一层分组（查看者没有 group:sources 汇总行），catalog_expand 认 group: 分组标识，组内条目记进本轮检索；
 // validate_plan 发给模型的参数 Schema 是剥掉条件关键字的 PLAN_SCHEMA、说明附最小示例，结构错误仍以逐条问题返回而不是 400（#1178）
 import { Ajv } from 'ajv';
+import { createHash } from 'node:crypto';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { knowledgeAliases } from '../../app/.server/db/schema';
-import { catalogFor, invokeTool, PLAN_EXAMPLE, PLAN_MODE_RULE, runTool, TOOLS, toolsFor, type ToolCtx } from '../../app/.server/assistant/tools';
+import { catalogFor, invokeTool, PLAN_EXAMPLE, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor, VALIDATE_PLAN_DESCRIPTION, type ToolCtx } from '../../app/.server/assistant/tools';
 import { PLAN_SCHEMA, semanticHash, validatePlan } from '../../app/.server/catalog/plan';
 import { createDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { saveClaim } from '../../app/.server/knowledge/claims';
+import { GOLDEN_ALL } from '../../scripts/eval-requirements/golden';
 import { resetDb } from '../http/harness';
 import { memberOf } from './fixtures';
 import { publishedIdentitySources } from './identity-fixtures';
@@ -287,13 +289,28 @@ describe('AI 助手的工具注册表', () => {
     expect(tool.description).toContain(`最小合法示例（draft_query）：${JSON.stringify(PLAN_EXAMPLE)}`);
   });
 
-  it('validate_plan 说明在最小示例之前写明怎么选模式：能写成指标（带维度）的消费者口径是 draft_definition，数人数并分组、看源表血缘、一次性查询才用 draft_query，小时粒度做不到用 unsupported（#1227）；口径有歧义用 clarify、口径完全一致才 reuse_result（#1394）；看源表血缘仅限能看源表的成员、看不到的用 unsupported（#1405）', async () => {
+  it('validate_plan 说明在最小示例之前写明怎么选模式：判定表按 unsupported、reuse_result、draft_query（数人数并分组、看源表血缘、一次性查询）、draft_definition、clarify（只在平台要求时）从上到下取第一个命中的分支（#1227、#1394、#1405、#1442）；口径没说清按默认口径起草、写进 assumptions，不再有「口径有歧义就用 clarify」', async () => {
     const { acme } = await publishedIdentitySources();
     const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
     const { description } = toolsFor(analyst).find(t => t.name === 'validate_plan')!;
-    for (const k of ['draft_definition', 'draft_query', '消费者粒度', '一次性', 'dimensions', 'unsupported', '小时', 'clarify', 'reuse_result', '口径有歧义', '完全一致', '能看源表', '血缘（仅限能看源表的成员']) expect(PLAN_MODE_RULE).toContain(k);
+    for (const k of ['draft_definition', 'draft_query', '消费者粒度', '一次性', 'dimensions', 'unsupported', '小时', 'clarify', 'reuse_result', '完全一致', '能看源表', '血缘（仅限能看源表的成员', '按默认口径起草', 'assumptions', '平台会在 validate_plan 的结果里告诉你']) expect(PLAN_MODE_RULE).toContain(k);
+    expect(PLAN_MODE_RULE).not.toContain('口径有歧义');
+    // 判定表的 5 行按顺序取第一个命中的分支（#1442）：五个模式在说明里第一次出现的位置依次递增
+    const positions = ['unsupported', 'reuse_result', 'draft_query', 'draft_definition', 'clarify'].map(m => PLAN_MODE_RULE.indexOf(m));
+    expect(positions.every(p => p >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
     expect(description).toContain(PLAN_MODE_RULE);
     expect(description.indexOf(PLAN_MODE_RULE)).toBeLessThan(description.indexOf('最小合法示例'));
+  });
+
+  it('planPromptVersion 取完整 validate_plan 说明 sha256 的前 8 位（#1442）', () => {
+    expect(planPromptVersion).toBe(createHash('sha256').update(VALIDATE_PLAN_DESCRIPTION).digest('hex').slice(0, 8));
+    expect(planPromptVersion).toMatch(/^[0-9a-f]{8}$/);
+  });
+
+  it('validate_plan 说明不带黄金集题面：每个黄金用例的 request 原文都不出现在说明里，也没有 scan_active、京东、GMV 这几个词（#1442）', () => {
+    for (const g of GOLDEN_ALL) expect(VALIDATE_PLAN_DESCRIPTION).not.toContain(g.request);
+    for (const w of ['scan_active', '京东', 'GMV']) expect(VALIDATE_PLAN_DESCRIPTION).not.toContain(w);
   });
 
   it('validate_definition / save_definition_draft 的说明列出指标与标签 DSL 的顶层键（必填键标出），并说明口径声明与别名不在 YAML 里（#1185）', async () => {

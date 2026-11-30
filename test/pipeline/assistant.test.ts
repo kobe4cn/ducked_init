@@ -10,7 +10,7 @@ import type { CurrentMember } from '../../app/.server/auth';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { auditLogs, dslVersions, llmCalls, mappingVersions, tenants } from '../../app/.server/db/schema';
 import { assistantTurn, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
-import { catalogFor, PLAN_MODE_RULE, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
+import { catalogFor, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import { semanticHash, type AnalysisPlan } from '../../app/.server/catalog/plan';
 import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { ABORTED, setLlmFetch } from '../../app/.server/llm';
@@ -61,6 +61,25 @@ describe('AI 助手的一轮问答', () => {
     const logged = await calls(acme);
     expect(logged).toHaveLength(3);
     expect(logged.every(c => c.purpose === 'assistant' && c.error === null)).toBe(true);
+  });
+
+  it('每轮结束打一行 assistant_turn 结构化日志：console.info 输出 JSON，带 planPromptVersion、租户、工具次数与本轮计划的模式（#1442，只有结果字段，不记对话内容）', async () => {
+    platformDefault();
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const acme = await newTenant('acme');
+      const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+      fakeLlm(setLlmFetch, n => n === 1 ? toolCalls({ name: 'catalog_search', args: { query: 'customer' } }, TOOL_USAGE) : text('客户实体有城市等字段', TEXT_USAGE));
+      await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+      // 这轮触发 #1441 的退回，所以还有一条 assistant_no_plan；assistant_turn 恰好一条
+      const lines = info.mock.calls.map(([line]) => line).filter(l => typeof l === 'string' && l.startsWith('{')).map(l => JSON.parse(l) as Record<string, unknown>);
+      const turns = lines.filter(l => l.event === 'assistant_turn');
+      expect(turns).toHaveLength(1);
+      expect(turns[0]).toMatchObject({ tenantId: acme, tools: 1, planMode: null, planPromptVersion: planPromptVersion });
+      expect(lines.some(l => l.event === 'assistant_no_plan')).toBe(true);
+    } finally {
+      info.mockRestore();
+    }
   });
 
   it('一轮里的所有 llm_calls 行（assistant 与查询向量的 embedding）共用同一个 turn_id、actor_email 是提问人；换一轮 turn_id 就不同（#1253）', async () => {
@@ -384,8 +403,10 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       expect(received[2].body.messages.at(-2)).toEqual({ role: 'assistant', content: '客户实体有城市等字段' });
       expect(received[2].body.messages.at(-1)).toEqual({ role: 'system', content: NO_PLAN_PROMPT });
       expect(await calls(acme)).toHaveLength(3);
-      expect(info).toHaveBeenCalledTimes(1);
+      // 两条：assistant_no_plan（#1441，本轮结束前）与本轮结束的 assistant_turn（#1442）
+      expect(info).toHaveBeenCalledTimes(2);
       expect(JSON.parse(info.mock.calls[0]![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: true, toolsUsed: ['catalog_search'] });
+      expect(JSON.parse(info.mock.calls[1]![0] as string)).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 1, planMode: null });
     } finally {
       info.mockRestore();
     }
@@ -408,8 +429,9 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       // 退回提示跟在模型自己的追问后面（重试请求里）
       expect(received[3].body.messages.at(-2)).toEqual({ role: 'assistant', content: '会员数按注册时间还是最近活跃时间统计？' });
       expect(received[3].body.messages.at(-1)).toEqual({ role: 'system', content: CLARIFY_PROMPT });
-      // 出了计划卡（clarify 也渲染成卡片），不打 assistant_no_plan
-      expect(info).not.toHaveBeenCalled();
+      // 出了计划卡（clarify 也渲染成卡片），不打 assistant_no_plan；只有本轮结束的 assistant_turn（#1442）
+      const lines = info.mock.calls.map(([l]) => JSON.parse(l as string) as { event: string });
+      expect(lines.map(l => l.event)).toEqual(['assistant_turn']);
     } finally {
       info.mockRestore();
     }
@@ -451,7 +473,9 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       expect(limited.received).toHaveLength(2);
       expect(limited.received[1].body).not.toHaveProperty('tools');
       expect(limited.received[1].body.messages.at(-1)!.content).toContain('本轮工具调用次数已用完');
-      expect(info).not.toHaveBeenCalled();
+      // 三轮都只打本轮结束的 assistant_turn（#1442），没有 assistant_no_plan
+      const events = info.mock.calls.map(([l]) => (JSON.parse(l as string) as { event: string }).event);
+      expect(events).toEqual(['assistant_turn', 'assistant_turn', 'assistant_turn']);
     } finally {
       info.mockRestore();
     }
