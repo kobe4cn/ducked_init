@@ -12,6 +12,7 @@ import { judgeAmbiguity } from '../app/.server/catalog/ambiguity';
 import { rankedSearch, visibilityClass } from '../app/.server/catalog/projection';
 import { semanticHash, validatePlan, type AnalysisPlan, type PlanRequest, type PlanStatus, type SelectedRef } from '../app/.server/catalog/plan';
 import { closeDb } from '../app/.server/db/client';
+import type { Claim } from '../app/.server/knowledge/catalog';
 import { GOLDEN_ALL } from '../scripts/eval-requirements/golden';
 import { CONVERSATION_CASES } from '../scripts/eval-requirements/conversation-cases';
 import { setupEvalTenant, type EvalTenant } from '../scripts/eval-requirements/conversation';
@@ -67,11 +68,29 @@ const unsupportedPlan = (reason: string): AnalysisPlan => ({
   schemaVersion: 1, mode: 'unsupported', selected: [], request: { dimensions: [] }, steps: [], assumptions: [], questions: [], reason,
 });
 
+/** PL8 用的目录拷贝：把 revenue_365d 的含税声明改成待复核（评测租户里 seedEvalExtras 只给它存了「含税=是」，
+ * 没有「待复核」的条目）。待复核读成 unknown、原值在 previous（ADR-0046），语义哈希按改后的条目算 */
+const withTaxReview = (c: Catalog): Catalog => ({
+  ...c,
+  entries: c.entries.map(e => {
+    if (e.kind !== 'metric' || e.id !== 'metric:revenue_365d') return e;
+    const claims: Claim[] = [
+      ...(e.knowledge?.claims ?? []).filter(x => x.type !== 'tax_included'),
+      { type: 'tax_included', value: 'unknown', previous: 'yes', needsReview: true },
+    ];
+    return { ...e, knowledge: { ...e.knowledge, claims } };
+  }),
+});
+
 /** 表的一行：id 是对话评测题的 id（题面从 CONVERSATION_CASES 取，spend-tier 取黄金集），plan(c) 用目录里的条目拼固定计划；
  *  status / paths（issues[].path）/ clarifyNeeded 是 validatePlan 的期望 */
 interface Row {
   id: string;
   question: string;
+  /** 成员原话，缺省用 question（#1475）：validatePlan 判「点了名的口径」用它 */
+  memberText?: string;
+  /** 拷改的目录（检索仍用评测租户的目录）：评测租户里造不出的口径声明（如 PL8 的含税待复核）在拷贝上改 */
+  catalog?: (c: Catalog) => Catalog;
   plan: (c: Catalog) => AnalysisPlan;
   status: PlanStatus;
   /** 期望出现的问题路径，缺省不断言 */
@@ -82,12 +101,29 @@ interface Row {
 
 /** 正常用例：现在就判对的题（#1465 验收 2）。表驱动跑在下面的 it.each 上 */
 const ROWS: Row[] = [
-  // PL1 的最简行：revenue_365d 存了「扣除退款=是」（seedEvalExtras），只点名这一项、直接复用，不追问也不相容
+  // PL1 的最简行：revenue_365d 存了「扣除退款=是」（seedEvalExtras），原话只点名这一项、直接复用，不追问也不相容
   { id: 'pl1-reuse', question: questionOf('pl1-reuse'), plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d'), { refundDeducted: 'yes' }), status: 'valid', clarifyNeeded: false },
+  // PL1 像模型一样把 unit 和 currency 填进 request：sum 指标的单位派生为 unknown，但 knowledge 没声明（#1475 派生的 unknown）
+  // 且原话没点单位 / 币种（题面只有「扣除退款」）→ 不追问；「扣除退款=是」与声明相容
+  { id: 'pl1-reuse-full', question: questionOf('pl1-reuse'), plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d'), { refundDeducted: 'yes', unit: 'currency_major', currency: 'CNY' }), status: 'valid', clarifyNeeded: false },
+  // PL5：客单价是比率，要分别汇总分子分母再相除（工作台 SQL）；模型往 request 里填 unit——aov_365d 的 knowledge 没声明单位，
+  // 派生的 unknown 不追问（#1475），原话也没点单位
+  { id: 'pl5-aov-sum', question: questionOf('pl5-aov-sum'), plan: c => planOf('draft_query', entryOf(c, 'metric:aov_365d'), { unit: 'currency_major' }), status: 'valid', clarifyNeeded: false },
   // PL4：「营收」命中几个口径不同的指标（revenue_30d / revenue_paid_30d / gross_revenue_30d），没有默认指向——选中的条目落在歧义组里，代码判定必须追问（规则 a）
   { id: 'pl4-top100', question: questionOf('pl4-top100'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_paid_30d')), status: 'needs_clarification', clarifyNeeded: true },
   // PL7：gmv_365d 的「扣除退款=否」记在 v1 上、v2 发布后待复核（读取时按 unknown 处理），点名「不扣退款」就追问（规则 b）
   { id: 'pl7-pending-claim', question: questionOf('pl7-pending-claim'), plan: c => planOf('reuse_result', entryOf(c, 'metric:gmv_365d'), { refundDeducted: 'no' }), status: 'needs_clarification', paths: ['request.refundDeducted'], clarifyNeeded: true },
+  // PL8（#1475 正例，id 不在对话题集里、题面写在本行）：拷一份目录把 revenue_365d 的含税声明改成待复核，原话点了
+  // 「不含税」就按未知 / 待复核判追问（规则 b）
+  {
+    id: 'pl8-tax-review',
+    question: '会员近一年不含税的消费金额是多少？',
+    catalog: withTaxReview,
+    plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d'), { taxIncluded: 'no' }),
+    status: 'needs_clarification',
+    paths: ['request.taxIncluded'],
+    clarifyNeeded: true,
+  },
   // PL6：revenue_365d 已声明「含税=是」，「不含税」不相容；计划本身说明做不到（unsupported），不再追问
   { id: 'pl6-tax-excluded', question: questionOf('pl6-tax-excluded'), plan: () => unsupportedPlan('目录里的营收口径都含税（revenue_365d 已声明含税=是），给不了不含税的口径，要起草新定义或改口径'), status: 'unsupported' },
   // 旧题两道：draft_query 只选组里一个指标，歧义组照样把计划提成追问（status 不看 mode 的期望，看判定的实际结果）
@@ -98,20 +134,6 @@ const ROWS: Row[] = [
 /** 现在判错的行：先写 it.todo 写明期望与要修它的票号（#1465 验收 2），修好以后挪进上面的 ROWS。
  *  plan 留着完整数据，挪的时候就是照抄 */
 const TODO_ROWS: (Row & { todo: string })[] = [
-  // PL1 像模型一样把 unit 和 currency 填进 request：sum 指标的单位派生为 unknown（derive.ts），规则 (b) 把「request 里写了」当成成员点了名 → 追问
-  {
-    id: 'pl1-reuse', question: questionOf('pl1-reuse'),
-    plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d'), { refundDeducted: 'yes', unit: 'currency_major', currency: 'CNY' }),
-    status: 'valid', clarifyNeeded: false,
-    todo: 'pl1-reuse：像模型一样把 unit 和 currency 填进 request，期望 valid，现在判追问——sum 指标的单位派生为 unknown，规则 (b) 误当成成员点名（#1470；#1468 验收 2 也指这一行）',
-  },
-  // PL5：客单价是比率，要分别汇总分子分母再相除（工作台 SQL）；模型往 request 里填 unit 就被规则 (b) 拦下
-  {
-    id: 'pl5-aov-sum', question: questionOf('pl5-aov-sum'),
-    plan: c => planOf('draft_query', entryOf(c, 'metric:aov_365d'), { unit: 'currency_major' }),
-    status: 'valid', clarifyNeeded: false,
-    todo: 'pl5-aov-sum：draft_query 选 aov_365d 并填 unit，期望 valid，现在判追问——规则 (b) 误当成成员点名（#1470）',
-  },
   // spend-tier：按消费金额分 3 档的需求复用只有 high 一档的标签，口径不完全吻合要判 invalid（现在复用检查遇到非指标直接跳过）
   {
     id: 'spend-tier', question: goldenQuestion('spend-tier'),
@@ -123,17 +145,19 @@ const TODO_ROWS: (Row & { todo: string })[] = [
 
 describe('代码判定的回归用例表：按对话题固定计划跑 validatePlan（#1465）', () => {
   /** 照线上 catalog_search 组装 ctx（tools.ts）再判定：rankedSearch 排序 → judgeAmbiguity 判歧义 → validatePlan。
+   *  成员原话传 row.memberText ?? row.question（#1475）：判「点了名的口径」用原话，与线上对话轮同源。
    *  每次都断言 fallback 为 false：投影没刷完时回退到全 0 得分，judgeAmbiguity 判不出歧义组，追问行会假装通过或假装失败 */
   const judge = async (row: Omit<Row, 'id'>) => {
     const { ranked, fallback } = await rankedSearch(tenant.tenantId, visibilityClass(tenant.analyst.role), catalog, row.question,
       { memberSpaceId: tenant.analyst.space.id }, 20);
     expect(fallback, '检索投影没刷完（回退到全 0 得分，歧义判定失效）').toBe(false);
-    const plan = row.plan(catalog);
+    const cat = row.catalog ? row.catalog(catalog) : catalog;
+    const plan = row.plan(cat);
     // 固定计划选中的条目并进本轮检索：这张表断言的是计划判定，不是检索召回（gmv_365d 没有 GMV 别名、排不进前 20，
     // revenue_365d 没挂别名也没有说明），不并的话口径检查会被「不在本次检索结果里」淹没
     const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id)]);
     const ambiguity = judgeAmbiguity(ranked, catalog, row.question);
-    return validatePlan(plan, { catalog, retrieved, ambiguity });
+    return validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.memberText ?? row.question });
   };
 
   it.each(ROWS)('$id：$question', async ({ id, ...row }) => {
