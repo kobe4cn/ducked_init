@@ -243,7 +243,7 @@ export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：�
   + PLAN_MODE_RULE
   + `最小合法示例（draft_query）：${JSON.stringify(PLAN_EXAMPLE)}`;
 
-/** 选模式提示词的版本号（#1442）：完整 validate_plan 说明的 sha256 前 8 位，随 assistant_turn 日志打出；不改 crypto 的复用（决议：tools.ts 只 type import auth.ts，值导入会把评测脚本拖进 db、mailer） */
+/** 选模式提示词的版本号（#1442）：完整 validate_plan 说明的 sha256 前 8 位，随 assistant_turn 日志打出；直接用 node:crypto、不复用 auth.ts 的哈希（tools.ts 只 type import auth.ts，值导入会把评测脚本拖进 db、mailer） */
 export const planPromptVersion = createHash('sha256').update(VALIDATE_PLAN_DESCRIPTION).digest('hex').slice(0, 8);
 
 /** validate_plan 返回给模型的文本：status 一行加逐条问题；助手工具与计划模式评测的修正回合共用 */
