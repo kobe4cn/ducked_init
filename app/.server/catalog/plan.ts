@@ -88,7 +88,7 @@ export type PlanStatus = 'valid' | 'needs_clarification' | 'unsupported' | 'inva
  *  kind 是问题类型，给助手按结构判断用（isHiddenIssue），不随 message 文字翻译（ADR-0060） */
 export interface PlanIssue { path: string; entryId?: string; message: string; next?: string; kind?: 'hidden' }
 
-/** 校验结果：结构合法时 plan 是原样解析回的计划（ctx.ambiguity 有值时是补过问题与假设的拷贝），否则为 null */
+/** 校验结果：结构合法时 plan 是原样解析回的计划（ctx.ambiguity 有值时是补过问题与假设的拷贝；validate_plan 工具一律传），否则为 null */
 export interface PlanCheck {
   status: PlanStatus;
   plan: AnalysisPlan | null;
@@ -200,6 +200,7 @@ const modeStatus = (mode: PlanMode): PlanStatus => {
  * 校验一份分析计划。结构不合法时 plan 为 null；结构合法时原样解析回 plan（ctx.ambiguity 有值时问题与假设由代码补齐，#1438），
  * 硬性与口径的问题（若有）照样列出，status 取最严重的。
  * ctx.ambiguity 是本轮 catalog_search 判好的歧义分组（judgeAmbiguity 的完整结果）：纯函数不读库，歧义只能从参数传进来；
+ * 传了（validate_plan 工具一律传，本轮没搜索时传空的判定）就补待复核与默认指向的假设、模型假设改为未确认；
  * 不传（存草稿、填工作台、评测的重新校验）时问题与假设原样返回，行为与 #1438 之前一致
  */
 export function validatePlan(input: unknown, ctx: { catalog: Catalog; retrieved: ReadonlySet<string>; ambiguity?: Ambiguity }): PlanCheck {

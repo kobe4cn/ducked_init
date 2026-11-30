@@ -74,10 +74,13 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * workbenchSql 是本轮 prefill_workbench 通过校验的 SQL（多次通过以最后一次为准，之后的拒绝不清掉之前通过的值）；
  * choices 是本轮最后一次 catalog_search 判为歧义的追问候选（⑥-3，只有词与候选条目 id）或未命中说法的候选组（⑥-5，kind: 'missing'）：随答复返回、由路由加密存进对话，不进发给模型的请求。
  * ambiguity 是同一轮 judgeAmbiguity 的完整结果（含各组的候选对比与词的默认指向，#1438）：validate_plan 把它传给 validatePlan，
- * 由代码判定必须追问（clarifyNeeded）、把计划的问题换成候选对比并补未确认的假设；与 choices 一样只认最后一次搜索 */
+ * 由代码判定必须追问（clarifyNeeded）、把计划的问题换成候选对比并补未确认的假设；与 choices 一样只认最后一次搜索。
+ * 本轮没搜索过时为 undefined，validate_plan 照样按「没有歧义」（NO_AMBIGUITY）传，仍补待复核假设、模型假设改为未确认 */
 export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity }
 
 const TEXT = { type: 'string' };
+/** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
+const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
 
 const LANE_NAMES: Record<HitReason['lane'], string> = { id: '标识', alias: '别名', name: '名称', keyword: '关键词', vector: '语义', measure: '度量字段', expand: '依赖展开' };
 
@@ -319,7 +322,9 @@ export const TOOLS: AssistantTool[] = [
     permission: 'definitions:read',
     external: false,
     run: async (actor, { plan }, ctx) => {
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity });
+      // 本轮没调 catalog_search（有 priorPlan 的后续轮 retrieved 已预先填好，或只调了 catalog_expand）时按「没有歧义」传：
+      // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台、评测三处重新校验不传
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity ?? NO_AMBIGUITY });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）
       if (check.plan && ctx) ctx.plan = check.plan;
       return planCheckText(check);

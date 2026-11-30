@@ -10,7 +10,8 @@ import { closeDb } from '../../app/.server/db/client';
 import { catalogFor, invokeTool, PLAN_EXAMPLE, PLAN_MODE_RULE, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import type { ToolCtx } from '../../app/.server/assistant/tools';
 import { PLAN_SCHEMA, semanticHash, validatePlan } from '../../app/.server/catalog/plan';
-import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
+import { createDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
+import { saveClaim } from '../../app/.server/knowledge/claims';
 import { resetDb } from '../http/harness';
 import { memberOf } from './fixtures';
 import { publishedIdentitySources } from './identity-fixtures';
@@ -175,6 +176,33 @@ describe('AI 助手的工具注册表', () => {
     const later = await invokeTool(author, 'validate_plan', { plan }, {}, laterCtx);
     expect(later.text).toBe('status: valid');
     expect(laterCtx.plan!.questions).toEqual(['模型自己写的问题']);
+  });
+
+  it('validate_plan 本轮没搜索（只有预先填好的 retrieved、ctx 没有 ambiguity）时也补未点名的待复核假设，模型的假设改为未确认（#1438 验收标准 2）', async () => {
+    const { acme, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
+    // 发布 v1 后加币种声明，再发布改了 yaml 的 v2：声明待复核，原值 CNY 留在 previous（ADR-0046）
+    await createDefinition(analyst, 'metric', 'paid_revenue', 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 实付金额\n');
+    await publishDefinition(reviewer, 'metric', 'paid_revenue', 1);
+    await saveClaim(analyst, { targetId: 'metric:paid_revenue', type: 'currency', value: 'CNY' });
+    await saveDslDraft(analyst, 'metric', 'paid_revenue', 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 新口径\n');
+    await publishDefinition(reviewer, 'metric', 'paid_revenue', 2);
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:paid_revenue')!;
+    const plan = {
+      schemaVersion: 1,
+      mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:paid_revenue', version: 2, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [] },
+      steps: [],
+      assumptions: [{ text: '模型写的假设', confirmed: true }],
+      questions: [],
+    };
+    // 后续轮：retrieved 由 priorPlan 预先填好，本轮没调 catalog_search，ctx 里没有 ambiguity
+    const ctx: ToolCtx = { retrieved: new Set(['metric:paid_revenue']) };
+    const r = await invokeTool(analyst, 'validate_plan', { plan }, {}, ctx);
+    expect(r.text).toBe('status: valid');
+    expect(ctx.plan!.assumptions).toContainEqual({ text: expect.stringContaining('待复核'), confirmed: false });
+    expect(ctx.plan!.assumptions).toContainEqual({ text: '模型写的假设', confirmed: false });
   });
 
   it('catalog_expand 展开分组：组内条目每行带语义哈希并记进本轮检索，计划只经分组引用它们也通过', async () => {
