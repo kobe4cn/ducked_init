@@ -9,7 +9,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { and, count, eq, gt, inArray } from 'drizzle-orm';
+import { and, count, eq, inArray } from 'drizzle-orm';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { tasks, tenants } from '../../app/.server/db/schema';
 import { createCustomEntity, listCustomEntities, publishCustomEntity } from '../../app/.server/custom-entities';
@@ -27,6 +27,7 @@ import { recomputeTemplate } from '../../app/.server/templates';
 import { createTenant, tenantIdBySlug } from '../../app/.server/tenants';
 import { memberOf } from '../../test/pipeline/fixtures';
 import { ENTITIES } from './check-mappings';
+import { dbNow, failedTasksSince } from './failed-tasks';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const { values: args } = parseArgs({ options: { tenant: { type: 'string' }, step: { type: 'string' }, set: { type: 'string', default: '' } } });
@@ -37,9 +38,10 @@ const step = (name: string) => (!args.step ? ['sources', 'mappings', 'definition
 const started = Date.now();
 const log = (msg: string) => console.log(`[${((Date.now() - started) / 60000).toFixed(1).padStart(5)} 分] ${msg}`);
 
-/** 跑空任务队列（外面另开着调度器时等本租户没有排队或运行中的任务），列出这期间失败的任务，有非预期失败就抛错 */
+/** 跑空任务队列（外面另开着调度器时等本租户没有排队或运行中的任务），列出这期间失败的任务（按数据库时钟的 finished_at，drain 开始前入队、期间才失败的任务也在内），有非预期失败就抛错 */
 async function drain(what: string, expectedFailure?: (error: string) => boolean) {
   const t = Date.now();
+  const since = await dbNow();
   for (;;) {
     await createDispatcher({ maxWorkers: 4 }).runUntilIdle();
     const [{ n }] = await getDb().select({ n: count() }).from(tasks)
@@ -47,8 +49,7 @@ async function drain(what: string, expectedFailure?: (error: string) => boolean)
     if (!n) break;
     await new Promise(r => setTimeout(r, 2000));
   }
-  const failed = await getDb().select({ kind: tasks.kind, error: tasks.error }).from(tasks)
-    .where(and(eq(tasks.tenantId, tenantId!), eq(tasks.status, 'failed'), gt(tasks.createdAt, new Date(t))));
+  const failed = await failedTasksSince(tenantId!, since);
   for (const f of failed) {
     const error = String(f.error);
     log(`  ${expectedFailure?.(error) ? '（预期）' : '✘'} 任务 ${f.kind} 失败：${error.slice(0, 300)}`);
