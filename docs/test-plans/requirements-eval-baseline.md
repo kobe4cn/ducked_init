@@ -142,7 +142,17 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 
 #1408 起因：qwen-plus 3 次 `membership-status` 都把 `membership_id` 映射成 `member_id`，其中 2 次把 `customer_id` 映射成 `card_no`（主键与外键对调）、1 次漏映射（qwen4-max 在 #1396 提示词之后 3 次都对）。现已在采用模型草稿的环节按源表单列主键兜底（`adoptModelDraft` 的第 4 个参数 `source`）：主键字段映射的不是源表主键列时改回，对调的外键退回规则草稿，改过的项带 `dropped`、整份记 partial。对调的外键被删时 `membership-status` 最多 6/7，属预期。
 
-- 待复跑（#1408）：要人用 `LLM_MODEL=qwen-plus pnpm eval:mapping` 复跑 3 次，确认 `membership-status` 的 `membership_id → card_no` 3/3、总体正确率不低于 81.0%，各次得分与映射补记在本节。沙箱会话里没有 `LLM_BASE_URL` / `LLM_API_KEY`，跑不了。
+2026-11-30 复跑 3 次（`LLM_MODEL=qwen-plus pnpm eval:mapping`，PR #1421 分支 d7023f9a）：
+
+| 次 | 总体准确率 | 改动 | 整份通过 / 部分采用 | `membership-status` | `membership_id` | 去掉的项 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 82.3%（65/79） | 19 | 9/12、3/12 | 5/7 | `card_no` ok | `fields.membership_id`、`fields.customer_id` |
+| 2 | 82.3%（65/79） | 19 | 9/12、3/12 | 5/7 | `card_no` ok | `fields.membership_id`、`fields.customer_id` |
+| 3 | 79.7%（63/79） | 21 | 9/12、3/12 | 4/7 | `card_no` ok | `fields.membership_id` |
+
+- `membership_id → card_no` 3/3：3 次模型都没给对，都由主键兜底改回。前 2 次是主键与外键对调，对调的 `customer_id` 被删（missing，期望 `member_id`）；第 3 次模型漏映射 `customer_id`。
+- `membership-status` 没到 6/7：3 次 `status` 都是 `dictionary` 不同（不归 #1408 管）；第 3 次另有 `points` 漏映射（期望 `points_balance`）。
+- 总体：3 次合计 193/237 ≈ 81.4%，中位 82.3%；第 3 次 79.7% 低于 81.0%，比第 1 次多丢的 2 项是 `chinese-status` 的 `status` 字典不同与 `membership-status` 的 `points` 漏映射，都不是主键兜底引起的。
 
 ## 待复跑（#1394）
 
