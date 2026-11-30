@@ -121,7 +121,8 @@ const hasStar = (node: unknown): boolean => {
  * 结果解读按结果列名剔除敏感列，起个别名（birthday as d）就躲过了，所以在解析树上按「这一列由哪些源列算出来」再剔一遍（#1318）。
  * 一个输出列只要引用了名字命中 isSensitive 的列、或引用了已在集合里的输出名就算敏感，算到不动点，CTE、FROM 子查询与多层别名链都能追上；
  * 列别名表（CTE 的 aliases、子查询表引用的 column_name_alias）里的查询有一个输出敏感时整张表的名字都算敏感（宁可多剔）；
- * 集合运算的输出名取左边，右边第 i 项敏感时把左边第 i 项也算敏感。
+ * 集合运算（递归 CTE 的 RECURSIVE_CTE_NODE 也算）的输出名取左边，右边第 i 项敏感时把左边第 i 项也算敏感——右边那一项
+ * 没起别名、算不出输出名时（SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM …）回到解析树按位置看它的引用（#1403）。
  * 列引用按 column_names 的每一段算（#1393）：结构体字段访问 s.x 的前缀 s 是派生敏感输出时，取字段的输出列也算敏感；
  * t.col 的表别名、表名段照名字规则判，本身命中敏感名或与派生敏感输出同名时会多剔（宁可多剔）。
  * UNPIVOT 把 ON 子句各列转成 VALUE 列里的行（#1393）：ON 引用的列敏感（名字命中、已在集合里，或是 COLUMNS 的星号）时 VALUE 列算敏感；
@@ -155,7 +156,7 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
       // 别名可能挂在 STAR 上，也可能挂在包住它的外层表达式上（columns('birth(day)')::varchar AS 'x\1'），所以看 select 项本身
       if (items.some(it => String(it.alias ?? '').includes('\\') && it.refs.includes(ANY))) all = true;
       selects.push({ items: items.map(({ output, refs }) => ({ output, refs })) });
-    } else if (o.type === 'SET_OPERATION_NODE') {
+    } else if (o.type === 'SET_OPERATION_NODE' || o.type === 'RECURSIVE_CTE_NODE') {
       setops.push({ left: o.left, right: o.right });
     } else if (o.type === 'PIVOT' && Array.isArray(o.unpivot_names) && o.unpivot_names.length) {
       // UNPIVOT 的表引用（#1393）：顶层 unpivot_names 是 VALUE 列名；ON 子句的列在 pivots[i].entries 里序列化成字面量（ON x → values:[{value:"x"}]），
@@ -193,6 +194,22 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
   const sensitive = new Set<string>();
   for (const n of always) sensitive.add(n.toLowerCase());
   for (const s of selects) for (const it of s.items) if (it.output !== null && it.refs.some(r => r === ANY || isSensitive(r))) sensitive.add(it.output);
+  /** 集合运算（含递归 CTE）右边第 i 项敏不敏感（#1403）：右边那一项没起别名时 outputName 是 null、setops 循环原来只看右边的输出名，
+   *  敏感带不出来；selects 不记所属节点、按位置找不到 refs，只能回到解析树按位置取第 i 项看它的引用与输出名。
+   *  集合运算与递归 CTE 两边都看——A UNION (B UNION C) 里 B 的第 i 项没名字时，C 的敏感要能传上来 */
+  const itemSensitive = (node: unknown, i: number): boolean => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+    const o = node as Record<string, unknown>;
+    if (o.type === 'SET_OPERATION_NODE' || o.type === 'RECURSIVE_CTE_NODE') return itemSensitive(o.left, i) || itemSensitive(o.right, i);
+    if (Array.isArray(o.select_list)) {
+      const item = (o.select_list as unknown[])[i];
+      if (item === null || item === undefined) return false;
+      if (refNames(item).some(r => r === ANY || isSensitive(r) || sensitive.has(r))) return true;
+      const name = outputName(item);
+      return name !== null && sensitive.has(name);
+    }
+    return o.node ? itemSensitive(o.node, i) : false;
+  };
   for (;;) {
     const before = sensitive.size;
     for (const s of selects) for (const it of s.items) if (it.output !== null && it.refs.some(r => sensitive.has(r))) sensitive.add(it.output);
@@ -200,7 +217,8 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     for (const u of unpivots) if (u.refs.some(r => r === ANY || isSensitive(r) || sensitive.has(r))) for (const n of u.names) sensitive.add(n.toLowerCase());
     for (const { left, right } of setops) {
       const l = outputNames(left);
-      outputNames(right).forEach((n, i) => { if (n !== null && sensitive.has(n) && l[i]) sensitive.add(l[i]!); });
+      // 左边第 i 项有输出名、右边第 i 项敏感（右边没起别名的表达式按位置看，#1403）时，左边的输出名算敏感
+      l.forEach((name, i) => { if (name !== null && itemSensitive(right, i)) sensitive.add(name); });
     }
     if (sensitive.size === before) break;
   }

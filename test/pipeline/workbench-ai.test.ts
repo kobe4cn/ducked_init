@@ -350,6 +350,9 @@ describe('AI 解读结果', () => {
     // #1393：UNPIVOT 把敏感列转成新的值列 v、结构体字段访问 s.x 追前缀段
     ['UNPIVOT 值列', `${C} SELECT v, city FROM (UNPIVOT (SELECT birthday::varchar AS x, city FROM c) ON x INTO NAME k VALUE v)`, 'v', '1990-05-17'],
     ['结构体字段访问 s.x', `${C} SELECT s.x AS q, city FROM (SELECT struct_pack(x := birthday) AS s, city FROM c)`, 'q', '1990-05-17'],
+    // #1403：集合运算右边没起别名的表达式、递归 CTE 不带列别名表，敏感也传到左边的输出名（带 city 让恰好 city 一列照常发送）
+    ['集合运算右边无别名表达式', `${C} SELECT 'a' AS v, city FROM c UNION ALL SELECT birthday::varchar, city FROM c`, 'v', '1990-05-17'],
+    ['递归 CTE 不带列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday, 'sh' AS city), r AS (SELECT NULL::varchar AS v, city FROM c UNION ALL SELECT birthday::varchar, c.city FROM c, r WHERE r.v IS NULL) SELECT v, city FROM r`, 'v', '1990-05-17'],
   ])('明文敏感字段起了别名（%s）也剔除：预览与确认的 dropped 都含别名，发出的行里没有明文取值', async (_, sql, alias, value) => {
     await setSamples(true);
     const { received } = modelSays('客户分布在几个城市');
@@ -665,5 +668,16 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     // 回归（不误报）：普通的 t.col / c.city 前缀段不命中敏感名、也不在集合里
     await just("WITH t AS (SELECT 'x' AS city) SELECT t.city FROM t", []);
     await just("SELECT c.city FROM (SELECT 'x' AS city) c", []);
+  });
+
+  it('集合运算右边无别名表达式、无列别名表的递归 CTE 也追得上（#1403）', async () => {
+    // 右边那一项没起别名（outputName 是 null）：只看右边输出名时 v 带不出来，回到解析树按位置看它的引用
+    await just("SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM silver.customer", ['v']);
+    // RECURSIVE_CTE_NODE 也按集合运算处理，递归一边的敏感列传到锚点一边的输出名
+    await just('WITH RECURSIVE r AS (SELECT NULL::date AS v UNION ALL SELECT birthday FROM silver.customer, r WHERE r.v IS NULL) SELECT v FROM r', ['birthday', 'v']);
+    // 嵌套集合运算两边都看：B 的第 i 项没名字时 C 的敏感也能传上来；B 有名字时 w 本身就带着生日、也标敏感
+    await just("SELECT 'a' AS v UNION ALL (SELECT 'b' AS w UNION ALL SELECT birthday FROM silver.customer)", ['birthday', 'v', 'w']);
+    // 回归：两边都不敏感的集合运算不误剔
+    await just('SELECT a FROM x UNION ALL SELECT b FROM y', []);
   });
 });
