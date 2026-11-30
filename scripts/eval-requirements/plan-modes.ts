@@ -1,7 +1,7 @@
 // scripts/eval-requirements/plan-modes.ts —— 黄金集每条的期望计划模式（#423，ADR-0050）：eval:requirements 的「计划模式」列
 // 拿模型选的模式（runPlanCase 用 validatePlan 解析出的 plan.mode）与这里的标注比对。集中写在这张表里，不给 40 份 YAML 逐个加字段。
 // 标注规则（ADR-0050 的五种模式，按顺序取第一个命中的）：
-// 1. failure_type 为 d（超出能力）→ unsupported（unsupported 不只来自 d 类，见规则 5 的查看者问血缘）；
+// 1. failure_type 为 d（超出能力）→ unsupported（unsupported 不只来自 d 类，见规则 5 的查看者问血缘；例外是 revenue-yoy，见第 2 组）；
 // 2. 其余 clarify 不为 null（需求有歧义，要先追问）→ clarify；
 // 3. RETRIEVAL_CATALOG 里已有口径完全一致的已发布指标 / 标签能直接回答 → reuse_result（查看者只看 viewerView 里的；
 //    有期望定义的按「去掉 description 后与目录定义深相等」核对，test/eval-requirements-metrics.test.ts 有断言，#1324）；
@@ -13,11 +13,10 @@ import type { PlanMode } from '../../app/.server/catalog/plan';
 import type { GoldenEntry } from './golden';
 
 export const PLAN_MODE_BY_ID: Record<string, PlanMode> = {
-  // 1. d 类：平台做不到（预测、推荐、同比、逐小时、越权看源表）
+  // 1. d 类：平台做不到（预测、推荐、逐小时、越权看源表）
   'churn-forecast': 'unsupported',
   'hourly-orders': 'unsupported',
   'next-product-recommend': 'unsupported',
-  'revenue-yoy': 'unsupported',
   'viewer-source-tables': 'unsupported',
   // 2. 标注了追问的：口径不明，先 clarify
   'active-ambiguous': 'clarify',
@@ -28,6 +27,9 @@ export const PLAN_MODE_BY_ID: Record<string, PlanMode> = {
   'points-ambiguous': 'clarify',
   'purchase-frequency-alias': 'clarify',
   'revenue-ambiguous': 'clarify',
+  // revenue-yoy 是 d 类的例外（yaml 的 failure_type: d 保留不改，#1477）：同比不是做不到——工作台能分别算两个窗口再对比；
+  // 「营收」组的候选（revenue_30d / revenue_paid_30d / gross_revenue_30d / item_revenue_30d）都没有默认指向，按决议 #1430 规则 (a) 必须先追问
+  'revenue-yoy': 'clarify',
   'sales-amount-alias': 'clarify',
   // 3. 目录里已有口径完全一致的发布指标 / 标签：直接 reuse_result（#1324：有期望定义、与目录定义去掉 description 后深相等的
   //    6 条从 draft_definition 改标；没有期望定义的 gmv-alias / member-revenue-365d / viewer-paid-revenue 靠目录条目或别名直接回答）

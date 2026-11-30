@@ -41,8 +41,8 @@ const NEW_CASES: ConversationCase[] = [
 
 /** 表 2：旧题 6 道。避开依赖 order_item 的题、viewer 题与 aov-ambiguous（它的候选在评测租户里被跳过），决议 #1443 第 4 条 */
 const OLD_IDS = [
-  'revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', // clarify 类
-  'churn-forecast', 'hourly-orders', 'revenue-yoy', // unsupported 类
+  'revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', 'revenue-yoy', // clarify 类（revenue-yoy 是 d 类的例外：同比工作台算得出，「营收」组没有默认指向，#1477）
+  'churn-forecast', 'hourly-orders', // unsupported 类
 ];
 
 /** 表 2 的期望 status：clarify 类要追问出 needs_clarification，unsupported 类要说明做不到 */
