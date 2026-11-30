@@ -91,20 +91,22 @@ describe('eval:requirements 的检索与追问指标', () => {
     expect(g.合计.fixedPassRate).toBe(2 / 4);
   });
 
-  it('真实黄金集：合计 Recall@20 与 retrieval-golden 的汇总一致，应追问 9 条（期望 unsupported 的不算，#1210）、判出 8 条（其中 7 条该问；dormant-alias 不是检索歧义，consumption-amount 是 KNOWN_GAPS，revenue-yoy 判出歧义但该说做不到），验收集 8 条', () => {
+  it('真实黄金集：合计 Recall@20 与 retrieval-golden 的汇总一致，应追问 10 条（期望 unsupported 的不算，#1210；revenue-yoy 期望 clarify 算在内，#1477）、判出 8 条都是该问的（dormant-alias 不是检索歧义，consumption-amount 是 KNOWN_GAPS），验收集 8 条', () => {
     const rows = retrievalRows(GOLDEN_ALL);
     const total = groupByType(rows).合计;
     expect(total.cases).toBe(42);
     expect(total.recall).toBeGreaterThanOrEqual(0.96);
     expect(total.recall!.toFixed(4)).toBe('0.9634');
-    expect(rows.filter(r => r.shouldAsk)).toHaveLength(9);
-    // 期望模式为 unsupported 的条目（d 类全部 + viewer-amount-lineage）不算应追问，d 组的追问召回因此不可算
+    expect(rows.filter(r => r.shouldAsk)).toHaveLength(10);
+    // 期望模式为 unsupported 的条目（其余 d 类 + viewer-amount-lineage）不算应追问；revenue-yoy 虽是 d 类但期望 clarify（#1477），
+    // 是 d 组唯一的应追问条目，判出了歧义所以 d 组的应追问召回是 1
     expect(rows.filter(r => r.shouldAsk && r.expectedMode === 'unsupported')).toEqual([]);
-    expect(groupByType(rows).d.clarifyRecall).toBeNull();
+    expect(rows.filter(r => r.shouldAsk).map(r => r.id)).toContain('revenue-yoy');
+    expect(groupByType(rows).d.clarifyRecall).toBe(1);
     expect(rows.filter(r => r.asked)).toHaveLength(8);
-    expect(total.clarifyRecall).toBe(7 / 9);
-    expect(total.clarifyAccuracy).toBe(39 / 42);
-    expect(rows.filter(r => r.asked !== r.shouldAsk).map(r => r.id).sort()).toEqual(['consumption-amount', 'dormant-alias', 'revenue-yoy']);
+    expect(total.clarifyRecall).toBe(8 / 10);
+    expect(total.clarifyAccuracy).toBe(40 / 42);
+    expect(rows.filter(r => r.asked !== r.shouldAsk).map(r => r.id).sort()).toEqual(['consumption-amount', 'dormant-alias']);
     // 没跑模型：每条的 planned 为 false、mode 为 null，正确率不可算
     expect(rows.every(r => !r.planned && r.mode === null && !r.firstPass && !r.passed && !r.correct)).toBe(true);
     expect(rows.every(r => r.expectedMode === PLAN_MODE_BY_ID[r.id])).toBe(true);
@@ -132,11 +134,11 @@ describe('eval:requirements 的检索与追问指标', () => {
     expect(groupByType(withVector).合计.recall!).toBeGreaterThan(0.9634);
   });
 
-  it('计划模式期望：PLAN_MODE_BY_ID 覆盖全部条目且没有多余 id，d 类是 unsupported、其余标注追问的是 clarify、有期望定义的是 draft_definition 或 reuse_result、查看者问血缘的 unsupported，五种模式至少出现四种', () => {
+  it('计划模式期望：PLAN_MODE_BY_ID 覆盖全部条目且没有多余 id，d 类除 revenue-yoy（#1477 改标 clarify）外是 unsupported、其余标注追问的是 clarify、有期望定义的是 draft_definition 或 reuse_result、查看者问血缘的 unsupported，五种模式至少出现四种', () => {
     expect(new Set(Object.keys(PLAN_MODE_BY_ID))).toEqual(new Set(GOLDEN_ALL.map(g => g.id)));
     for (const g of GOLDEN_ALL) {
       expect(expectedMode(g), g.id).toBe(PLAN_MODE_BY_ID[g.id]);
-      if (g.failure_type === 'd') expect(PLAN_MODE_BY_ID[g.id], g.id).toBe('unsupported');
+      if (g.failure_type === 'd' && g.id !== 'revenue-yoy') expect(PLAN_MODE_BY_ID[g.id], g.id).toBe('unsupported');
       else if (g.clarify !== null) expect(PLAN_MODE_BY_ID[g.id], g.id).toBe('clarify');
       else if (g.kind) expect(['draft_definition', 'reuse_result'], g.id).toContain(PLAN_MODE_BY_ID[g.id]);
     }

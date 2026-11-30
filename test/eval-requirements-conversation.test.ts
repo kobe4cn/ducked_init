@@ -184,8 +184,8 @@ describe('题集：正好 14 道（#1452 验收标准 1）', () => {
     ['pl7-pending-claim', 'clarify', 'needs_clarification'],
     ['a2-similar-tag', 'draft_definition', 'valid'],
   ] as const;
-  /** 表 2：旧题 6 道 */
-  const OLD = ['revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', 'churn-forecast', 'hourly-orders', 'revenue-yoy'];
+  /** 表 2：旧题 6 道（顺序与 conversation-cases.ts 的 OLD_IDS 一致；revenue-yoy 期望 clarify，#1477） */
+  const OLD = ['revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', 'revenue-yoy', 'churn-forecast', 'hourly-orders'];
 
   it('表 1 与表 2 是全部：8 + 6，表 1 的期望模式与 status 按票面，gmv-alias 不再是对话题', () => {
     expect(CONVERSATION_CASES).toHaveLength(14);
@@ -202,11 +202,11 @@ describe('题集：正好 14 道（#1452 验收标准 1）', () => {
     expect(CONVERSATION_CASES.find(c => c.id === 'a2-similar-tag')).toMatchObject({ excludes: 'tag:high_spender' });
   });
 
-  it('表 2 的题面取黄金集同 id 的 request，期望按 PLAN_MODE_BY_ID：clarify 类记 needs_clarification、unsupported 类记 unsupported', () => {
+  it('表 2 的题面取黄金集同 id 的 request，期望按 PLAN_MODE_BY_ID：clarify 类（含 d 类的例外 revenue-yoy，#1477）记 needs_clarification、unsupported 类记 unsupported', () => {
     for (const id of OLD) {
       const c = CONVERSATION_CASES.find(x => x.id === id)!;
       expect(c.question, id).toBe(GOLDEN_ALL.find(g => g.id === id)!.request);
-      if (id === 'revenue-ambiguous' || id === 'active-ambiguous' || id === 'purchase-frequency-alias') {
+      if (id === 'revenue-ambiguous' || id === 'active-ambiguous' || id === 'purchase-frequency-alias' || id === 'revenue-yoy') {
         expect([c.mode, c.status], id).toEqual(['clarify', 'needs_clarification']);
       } else {
         expect([c.mode, c.status], id).toEqual(['unsupported', 'unsupported']);
