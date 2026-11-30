@@ -1,6 +1,6 @@
 // scripts/eval-requirements/conversation.ts —— 按整条对话评测的骨架（#1439，决议 #1429）：在测试库建（或复用）评测租户
 // eval-requirements，按黄金集的固定目录灌定义、别名与业务说明（不导入 fmcg 种子），发问之前排空投影刷新任务
-// （没跑完时检索得分全 0，judgeAmbiguity 会一律判成追问），再用真实的 assistantTurn 对每道题跑一轮、按最后一份计划判定过没过。
+// （没跑完时检索得分全 0，judgeAmbiguity 会一律判成追问），再用真实的 assistantTurn 对每道题跑一轮、按本轮 validate_plan 给出的 status 判定过没过。
 // 三个入口都可重复执行：setupEvalTenant / seedGoldenCatalog 先查再灌、只补缺的；runConversationCase 模型服务没配置时记 failed 不抛错。
 // 题面与期望在 conversation-cases.ts（先 2 道打通全流程），驱动在 runConversationEval（scripts/eval-requirements.ts 的 --conversation 进来）。
 // 环境开关在 conversation-env.ts（必须是本文件的第一个 import：source-fixtures 在模块顶层就读连接串）
@@ -13,7 +13,7 @@ import type { CurrentMember } from '../../app/.server/auth';
 import { assistantTurn, AssistantError } from '../../app/.server/assistant/loop';
 import { catalogFor } from '../../app/.server/assistant/tools';
 import { expand } from '../../app/.server/catalog';
-import { planRetrievedIds, validatePlan, type PlanMode, type PlanStatus } from '../../app/.server/catalog/plan';
+import type { PlanMode, PlanStatus } from '../../app/.server/catalog/plan';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { migratePlatformDb } from '../../app/.server/db/migrate';
 import { dslDefinitions, dslVersions, knowledgeAliases } from '../../app/.server/db/schema';
@@ -155,38 +155,43 @@ export async function setupEvalTenant(): Promise<EvalTenant> {
   return { tenantId, analyst, skipped };
 }
 
-/** 一道题跑完一轮后记下的 4 项（AC）：调用了 validate_plan、最后一份计划的 mode、status、toolsUsed；模型服务没配置等错误记 failed */
+/** 一道题跑完一轮后记下的 5 项（AC）：调用了 validate_plan、本轮计划的 mode、status（本轮 validate_plan 给出的）、toolsUsed、有没有退回；模型服务没配置等错误记 failed */
 export interface ConversationRun {
   id: string;
   validated: boolean;
   mode: PlanMode | null;
   status: PlanStatus | null;
+  retried: boolean;
   toolsUsed: string[];
   failed?: string;
 }
 
 /**
- * 对一道题用真实的 assistantTurn 跑一轮（不传 priorPlan，从零开始），返回判定用的 4 项。
- * turn.plan 是本轮 validate_plan 收到的最后一份结构合法的计划；status 要在轮外对着当前目录重校验——
- * 照存草稿前重新校验的同款做法（tools.ts 的 save_definition_draft）：selected 与 excluded 都当作检索过（planRetrievedIds），
- * 这样记下来的只有模式与口径问题，不会因为「轮外没有本轮的候选集合」而误报「不在本次检索结果里」。结构不合法（plan 为 undefined）时 mode / status 记 null
+ * 对一道题用真实的 assistantTurn 跑一轮（不传 priorPlan，从零开始），返回判定用的 5 项。
+ * status 直接用本轮的 turn.planStatus（#1451）：那是 validate_plan 带着本轮歧义判定校出来的，代码判出的追问也在里面；
+ * 轮外重新校验拿不到本轮的歧义分组（judgeAmbiguity 只在轮内的 catalog_search 里做），会把判出的追问记成 valid。
+ * turn.plan 是本轮 validate_plan 收到的最后一份结构合法的计划；结构不合法（plan 为 undefined）时 mode / status 记 null
  */
 export async function runConversationCase(c: ConversationCase, actor: CurrentMember): Promise<ConversationRun> {
   try {
     const turn = await assistantTurn(actor, [{ role: 'user', content: c.question }], PAGE);
     const validated = turn.toolsUsed.includes('validate_plan');
-    if (!turn.plan) return { id: c.id, validated, mode: null, status: null, toolsUsed: turn.toolsUsed };
-    const check = validatePlan(turn.plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(turn.plan) });
-    return { id: c.id, validated, mode: turn.plan.mode, status: check.status, toolsUsed: turn.toolsUsed };
+    if (!turn.plan) return { id: c.id, validated, mode: null, status: null, toolsUsed: turn.toolsUsed, retried: turn.retried ?? false };
+    return { id: c.id, validated, mode: turn.plan.mode, status: turn.planStatus ?? null, toolsUsed: turn.toolsUsed, retried: turn.retried ?? false };
   } catch (e) {
-    if (e instanceof AssistantError) return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], failed: e.message };
+    if (e instanceof AssistantError) return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, failed: e.message };
     throw e;
   }
 }
 
-/** 一道题过没过（AC）：调用了 validate_plan、mode 对、status 对，三条同时满足 */
-export const passed = (r: ConversationRun, expected: { mode: PlanMode; status: PlanStatus }): boolean =>
-  r.validated && r.mode === expected.mode && r.status === expected.status;
+/** 一道题过没过（AC，决议 #1429 第 3 条，mode 条件按本票的 sandcastle:decided）：调用了 validate_plan；期望的 status 是
+ *  needs_clarification 时只要求实际 status 等于它，mode 不查——追问是 validate_plan 按本轮歧义判出的，mode 仍是起草 / 复用时的模式；
+ *  其余期望时 mode 必须相等，status 与期望相等（＝不是 needs_clarification / invalid / null） */
+export const passed = (r: ConversationRun, expected: { mode: PlanMode; status: PlanStatus }): boolean => {
+  if (!r.validated) return false;
+  if (expected.status === 'needs_clarification') return r.status === 'needs_clarification';
+  return r.mode === expected.mode && r.status === expected.status;
+};
 
 /** 一道题的汇总：这几次里过了几次（AC：按题打印「3 次里过了几次」） */
 export const countPassed = (runs: ConversationRun[], expected: { mode: PlanMode; status: PlanStatus }): number =>
@@ -217,7 +222,7 @@ export async function runConversationEval(modelsArg = ''): Promise<void> {
         for (let i = 1; i <= RUNS_PER_MODEL; i++) {
           const r = await runConversationCase(c, analyst);
           runs.push({ ...r, model });
-          console.log(`[${model}] ${c.id} 第 ${i} 次：validated ${r.validated}，mode ${r.mode ?? '—'}，status ${r.status ?? '—'}${r.failed ? `（${r.failed}）` : ''}，tools ${r.toolsUsed.join(' → ') || '—'}`);
+          console.log(`[${model}] ${c.id} 第 ${i} 次：validated ${r.validated}，mode ${r.mode ?? '—'}，status ${r.status ?? '—'}，retried ${r.retried}${r.failed ? `（${r.failed}）` : ''}，tools ${r.toolsUsed.join(' → ') || '—'}`);
         }
         runsByCase.set(c.id, runs);
       }

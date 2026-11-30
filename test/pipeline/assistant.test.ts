@@ -8,7 +8,7 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CurrentMember } from '../../app/.server/auth';
 import { closeDb, getDb } from '../../app/.server/db/client';
-import { auditLogs, dslVersions, llmCalls, mappingVersions, tenants } from '../../app/.server/db/schema';
+import { auditLogs, dslVersions, knowledgeAliases, llmCalls, mappingVersions, tenants } from '../../app/.server/db/schema';
 import { assistantTurn, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
 import { catalogFor, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import { semanticHash, type AnalysisPlan } from '../../app/.server/catalog/plan';
@@ -45,7 +45,7 @@ describe('AI 助手的一轮问答', () => {
 
     const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
     // 检索过、没调 validate_plan 就答文字（#1441）：退回一次仍没出计划卡，答复末尾带固定提示
-    expect(turn).toEqual({ reply: `客户实体有城市等字段\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'] });
+    expect(turn).toEqual({ reply: `客户实体有城市等字段\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'], retried: true });
 
     expect(received).toHaveLength(3);
     const [system, user] = received[0].body.messages;
@@ -172,7 +172,7 @@ describe('AI 助手的一轮问答', () => {
 
     const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
     // 检索过、没调 validate_plan 就答文字（#1441）：退回一次仍没出计划卡，答复末尾带固定提示
-    expect(turn).toEqual({ reply: `客户实体有城市等字段\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'] });
+    expect(turn).toEqual({ reply: `客户实体有城市等字段\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'], retried: true });
     expect(received).toHaveLength(3);
     // 每次请求（含退回后的重试）都用开始时解析的 model-a：tool_call 历史对模型不兼容，中途换模型会断
     expect(received.map(r => r.body.model)).toEqual(['model-a', 'model-a', 'model-a']);
@@ -222,7 +222,7 @@ describe('AI 助手的一轮问答', () => {
 
     const turn = await assistantTurn(author, [{ role: 'user', content: '消费者分析能直接用现有目录吗' }], PAGE);
     // 本轮校验过的计划随答复返回（ADR-0050，路由存进对话），不传 priorPlan 时也只是没有兜底
-    expect(turn).toEqual({ reply: '计划可用，可以按它回答', toolsUsed: ['catalog_search', 'validate_plan'], plan });
+    expect(turn).toEqual({ reply: '计划可用，可以按它回答', toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid' });
     // 检索到的条目在同一个候选集合里：第二轮的 validate_plan 认第一轮 catalog_search 返回的 entity:customer
     const tool = received[2].body.messages.filter(m => m.role === 'tool').at(-1)!;
     expect(tool.content).toContain('status: valid');
@@ -376,7 +376,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
     });
 
     const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
-    expect(turn).toEqual({ reply: '计划已出', toolsUsed: ['catalog_search', 'validate_plan'], plan: emptyPlan });
+    expect(turn).toEqual({ reply: '计划已出', toolsUsed: ['catalog_search', 'validate_plan'], plan: emptyPlan, planStatus: 'valid', retried: true });
     expect(received).toHaveLength(4);
     // 重试请求末尾是模型只答文字的那条 assistant 加 system 的退回提示，仍带着工具
     const retry = received[2].body.messages;
@@ -396,7 +396,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       : text('客户实体有城市等字段', TEXT_USAGE));
     try {
       const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
-      expect(turn).toEqual({ reply: `客户实体有城市等字段\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'] });
+      expect(turn).toEqual({ reply: `客户实体有城市等字段\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'], retried: true });
       expect(received).toHaveLength(3);
       // 第二次是退回后的重试（仍带工具、末尾是退回提示），不是超限后的总结
       expect(received[2].body.tools).toBeDefined();
@@ -424,7 +424,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
     });
     try {
       const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
-      expect(turn).toEqual({ reply: '按注册时间统计好了', toolsUsed: ['catalog_search', 'validate_plan'], plan: clarifyPlan });
+      expect(turn).toEqual({ reply: '按注册时间统计好了', toolsUsed: ['catalog_search', 'validate_plan'], plan: clarifyPlan, planStatus: 'needs_clarification', retried: true });
       expect(received).toHaveLength(4);
       // 退回提示跟在模型自己的追问后面（重试请求里）
       expect(received[3].body.messages.at(-2)).toEqual({ role: 'assistant', content: '会员数按注册时间还是最近活跃时间统计？' });
@@ -448,6 +448,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       const chat = fakeLlm(setLlmFetch, () => text('你好，我是数据助手', TEXT_USAGE));
       const idle = await assistantTurn(viewer, [{ role: 'user', content: '你好' }], PAGE);
       expect(idle).toEqual({ reply: '你好，我是数据助手', toolsUsed: [] });
+      expect(idle.retried).toBeUndefined();
       expect(chat.received).toHaveLength(1);
 
       // 起草流程：本轮检索过、没调 validate_plan，但调过 validate_definition，不退回
@@ -458,6 +459,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
           : text('这个指标还定义不了', TEXT_USAGE));
       const drafted = await assistantTurn(analyst, [{ role: 'user', content: QUESTION }], PAGE);
       expect(drafted).toEqual({ reply: '这个指标还定义不了', toolsUsed: ['catalog_search', 'validate_definition'] });
+      expect(drafted.retried).toBeUndefined();
       expect(draft.received).toHaveLength(3);
 
       // 工具次数用完：finishAtLimit 直接返回，不退回
@@ -470,6 +472,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
         : text('已查到客户相关分组', TEXT_USAGE));
       const limitedTurn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
       expect(limitedTurn).toEqual({ reply: '已查到客户相关分组', toolsUsed: ['catalog_search'] });
+      expect(limitedTurn.retried).toBeUndefined();
       expect(limited.received).toHaveLength(2);
       expect(limited.received[1].body).not.toHaveProperty('tools');
       expect(limited.received[1].body.messages.at(-1)!.content).toContain('本轮工具调用次数已用完');
@@ -479,6 +482,46 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
     } finally {
       info.mockRestore();
     }
+  });
+});
+
+describe('本轮校验状态随答复返回（#1451）', () => {
+  it('catalog_search 判为歧义、validate_plan 把 status 提成 needs_clarification 时 planStatus 是 needs_clarification，mode 不变', async () => {
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    // 两个营收指标同挂别名「营收」（照 assistant-tools 的歧义夹具）：选中的条目落在歧义组里，代码判成追问
+    const BY_CREATED = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n';
+    const BY_PAID = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    for (const [key, yaml] of [['revenue_created', BY_CREATED], ['revenue_paid', BY_PAID]] as const) {
+      await createDefinition(author, 'metric', key, yaml);
+      await publishDefinition(reviewer, 'metric', key, 1);
+    }
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:revenue_created', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+      { tenantId: acme, targetId: 'metric:revenue_paid', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:revenue_created')!;
+    if (entry.kind !== 'metric') throw new Error('revenue_created 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:revenue_created', version: entry.version, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:revenue_created'] }],
+      assumptions: [], questions: [],
+    };
+    fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: '营收' } }, TOOL_USAGE);
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE);
+      return text('计划已出', TEXT_USAGE);
+    });
+
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计一下营收' }], PAGE);
+    expect(turn.planStatus).toBe('needs_clarification');
+    // mode 不变（代码判出的追问不改模式）；questions 被换成检索给出的候选对比，整份计划用 toMatchObject
+    expect(turn.plan).toMatchObject({ mode: 'reuse_result', selected: [{ id: 'metric:revenue_created' }] });
+    expect(turn.plan!.questions).not.toEqual(plan.questions);
+    expect(turn.plan!.questions.length).toBeGreaterThan(0);
+    expect(turn.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
   });
 });
 
@@ -515,7 +558,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     ];
     const { received } = fakeLlm(setLlmFetch, n => steps[n - 1] ?? text('计划可用', TEXT_USAGE));
     const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE);
-    expect(turn).toEqual({ reply: '计划可用', toolsUsed: ['catalog_search', 'validate_plan'], plan });
+    expect(turn).toEqual({ reply: '计划可用', toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid' });
     return {
       acme, analyst, author, reviewer, plan,
       versions: async () => (await getDb().select().from(dslVersions)).length,
@@ -538,7 +581,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     ];
     fakeLlm(setLlmFetch, n => steps[n - 1] ?? new Response('boom', { status: 500 }));
     const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE);
-    expect(turn).toEqual({ reply: ERROR_REPLY, toolsUsed: ['catalog_search', 'validate_plan'], plan });
+    expect(turn).toEqual({ reply: ERROR_REPLY, toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid' });
     expect(ERROR_REPLY).toContain('模型服务出错');
     expect(ERROR_REPLY).toContain('继续');
     const logged = await calls(acme);
@@ -658,7 +701,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     ];
     const { received } = fakeLlm(setLlmFetch, n => steps[n - 1] ?? text('先澄清', TEXT_USAGE));
     const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数并保存' }], PAGE);
-    expect(turn).toEqual({ reply: '先澄清', toolsUsed: ['catalog_search', 'validate_plan', 'save_definition_draft'], plan });
+    expect(turn).toEqual({ reply: '先澄清', toolsUsed: ['catalog_search', 'validate_plan', 'save_definition_draft'], plan, planStatus: 'needs_clarification' });
     const tool = received[3].body.messages.filter(m => m.role === 'tool').at(-1)!;
     expect(tool.content).toContain('计划状态是 needs_clarification（mode 是 clarify）');
     expect(tool.content).not.toContain('已过期');
@@ -776,7 +819,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     const { analyst, plan: draft } = await draftQueryPlan();
     const plan = { ...draft, rationale: '会员数直接用已发布的 member_count，这句理由不进系统提示' };
     const { turn, system, validated, prefilled } = await reuseWithoutSearch(analyst, plan);
-    expect(turn).toEqual({ reply: '已按这个计划填好', toolsUsed: ['validate_plan', 'prefill_workbench'], plan, workbenchSql: CITY_COUNT });
+    expect(turn).toEqual({ reply: '已按这个计划填好', toolsUsed: ['validate_plan', 'prefill_workbench'], plan, planStatus: 'valid', workbenchSql: CITY_COUNT });
     expect(validated).toBe('status: valid');
     expect(prefilled).toBe('已准备好填入工作台：成员点链接把 SQL 放进编辑器，自己执行');
     // 摘要：mode、request、selected 的 id / version / semanticHash；不含 rationale，整段不超过 MAX_PLAN_SUMMARY
