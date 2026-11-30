@@ -66,8 +66,8 @@ const LIMIT_PROMPT = '本轮工具调用次数已用完，不能再调用工具�
 /** 超限时没执行的调用回填的 tool 消息：assistant 消息里的每个 tool_call 都要有对应回复，否则服务商拒绝下一次请求 */
 const SKIPPED = '未执行：本轮工具调用次数已用完';
 
-/** 兜底（#1441，决议 #1431）：本该出计划卡却没出、或多问了一轮时，退回去重来一次（每轮最多 1 次）。退回提示只放进本轮的 messages，
- *  不进对话历史，也不算工具调用次数；三段文字都走 msg() 进词典（ADR-0060，棘轮不豁免提示词），写法照 TURN_BUSY */
+// 兜底（#1441，决议 #1431）：本该出计划卡却没出、或多问了一轮时，退回去重来一次（每轮最多 1 次）。退回提示只放进本轮的 messages，
+// 不进对话历史，也不算工具调用次数；三段文字都走 msg() 进词典（ADR-0060，棘轮不豁免提示词），写法照 TURN_BUSY
 /** 本轮检索过条目却只回了文字、也没调 validate_plan 时，退回去重来的 system 提示 */
 export const NO_PLAN_PROMPT = formatServer('zh-CN', msg('本轮已检索到目录条目但没有提交计划。请把答复整理成分析计划交给 validate_plan；口径不确定的写进 assumptions，不要直接追问。'));
 /** 模型选了 clarify 而 validate_plan 判定不必追问（clarifyNeeded false，#1438 由代码判定）时，退回去重来的 system 提示 */
