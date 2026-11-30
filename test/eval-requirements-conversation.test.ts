@@ -100,7 +100,7 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(passed(noClarify, REVENUE)).toBe(false);
   });
 
-  it('模型服务没配置：记 failed 不抛错，四项里 validated 为假、mode 与 status 记 null', async () => {
+  it('模型服务没配置：记 failed 不抛错，五项里 validated 为假、mode 与 status 记 null、retried 记 false', async () => {
     // 评测租户没配租户级模型服务，平台默认三项清空（空串按没配置）
     vi.stubEnv('LLM_BASE_URL', '');
     vi.stubEnv('LLM_MODEL', '');
