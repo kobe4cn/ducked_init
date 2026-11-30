@@ -44,12 +44,25 @@ export function PlanCard({ card, workbenchSql, onFollowUp }: { card: PlanCardVie
   if (unsupported) { tone = 'border-red-200 bg-red-50 text-red-600'; title = t('这个要求做不到'); titleColor = 'text-red-600'; }
   else if (clarify) { tone = 'border-amber-200 bg-amber-50 text-amber-700'; title = t('计划需要补充信息'); }
   else if (ok) { title = t('计划已通过校验'); titleColor = 'text-emerald-600'; }
+  // 假设按是否确认分组（#1440，决议 #1430 第 5 条）：未确认的提到卡片顶部，请读者直接指出不对的口径；
+  // 已确认的留在「依据 / 为何选」，后面标「（已确认）」。两组都不拦截保存，只改展示
+  const unconfirmed = card.assumptions.filter(a => !a.confirmed);
+  const confirmed = card.assumptions.filter(a => a.confirmed);
   return (
     <div data-plan-card data-status={card.status} className={`mt-2 space-y-2 rounded-lg border p-3 text-xs ${tone}`}>
       <p className={`flex items-center gap-1.5 font-medium ${titleColor}`}>
         {ok ? <CheckCircle2 className="size-4 shrink-0" /> : <AlertTriangle className="size-4 shrink-0" />}
         {title}
       </p>
+      {/* 未确认的假设（#1440）：卡片顶部、标题下面，「为何选」之前；没有未确认的整块不渲染（对所有 status 都显示，同「依据」） */}
+      {unconfirmed.length > 0 && (
+        <div>
+          <h4 className="text-slate-400">{t('按以下口径起草，不对请直接告诉我')}</h4>
+          <ul className="mt-0.5 space-y-0.5">
+            {unconfirmed.map((a, j) => <li key={j}>{a.text}<span className="text-slate-400">{t('（未确认）')}</span></li>)}
+          </ul>
+        </div>
+      )}
       {card.selected.length > 0 && (
         <div>
           <h4 className="text-slate-400">{t('所选条目')}</h4>
@@ -64,20 +77,21 @@ export function PlanCard({ card, workbenchSql, onFollowUp }: { card: PlanCardVie
           </ul>
         </div>
       )}
-      {/* 「为何选」：有 rationale（模型写的选条目理由，#538）时单独成块，assumptions 照旧列在「依据」下；
-          没有时（旧计划）assumptions 退回列在「为何选」下，不重复出「依据」；两者都没有不渲染（对所有 status 都显示） */}
+      {/* 「为何选」：有 rationale（模型写的选条目理由，#538）时单独成块，已确认的 assumptions 列在「依据」下；
+          没有时（旧计划）退回列在「为何选」下，不重复出「依据」；两者都没有不渲染（对所有 status 都显示）。
+          未确认的 assumptions 已提到卡片顶部（#1440），这里不再重复列 */}
       {card.rationale && (
         <div>
           <h4 className="text-slate-400">{t('为何选')}</h4>
           <p className="mt-0.5">{card.rationale}</p>
         </div>
       )}
-      {card.assumptions.length > 0 && (
+      {confirmed.length > 0 && (
         <div>
           <h4 className="text-slate-400">{card.rationale ? t('依据') : t('为何选')}</h4>
           <ul className="mt-0.5 space-y-0.5">
-            {card.assumptions.map((a, j) => (
-              <li key={j}>{a.text}<span className="text-slate-400">{a.confirmed ? t('（已确认）') : t('（未确认）')}</span></li>
+            {confirmed.map((a, j) => (
+              <li key={j}>{a.text}<span className="text-slate-400">{t('（已确认）')}</span></li>
             ))}
           </ul>
         </div>

@@ -4,12 +4,16 @@
 // 给「填入工作台」链接、没有给按钮；不传 onFollowUp（被分享人只读）时没有按钮、链接照样渲染；canDraft: false（读者没有起草权限，
 // #1327）时 draft_definition 不给「存草稿」、改一行灰字提示；invalid 只提示重新提问，catalogChanged（#1190）时提示「你能看到的目录已变化」；
 // clarify / needs_clarification 用 amber 列出问题与建议；unsupported 用 red 给出原因与「新建定义」；「排除了哪些口径」
-// （#539）有名称的项显示名称与原因、没名称的显示「你看不到的条目」，没有 excluded 时没有这个标题
-import { createElement } from 'react';
+// （#539）有名称的项显示名称与原因、没名称的显示「你看不到的条目」，没有 excluded 时没有这个标题；
+// 未确认的假设提到卡片顶部（#1440，决议 #1430 第 5 条）——「按以下口径起草，不对请直接告诉我」在「为何选」之前，
+// 不再重复列在「依据」，全部已确认时没有这一块；英文界面顶部标题走 en.client.json（ADR-0060，写法同 i18n-knowledge-panel-render）
+import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it } from 'vitest';
 import { PlanCard } from '../app/components/plan-card';
+import { I18nProvider, makeT } from '../app/lib/i18n';
+import enClient from '../app/i18n/en.client.json';
 import type { PlanCardView } from '../app/.server/assistant/plan-card';
 
 const card = (over: Partial<PlanCardView>): PlanCardView => ({
@@ -161,5 +165,55 @@ describe('排除了哪些口径', () => {
     expect(html).toContain('你看不到的条目：口径与提问不符');
     // 没有时（旧计划）不渲染这一块
     expect(render(card({}))).not.toContain('排除了哪些口径');
+  });
+});
+
+describe('未确认的假设在卡片顶部', () => {
+  // #1440（决议 #1430 第 5 条）：未确认的假设提到顶部，标题写「按以下口径起草，不对请直接告诉我」
+  const assumptions = [{ text: '营收按下单时间统计', confirmed: false }, { text: '只算已支付订单', confirmed: true }];
+
+  it('有未确认的假设时顶部出现标题，位置在「为何选」之前；已确认的留在「依据」并带「（已确认）」，未确认的不再重复出现', () => {
+    const html = render(card({ assumptions, rationale: '成员问的是近 30 天的营收' }));
+    expect(html).toContain('按以下口径起草，不对请直接告诉我');
+    expect(html.indexOf('按以下口径起草，不对请直接告诉我')).toBeLessThan(html.indexOf('为何选'));
+    // 未确认的只列在顶部一次
+    expect(html.match(/营收按下单时间统计/g) ?? []).toHaveLength(1);
+    // 已确认的仍在「依据」里，带「（已确认）」
+    expect(html).toContain('依据');
+    expect(html).toContain('只算已支付订单');
+    expect(html).toContain('（已确认）');
+    expect(html).toContain('（未确认）');
+  });
+
+  it('全部已确认时没有顶部这一块', () => {
+    const html = render(card({ assumptions: [{ text: '营收按下单时间统计', confirmed: true }], rationale: '成员问的是近 30 天的营收' }));
+    expect(html).not.toContain('按以下口径起草，不对请直接告诉我');
+    expect(html).toContain('依据');
+  });
+
+  it('已确认的一组为空时不渲染「依据」标题，顶部块照常（#1438 之后模型假设一律未确认，这组常常是空的）', () => {
+    const html = render(card({ assumptions: [{ text: '只算已支付订单', confirmed: false }], rationale: '成员问的是近 30 天的营收' }));
+    expect(html).toContain('按以下口径起草，不对请直接告诉我');
+    expect(html).toContain('（未确认）');
+    expect(html).not.toContain('依据');
+  });
+
+  it('没有 assumptions（旧计划）时也没有顶部标题', () => {
+    expect(render(card({}))).not.toContain('按以下口径起草，不对请直接告诉我');
+  });
+
+  it('英文界面：顶部标题用 en.client.json 的词条（ADR-0060）', () => {
+    const t = makeT('en', enClient);
+    const html = (node: ReactNode) =>
+      renderToStaticMarkup(createElement(MemoryRouter, null, createElement(I18nProvider, { t, locale: 'en', children: node })));
+    // assumptions 是服务端返回的数据（不翻），英文态照 i18n-knowledge-panel-render 的约定用 ASCII
+    const en = html(createElement(PlanCard, { card: card({
+      assumptions: [{ text: 'revenue counted by order time', confirmed: false }, { text: 'paid orders only', confirmed: true }],
+      rationale: 'revenue_30d matches the window',
+    }) }));
+    expect(en).toContain('Drafted on these assumptions — tell me if any are wrong');
+    expect(en).toContain('revenue counted by order time<span class="text-slate-400"> (unconfirmed)</span>');
+    expect(en).toContain('paid orders only<span class="text-slate-400"> (confirmed)</span>');
+    expect(en).not.toMatch(/[一-鿿]/);
   });
 });
