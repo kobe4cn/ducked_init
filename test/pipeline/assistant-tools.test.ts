@@ -8,6 +8,7 @@ import { Ajv } from 'ajv';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb } from '../../app/.server/db/client';
 import { catalogFor, invokeTool, PLAN_EXAMPLE, PLAN_MODE_RULE, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
+import type { ToolCtx } from '../../app/.server/assistant/tools';
 import { PLAN_SCHEMA, semanticHash, validatePlan } from '../../app/.server/catalog/plan';
 import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
 import { resetDb } from '../http/harness';
@@ -131,6 +132,49 @@ describe('AI 助手的工具注册表', () => {
     expect(invalid.text).toContain('status: invalid');
     expect(invalid.text).toContain('- selected.0.id（entity:order）：选中的条目不在本次检索结果里');
     expect(invalid.rejected).toBeUndefined(); // 不用 rejected：计划的校验结果不算修正次数
+  });
+
+  it('validate_plan 带本轮检索的歧义判定（#1438）：选中条目落在没有默认指向的歧义组里时以 needs_clarification 返回，问题换成检索的候选对比，假设的 confirmed 以代码判定为准', async () => {
+    const { author } = await publishedIdentitySources();
+    const hashOf = async (id: string) => semanticHash((await catalogFor(author)).entries.find(e => e.id === id)!);
+    const plan = {
+      schemaVersion: 1,
+      mode: 'reuse_result' as const,
+      selected: [{ id: 'entity:coupon', semanticHash: await hashOf('entity:coupon') }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['entity:coupon'] }],
+      assumptions: [{ text: '模型写的假设', confirmed: true }],
+      questions: ['模型自己写的问题'],
+    };
+    // 没有歧义：状态与问题原样，模型填的 confirmed 不再采用（一律未确认）
+    const noAsk = await invokeTool(author, 'validate_plan', { plan }, {}, {
+      retrieved: new Set(['entity:coupon']),
+      ambiguity: { ambiguous: false, groups: [], defaults: [] },
+    });
+    expect(noAsk.text).toBe('status: valid');
+
+    // 选中条目落在没有默认指向的歧义组里：needs_clarification，计划的问题换成检索给出的候选对比（计划卡读 plan）
+    const ctx: ToolCtx = {
+      retrieved: new Set(['entity:coupon']),
+      ambiguity: {
+        ambiguous: true,
+        groups: [{ term: '优惠券', candidates: ['entity:coupon', 'entity:order'], diffs: [], questions: ['优惠券算发放张数还是使用张数？'] }],
+        defaults: [],
+      },
+    };
+    const asked = await invokeTool(author, 'validate_plan', { plan }, {}, ctx);
+    expect(asked.text).toBe('status: needs_clarification');
+    expect(ctx.plan!.questions).toEqual(['优惠券算发放张数还是使用张数？']);
+    expect(ctx.plan!.assumptions).toEqual([{ text: '模型写的假设', confirmed: false }]);
+
+    // 同一轮不歧义也不带默认指向时（最后一次搜索说了算）：状态与问题原样
+    const laterCtx: ToolCtx = {
+      retrieved: new Set(['entity:coupon']),
+      ambiguity: { ambiguous: false, groups: [], defaults: [] },
+    };
+    const later = await invokeTool(author, 'validate_plan', { plan }, {}, laterCtx);
+    expect(later.text).toBe('status: valid');
+    expect(laterCtx.plan!.questions).toEqual(['模型自己写的问题']);
   });
 
   it('catalog_expand 展开分组：组内条目每行带语义哈希并记进本轮检索，计划只经分组引用它们也通过', async () => {

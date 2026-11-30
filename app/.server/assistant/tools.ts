@@ -20,7 +20,7 @@ import { MAX_DIMENSIONS } from '../../lib/metric-vocab';
 import { assertCan, can, type Permission } from '../access';
 import type { CurrentMember } from '../auth';
 import { expand, groupItems, groupOverview, toMarkdown, type Catalog, type CatalogEntry } from '../catalog';
-import { judgeAmbiguity, type AmbiguityGroup } from '../catalog/ambiguity';
+import { judgeAmbiguity, type Ambiguity, type AmbiguityGroup } from '../catalog/ambiguity';
 import { tenantCatalog } from '../catalog/load';
 import { PLAN_SCHEMA, planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan, type PlanCheck, type PlanIssue, type PlanStatus } from '../catalog/plan';
 import { rankedSearch, visibilityClass, visibleCatalog } from '../catalog/projection';
@@ -72,8 +72,10 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
 /** 一次助手对话轮的上下文：retrieved 是本轮 catalog_search / catalog_expand 返回过的条目 id，助手循环一开始预先填入对话里最近一份计划引用过的条目（#1179），validate_plan 只认这些（防止模型引用没检索过的条目）；
  * plan 是本轮 validate_plan 收到的最后一份结构合法的计划，priorPlan 是对话里最近一份（助手循环带入）；存草稿与填工作台前都优先用 plan、其次 priorPlan 重新校验；
  * workbenchSql 是本轮 prefill_workbench 通过校验的 SQL（多次通过以最后一次为准，之后的拒绝不清掉之前通过的值）；
- * choices 是本轮最后一次 catalog_search 判为歧义的追问候选（⑥-3，只有词与候选条目 id）或未命中说法的候选组（⑥-5，kind: 'missing'）：随答复返回、由路由加密存进对话，不进发给模型的请求 */
-export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[] }
+ * choices 是本轮最后一次 catalog_search 判为歧义的追问候选（⑥-3，只有词与候选条目 id）或未命中说法的候选组（⑥-5，kind: 'missing'）：随答复返回、由路由加密存进对话，不进发给模型的请求。
+ * ambiguity 是同一轮 judgeAmbiguity 的完整结果（含各组的候选对比与词的默认指向，#1438）：validate_plan 把它传给 validatePlan，
+ * 由代码判定必须追问（clarifyNeeded）、把计划的问题换成候选对比并补未确认的假设；与 choices 一样只认最后一次搜索 */
+export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity }
 
 const TEXT = { type: 'string' };
 
@@ -291,7 +293,11 @@ export const TOOLS: AssistantTool[] = [
       const { ambiguous, groups, defaults } = judgeAmbiguity(ranked, c, q);
       // 歧义候选留在轮上下文里（⑥-3）：随本轮答复返回并加密存进对话，供前端点选、/assistant 的 choice 入参核对；同一轮再搜且不歧义时清空，只认最后一次。
       // 不歧义但词未命中（没有任何标识 / 别名 / 名称命中）时改留未命中候选组（⑥-5），同样是最后一次搜索说了算
-      if (ctx) ctx.choices = ambiguous ? groups.map(g => ({ term: g.term, candidates: g.candidates })) : missingGroup(ranked, fallback, q);
+      if (ctx) {
+        ctx.choices = ambiguous ? groups.map(g => ({ term: g.term, candidates: g.candidates })) : missingGroup(ranked, fallback, q);
+        // 完整的歧义判定（含 defaults 与候选对比）留给 validate_plan（#1438）：代码按它判定必须追问、补假设，与 choices 一样只认最后一次搜索
+        ctx.ambiguity = { ambiguous, groups, defaults };
+      }
       const restricted = visibility === 'restricted';
       const entries = ranked.length
         ? ranked.map(r => r.reasons.length ? `${withHash(r.entry, restricted)}\n${hitLine(r.reasons)}` : withHash(r.entry, restricted)).join('\n\n')
@@ -313,7 +319,7 @@ export const TOOLS: AssistantTool[] = [
     permission: 'definitions:read',
     external: false,
     run: async (actor, { plan }, ctx) => {
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set() });
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）
       if (check.plan && ctx) ctx.plan = check.plan;
       return planCheckText(check);
