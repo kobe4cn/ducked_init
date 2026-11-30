@@ -19,7 +19,7 @@ import { can, deniedReason } from '../access';
 import type { CurrentMember } from '../auth';
 import { formatServer } from '../i18n';
 import type { Role } from '../db/schema';
-import { planRetrievedIds, type AnalysisPlan } from '../catalog/plan';
+import { planRetrievedIds, type AnalysisPlan, type PlanStatus } from '../catalog/plan';
 import { DSL_KEY_PATTERN } from '../dsl-definitions';
 import { ABORTED, chatToolsWith, LlmError, resolveRoute, withLlmContext, type LlmMessage, type LlmRoute } from '../llm';
 import { dataOnlyNotice } from '../llm-prompts';
@@ -109,9 +109,10 @@ function sameKindValid(name: string, args: string, lastValid?: { kind: string; y
 
 const TOOLS_UNSUPPORTED = '该模型服务不支持工具调用，AI 助手无法使用：请管理员到「模型服务」页换一个支持工具调用的模型';
 
-/** 各个 return 共用的展开：本轮校验过的计划、通过校验的 SQL 与最后一次搜索留下的歧义候选（⑥-3），没有的键不出现 */
+/** 各个 return 共用的展开：本轮校验过的计划、它的 status（#1451）、通过校验的 SQL 与最后一次搜索留下的歧义候选（⑥-3），没有的键不出现 */
 const extras = (ctx: ToolCtx) => ({
   ...(ctx.plan ? { plan: ctx.plan } : {}),
+  ...(ctx.planStatus ? { planStatus: ctx.planStatus } : {}),
   ...(ctx.workbenchSql ? { workbenchSql: ctx.workbenchSql } : {}),
   ...(ctx.choices?.length ? { choices: ctx.choices } : {}),
 });
@@ -284,9 +285,11 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  */
 export async function assistantTurn(
   actor: CurrentMember, history: ChatTurn[], page: AssistantPage, priorPlan?: AnalysisPlan, signal?: AbortSignal,
-): Promise<{ reply: string; toolsUsed: string[]; plan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[] }> {
+): Promise<{ reply: string; toolsUsed: string[]; plan?: AnalysisPlan; planStatus?: PlanStatus; workbenchSql?: string; choices?: ChoiceGroup[]; retried?: boolean }> {
   // 整轮包进 withLlmContext（#1253）：这一轮里的所有模型调用（含工具里查询向量的 embedding）在 llm_calls 里共用同一个 turn_id、记提问人；
   // 跑完打一行 assistant_turn 结构化日志（#1442）再返回
+  // 兜底每轮最多退回 1 次（#1441）：放在闭包外（#1451），函数末尾统一把 retried 合进返回值，一处覆盖全部出口
+  let retried = false;
   const turn = await withLlmContext({ actorEmail: actor.email }, async () => {
     checkHistory(history);
     const tenantId = actor.tenant.id;
@@ -310,8 +313,6 @@ export async function assistantTurn(
     const ctx: ToolCtx = { retrieved: new Set(priorPlan ? planRetrievedIds(priorPlan) : []), priorPlan };
     // 「本轮检索过」的判断（#1441）：开局从 priorPlan 预填的不算，只看这轮新加的（catalog_search / catalog_expand 会写）
     const preloaded = ctx.retrieved.size;
-    // 兜底每轮最多退回 1 次（#1441）
-    let retried = false;
     // 经助手的操作在审计里注明（只加在这里传给工具的 actor 上）
     const via: CurrentMember = { ...actor, via: 'assistant' };
     let failures = 0;
@@ -385,5 +386,6 @@ export async function assistantTurn(
   // 一轮结束打一行结构化日志（#1442）：选模式提示词的版本、租户、本轮用过的工具次数与本轮计划的模式；
   // 只有这些结果字段，不记成员的提问、答复与计划内容（ADR-0043）；抛错的轮次不走这里
   console.info(JSON.stringify({ event: 'assistant_turn', planPromptVersion, tenantId: actor.tenant.id, tools: turn.toolsUsed.length, planMode: turn.plan?.mode ?? null }));
-  return turn;
+  // 本轮退回过时带上 retried（#1451，评测按它计数）：只在 true 时写这个键，false 不写
+  return retried ? { ...turn, retried: true } : turn;
 }
