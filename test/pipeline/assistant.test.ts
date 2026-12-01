@@ -13,6 +13,7 @@ import { assistantTurn, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY
 import { catalogFor, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import { semanticHash, type AnalysisPlan } from '../../app/.server/catalog/plan';
 import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
+import { saveClaim } from '../../app/.server/knowledge/claims';
 import { ABORTED, setLlmFetch } from '../../app/.server/llm';
 import { saveBusinessNote } from '../../app/.server/business-notes';
 import { resetDb } from '../http/harness';
@@ -522,6 +523,36 @@ describe('本轮校验状态随答复返回（#1451）', () => {
     expect(turn.plan).toMatchObject({ mode: 'reuse_result', selected: [{ id: 'metric:revenue_created' }] });
     expect(turn.plan!.questions).not.toEqual(plan.questions);
     expect(turn.plan!.questions.length).toBeGreaterThan(0);
+    expect(turn.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
+  });
+
+  it('成员原话没点名单位、request 却填了 unit 时不判追问（#1476）：原话经 ToolCtx.memberText 传给 validatePlan，声明的 unknown 只按原话点名判', async () => {
+    platformDefault();
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    await createDefinition(author, 'metric', 'paid_revenue', 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 实付金额\n');
+    await publishDefinition(reviewer, 'metric', 'paid_revenue', 1);
+    // 成员声明单位未知：不带原话时按 request 字段判点名 → 追问（catalog-plan.test.ts 的现有行为）；改前整轮正是 needs_clarification
+    await saveClaim(analyst, { targetId: 'metric:paid_revenue', type: 'unit', value: 'unknown' });
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:paid_revenue')!;
+    if (entry.kind !== 'metric') throw new Error('paid_revenue 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:paid_revenue', version: entry.version, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [], unit: 'currency_major' as const },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:paid_revenue'] }],
+      assumptions: [], questions: [],
+    };
+    fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: '实付金额' } }, TOOL_USAGE);
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE);
+      return text('计划已出', TEXT_USAGE);
+    });
+
+    // 成员原话「近 30 天营收」没提单位：口径点名只看原话 → 不追问
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '近 30 天营收' }], PAGE);
+    expect(turn.planStatus).toBe('valid');
+    expect(turn.plan).toMatchObject({ mode: 'reuse_result', selected: [{ id: 'metric:paid_revenue' }], request: { unit: 'currency_major' } });
     expect(turn.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
   });
 });

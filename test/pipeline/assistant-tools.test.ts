@@ -236,6 +236,33 @@ describe('AI 助手的工具注册表', () => {
     expect(ctx.plan!.assumptions).toContainEqual({ text: '模型写的假设', confirmed: false });
   });
 
+  it('validate_plan 把 ctx.memberText 传给 validatePlan（#1476）：成员原话没点名单位时 request 填了 unit 不判追问，不带原话仍按 request 字段判', async () => {
+    const { acme, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
+    await createDefinition(analyst, 'metric', 'paid_revenue', 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 实付金额\n');
+    await publishDefinition(reviewer, 'metric', 'paid_revenue', 1);
+    // 成员声明单位未知：request 要单位时按 request 字段判点名 → 追问（catalog-plan.test.ts 的现有行为）
+    await saveClaim(analyst, { targetId: 'metric:paid_revenue', type: 'unit', value: 'unknown' });
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:paid_revenue')!;
+    if (entry.kind !== 'metric') throw new Error('paid_revenue 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1,
+      mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:paid_revenue', version: entry.version, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [], unit: 'currency_major' as const },
+      steps: [],
+      assumptions: [],
+      questions: [],
+    };
+    // 对话里成员原话没提单位（只看原话点名）：不追问
+    const withText = await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set(['metric:paid_revenue']), memberText: '近 30 天营收' });
+    expect(withText.text).toBe('status: valid');
+    // 不带原话（外部 / 存草稿等拿不到原话的调用方）：沿用 request 字段判点名 → 追问，行为不变
+    const withoutText = await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set(['metric:paid_revenue']) });
+    expect(withoutText.text).toContain('status: needs_clarification');
+    expect(withoutText.text).toContain('request.unit');
+  });
+
   it('catalog_expand 展开分组：组内条目每行带语义哈希并记进本轮检索，计划只经分组引用它们也通过', async () => {
     const { author, reviewer } = await publishedIdentitySources();
     await createDefinition(author, 'metric', 'customer_count', 'base: customer\nmeasure: { agg: count }\ndescription: 客户数\n');

@@ -11,7 +11,8 @@
 // 本轮校验过的计划经 ToolCtx 带走随对话保存；save_definition_draft 存草稿前对最新目录重新校验（本轮的优先，其次对话里最近一份），
 // 不是 valid 就不保存、说明原因（依赖变了 / 看不到所选条目时说计划已过期，否则写明计划状态，如 clarify 计划的 needs_clarification），不带 rejected；外部经 MCP 调用不带 ctx，没有计划，行为与不带计划时一致。
 // prefill_workbench（#424 选 A）把 draft_query 计划写好的 SQL 准备填进工作台：同样对最新目录重新校验计划（没有计划时拒绝，与存草稿不同），
-// SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）
+// SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）。
+// 这三处校验（validate_plan、存草稿、填工作台）都带成员本轮原话（ToolCtx.memberText，#1476）：口径点名判原话，派生的 unknown 不追问
 import { Ajv, type ValidateFunction } from 'ajv';
 import { createHash } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
@@ -80,8 +81,10 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * clarifyNeeded 是 validate_plan 最近一次校验的代码判定（#1438）：选中的条目落在没有默认指向的歧义组里、或点名的口径在定义上
  * 未知 / 待复核时为 true，模型自己选 clarify 不算；助手循环用它兜底多余追问（#1441）。
  * planStatus 是本轮最后一次 validate_plan 给出的 status：用的同样是带本轮 ambiguity 的那次校验（#1451），评测直接判它，
- * 不在轮外重新校验（轮外没有本轮的歧义判定，代码判出的追问会丢）。与 plan、clarifyNeeded 一样只在 check.plan 非空时写 */
-export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus }
+ * 不在轮外重新校验（轮外没有本轮的歧义判定，代码判出的追问会丢）。与 plan、clarifyNeeded 一样只在 check.plan 非空时写
+ * memberText 是本轮最后一条成员消息的原文（#1476）：validate_plan / 存草稿 / 填工作台传给 validatePlan，判「点了名的口径」
+ * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话 */
+export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; memberText?: string }
 
 const TEXT = { type: 'string' };
 /** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
@@ -347,8 +350,9 @@ export const TOOLS: AssistantTool[] = [
     external: false,
     run: async (actor, { plan }, ctx) => {
       // 本轮没调 catalog_search（有 priorPlan 的后续轮 retrieved 已预先填好，或只调了 catalog_expand）时按「没有歧义」传：
-      // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity ?? NO_AMBIGUITY });
+      // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）。
+      // 带上成员本轮原话（#1476）：判「点了名的口径」用原话，派生的 unknown 不追问
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity ?? NO_AMBIGUITY, memberText: ctx?.memberText });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；
       // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验
@@ -413,7 +417,8 @@ export const TOOLS: AssistantTool[] = [
       // 没有计划（外部经 MCP 或本轮和对话里都没有）时不校验，与原来一致
       const plan = ctx?.plan ?? ctx?.priorPlan;
       if (plan) {
-        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan) });
+        // 同样带成员原话（#1476）：在对话轮里存草稿时口径判定与 validate_plan 一致
+        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: ctx?.memberText });
         if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues);
       }
       return savedOrRejected(yaml, async () => {
@@ -486,8 +491,9 @@ export const TOOLS: AssistantTool[] = [
       const plan = ctx?.plan ?? ctx?.priorPlan;
       if (!plan) return '未填入：本轮和对话里都没有校验过的分析计划，先检索并用 validate_plan 校验一份 draft_query 计划';
       if (plan.mode !== 'draft_query') return `未填入：计划的 mode 是 ${plan.mode}，只有 draft_query 的计划能填入工作台`;
-      // 填入前对当前目录重新校验（ADR-0050）：selected 与 excluded 都当作检索过（planRetrievedIds），拦下来的是依赖变了、看不到所选条目，以及口径不合 / 需追问（#1184）
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan) });
+      // 填入前对当前目录重新校验（ADR-0050）：selected 与 excluded 都当作检索过（planRetrievedIds），拦下来的是依赖变了、看不到所选条目，以及口径不合 / 需追问（#1184）；
+      // 同样带成员原话（#1476）：在对话轮里填工作台时口径判定与 validate_plan 一致
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: ctx?.memberText });
       if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues, 'prefill');
       if ((sql as string).length > MAX_PREFILL_SQL) return `未填入：SQL 超过 ${MAX_PREFILL_SQL} 字，工作台的链接放不下，请精简后重试`;
       // 只按工作台白名单检查、不执行（ADR-0043）；挂载出错时抛 WorkbenchError，由助手循环转成工具错误
