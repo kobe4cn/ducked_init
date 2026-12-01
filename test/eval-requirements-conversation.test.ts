@@ -240,11 +240,13 @@ describe('四项计数的口径（#1452 验收标准 3，决议 #1443 第 2 条�
     expect(countSignals([run({ mode: 'reuse_result', status: 'valid' })], GMV).underClarify).toBe(0);
   });
 
-  it('没出计划卡（#1466 起与兜底同一个口径 missedPlan）：检索过又没调 validate_plan / 起草工具的记 noPlan；调了 validate_plan 但结构不合法不记；没检索过的闲聊不记；failed 不记', () => {
+  it('没出计划卡（#1466 起与兜底同一个口径 missedPlan，#1467 补齐路径）：检索过又没调 validate_plan / 起草工具、只看了目录、调了 validate_plan 但结构不合法（mode 为 null）的都记 noPlan；没检索过的闲聊不记；failed 不记', () => {
     // 本轮检索过、只回了文字：mode / status 为 null、issues / selected 都空
     expect(countSignals([run({ validated: false, mode: null, status: null, toolsUsed: ['catalog_search'], issues: [], selected: [] })], GMV).noPlan).toBe(1);
-    // 调了 validate_plan 但计划结构不合法（mode / status 为 null、issues 带问题码）：不算没出计划卡
-    expect(countSignals([run({ validated: true, mode: null, status: null, toolsUsed: ['catalog_search', 'validate_plan'], issues: ['steps.*.inputs.*'] })], GMV).noPlan).toBe(0);
+    // 调了 validate_plan 但计划结构不合法（mode / status 为 null、issues 带问题码）：也算没出计划卡（#1467）
+    expect(countSignals([run({ validated: true, mode: null, status: null, toolsUsed: ['catalog_search', 'validate_plan'], issues: ['steps.*.inputs.*'] })], GMV).noPlan).toBe(1);
+    // 只看了目录分组（catalog_overview 不写检索集合）：也算（#1467）
+    expect(countSignals([run({ validated: false, mode: null, status: null, toolsUsed: ['catalog_overview'], searched: false })], GMV).noPlan).toBe(1);
     // 没检索过的闲聊（searched 为 false）：不记
     expect(countSignals([run({ validated: false, mode: null, status: null, toolsUsed: [], searched: false })], GMV).noPlan).toBe(0);
     const failed = run({ validated: false, mode: null, status: null, toolsUsed: [], failed: '未配置模型服务' });
