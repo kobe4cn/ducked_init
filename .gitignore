@@ -22,7 +22,6 @@ scripts/eval-workbench-draft/out/
 scripts/eval-interpret/out/
 scripts/eval-knowledge-import/out/
 
-scripts/eval-knowledge-import/out/
 # 从对话采出的评测候选题（#1505）：待人工标注，含成员原话，不进仓库
 scripts/eval-requirements/collected/
 
