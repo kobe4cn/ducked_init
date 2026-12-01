@@ -4,7 +4,10 @@
 // PLAN_ACTIONS、每种动作有自己的输入约束）、硬性（选中条目必须来自本次检索、在目录里，版本与语义哈希和当前一致；
 // excluded 只查 id 来自本次检索且不与 selected 重复，不查目录，#539）、
 // 口径（reuse_result 与 draft_query 选中的指标，用户明确要求的单位 / 时间含义 / 含税 / 扣退款 / 币种与口径声明比较；
-// 窗口天数只对 reuse_result 比较——draft_query 自己写 SQL，窗口按要求写即可，#1184）、代码判定的追问与补假设（#1438，
+// 窗口天数只对 reuse_result 比较——draft_query 自己写 SQL，窗口按要求写即可，#1184；复用须口径完全吻合（#1471）：
+// reuse_result 选中的标签比档位（要求必须是已有档位的子集，部分吻合不算吻合）、经依赖的指标比窗口天数，指标再比度量与
+// 过滤，request 的 tiers / measure / filter 按成员原话填、没提就不比；校验通过的计划由代码把本轮检索到、口径不吻合的
+// 同类条目补进 excluded 并附原因，不靠模型自觉）、代码判定的追问与补假设（#1438，
 // 决议 #1430：ctx.ambiguity 传本轮检索的歧义分组，选中的条目落在没有生效默认指向的组里时 status 改成 needs_clarification、
 // 问题换成检索给出的候选对比；成员没点名的待复核声明与按默认指向的作答各补一条未确认的假设，模型填的 confirmed 不再采用，
 // clarifyNeeded 只在代码判定必须追问时为 true）、可加性（aggregate 的
@@ -24,9 +27,9 @@ import { CLAIM_TYPE_ORDER, CLAIM_TYPES, claimTypeLabel, claimValueLabel, namedCl
 import { sha256 } from '../auth';
 import { stableJson } from '../knowledge/basis';
 import { describeSchemaError } from '../pipeline/mapping-spec';
-import { CONSUMER_ENTITY } from '../pipeline/dsl/metric-spec';
+import { CONSUMER_ENTITY, FILTER_SCHEMA, type MetricSpec } from '../pipeline/dsl/metric-spec';
 import { claimsOf, type Ambiguity } from './ambiguity';
-import { expand, type Catalog, type CatalogEntry, type MetricEntry } from './index';
+import { expand, type Catalog, type CatalogEntry, type MetricEntry, type TagEntry } from './index';
 import { stripEntryStats } from './versions';
 
 export type PlanMode = 'reuse_result' | 'draft_definition' | 'draft_query' | 'clarify' | 'unsupported';
@@ -48,6 +51,12 @@ export interface PlanRequest {
   currency?: (typeof CLAIM_TYPES.currency.values)[number]['value'];
   /** 用户明确要求的窗口天数 */
   windowDays?: number;
+  /** 用户明确要求的档位（标签）：必须是标签已有档位的子集才吻合（#1471） */
+  tiers?: (string | number)[];
+  /** 用户明确要求的度量（measureText 写法，如 sum(amount)，#1471） */
+  measure?: string;
+  /** 用户明确要求的过滤（指标 DSL 的 Conditions，#1471），stableJson 比较 */
+  filter?: MetricSpec['filter'];
 }
 
 /** aggregate 步骤的汇总方式：计划只声明「分组汇总」这一个动作，怎么汇总集中写在 agg 上 */
@@ -136,6 +145,9 @@ export const PLAN_SCHEMA = {
         refundDeducted: { enum: claimEnum('refund_deducted') },
         currency: { enum: claimEnum('currency') },
         windowDays: { type: 'integer', minimum: 1 },
+        tiers: { type: 'array', items: { type: ['string', 'number'] } },
+        measure: { type: 'string', minLength: 1 },
+        filter: FILTER_SCHEMA,
       },
     },
     steps: {
@@ -197,6 +209,46 @@ const modeStatus = (mode: PlanMode): PlanStatus => {
   if (mode === 'clarify') return 'needs_clarification';
   if (mode === 'unsupported') return 'unsupported';
   return 'valid';
+};
+
+/**
+ * 口径吻合检查（#1471）：一份需求与一个目录条目逐项比较，不吻合的项列出来（path 是问题码，如 request.tiers），
+ * 复用检查（reuse_result 选中的条目）与补排除列表（检索到的同类条目）共用。指标比窗口天数、度量（measureText 写法）
+ * 与过滤（stableJson，条件顺序敏感）；标签比档位（要求必须是标签已有档位的子集——部分吻合不算吻合），窗口天数经
+ * dependencies.metrics 展开到它引用的指标去比。request 没提的项不比较（同五类口径声明）。纯函数，不读写库
+ */
+export const fitIssues = (request: PlanRequest, e: MetricEntry | TagEntry, catalog: Catalog): { path: string; message: string }[] => {
+  const out: { path: string; message: string }[] = [];
+  if (e.kind === 'metric') {
+    if (request.windowDays !== undefined) {
+      const days = e.window?.days;
+      if (days === undefined) out.push({ path: 'request.windowDays', message: `要求近 ${request.windowDays} 天，定义没有时间窗口` });
+      else if (days !== request.windowDays) out.push({ path: 'request.windowDays', message: `要求近 ${request.windowDays} 天，定义的窗口是 ${days} 天` });
+    }
+    if (request.measure !== undefined && request.measure !== e.measure) {
+      out.push({ path: 'request.measure', message: `要求的度量是 ${request.measure}，定义的度量是 ${e.measure}` });
+    }
+    if (request.filter !== undefined && stableJson(request.filter) !== stableJson(e.filter ?? null)) {
+      out.push({ path: 'request.filter', message: `要求的过滤是 ${stableJson(request.filter)}，定义的过滤${e.filter ? `是 ${stableJson(e.filter)}` : '为空'}` });
+    }
+  } else {
+    if (request.tiers !== undefined) {
+      const missing = request.tiers.filter(t => !e.values.includes(t));
+      if (missing.length) out.push({
+        path: 'request.tiers',
+        message: `要求 ${request.tiers.length} 档（${request.tiers.join('、')}），标签只有 ${e.values.join('、')}`,
+      });
+    }
+    if (request.windowDays !== undefined) {
+      const windows = [...new Set(e.dependencies.metrics.flatMap(id => {
+        const m = expand(catalog, id);
+        return m?.kind === 'metric' && m.window ? [m.window.days] : [];
+      }))];
+      if (!windows.length) out.push({ path: 'request.windowDays', message: `要求近 ${request.windowDays} 天，标签依赖的指标都没有时间窗口` });
+      else if (windows.some(d => d !== request.windowDays)) out.push({ path: 'request.windowDays', message: `要求近 ${request.windowDays} 天，标签依赖的指标窗口是 ${windows.join(' / ')} 天` });
+    }
+  }
+  return out;
 };
 
 /**
@@ -362,16 +414,16 @@ export function validatePlan(input: unknown, ctx: {
   if (plan.mode === 'reuse_result' || plan.mode === 'draft_query') {
     for (const s of plan.selected) {
       const e = expand(ctx.catalog, s.id);
-      if (e?.kind !== 'metric') continue;
-      for (const type of CLAIM_TYPE_ORDER) checkClaim(type, e);
-      if (plan.mode === 'reuse_result' && plan.request.windowDays !== undefined) {
-        const days = e.window?.days;
-        let message: string;
-        if (days === undefined) message = `要求近 ${plan.request.windowDays} 天，定义没有时间窗口`;
-        else if (days !== plan.request.windowDays) message = `要求近 ${plan.request.windowDays} 天，定义的窗口是 ${days} 天`;
-        else continue;
-        issues.push({ path: 'request.windowDays', entryId: e.id, message, next: NEXT_DRAFT });
-        raise('invalid');
+      if (e?.kind === 'metric') {
+        for (const type of CLAIM_TYPE_ORDER) checkClaim(type, e);
+      }
+      // 复用须口径完全吻合（#1471）：标签比档位、指标比窗口 / 度量 / 过滤，抽成 fitIssues 与补排除列表共用；
+      // draft_query 自己写 SQL（#1184），只查五类口径声明，不比这四项
+      if (plan.mode === 'reuse_result' && (e?.kind === 'metric' || e?.kind === 'tag')) {
+        for (const { path, message } of fitIssues(plan.request, e, ctx.catalog)) {
+          issues.push({ path, entryId: e.id, message, next: NEXT_DRAFT });
+          raise('invalid');
+        }
       }
     }
   }
@@ -446,10 +498,40 @@ export function validatePlan(input: unknown, ctx: {
   // 假设都不满足（待复核的口径成员没点名、默认指向没有对应的口径项），模型自己写的假设的 confirmed 也不再采用，一律未确认。
   // 问题与假设改在拷贝上（计划卡读的是 validate_plan 带走的 plan，传入对象不动）；status 不是 needs_clarification 时不换问题。
   // 不传 ambiguity 的两处调用（存草稿 tools.ts、填工作台 tools.ts）拿到的 plan 与原来完全一致（评测 score.ts 自 #1464 起带本轮歧义判定）
+  // 校验通过的计划由代码补排除列表（#1471 验收 2）：本轮检索到、被判「不吻合」的同主题条目写进 excluded 并附原因，不靠模型
+  // 自觉。「同主题」的判定就是「本轮检索到且同种类」，不另建分组；目标种类 reuse_result 取选中条目，draft_definition 填了
+  // tiers 或原话含「标签」按标签、否则按指标，其余模式不补。候选按检索排名（retrieved 的插入顺序）取，fitIssues 非空才补、
+  // reason 用第一条 message，最多 3 条免得计划卡被检索结果淹没。只在传了 ambiguity（validate_plan 工具一律传）且 status 是
+  // valid 时补：存草稿、填工作台、计划卡的重校验不传 ambiguity、原样返回，不会重复补（planRetrievedIds 把补进的 id 也当检索过）
+  const excludedKind = (): 'metric' | 'tag' | undefined => {
+    if (plan.mode === 'reuse_result') {
+      for (const s of plan.selected) {
+        const e = expand(ctx.catalog, s.id);
+        if (e?.kind === 'metric' || e?.kind === 'tag') return e.kind;
+      }
+      return undefined;
+    }
+    if (plan.mode === 'draft_definition') return plan.request.tiers !== undefined || ctx.memberText?.includes('标签') ? 'tag' : 'metric';
+    return undefined;
+  };
+  const targetKind = excludedKind();
+  const supplemented: { id: string; reason: string }[] = [];
+  if (ctx.ambiguity !== undefined && status === 'valid' && targetKind !== undefined) {
+    const already = new Set([...picked, ...(plan.excluded ?? []).map(x => x.id)]);
+    for (const id of ctx.retrieved) {
+      if (supplemented.length >= 3) break;
+      if (already.has(id)) continue;
+      const e = expand(ctx.catalog, id);
+      if (e?.kind !== targetKind) continue;
+      const fit = fitIssues(plan.request, e, ctx.catalog);
+      if (fit.length) supplemented.push({ id, reason: fit[0]!.message });
+    }
+  }
   const planOut = ctx.ambiguity === undefined ? plan : {
     ...plan,
     questions: status === 'needs_clarification' && askedGroups.length ? askedGroups.flatMap(g => g.questions) : plan.questions,
     assumptions: [...plan.assumptions.map(a => a.confirmed ? { ...a, confirmed: false } : a), ...assumptions],
+    ...(supplemented.length ? { excluded: [...(plan.excluded ?? []), ...supplemented] } : {}),
   };
   return { status, plan: planOut, issues, clarifyNeeded };
 }

@@ -1,6 +1,8 @@
 // test/catalog-plan.test.ts —— 分析计划校验 validatePlan()（ADR-0050，#409 / #410）：纯函数，不起库。
 // 结构校验（JSON Schema 与步骤业务检查、动作受控枚举）、硬性检查（本次检索、可见目录、版本、语义哈希；excluded 只查本次检索与不与 selected 重复，#539）、
 // 口径检查（单位 / 时间含义 / 含税 / 扣退款 / 币种对 reuse_result 与 draft_query 选中的指标，窗口只对 reuse_result，#1184）、可加性与平台能力检查（#410）。
+// 复用口径完全吻合（#1471）：reuse_result 选标签比档位（子集）与经依赖指标的窗口、选指标比度量与过滤；校验通过的计划由代码把检索到、
+// 口径不吻合的同类条目补进 excluded（#1471 验收 2）。
 // 口径用例的固定目录是检索黄金集的 RETRIEVAL_CATALOG（「营收」别名挂在 revenue_30d 等指标上），
 // 成员声明与可加性的用例手工构造 CatalogInput（不动黄金集的目录）
 import { describe, expect, it } from 'vitest';
@@ -359,6 +361,145 @@ describe('分析计划校验 validatePlan()：口径检查', () => {
     const unsupported = check(planOf(undefined, { mode: 'unsupported', reason: 'DSL 只能算到统一消费者粒度', selected: [], steps: [] }));
     expect(unsupported.status).toBe('unsupported');
     expect(unsupported.issues).toEqual([]);
+  });
+});
+
+describe('分析计划校验 validatePlan()：复用口径完全吻合（#1471）', () => {
+  it('reuse_result 选标签：要求的档位是标签已有档位的子集时 valid；缺档返回 invalid、path 是 request.tiers、message 写差在哪', () => {
+    const hit = check(planOf('tag:high_spender', { request: { dimensions: [], tiers: ['high'] } }), new Set(['tag:high_spender']));
+    expect(hit.status).toBe('valid');
+    expect(hit.issues).toEqual([]);
+    const miss = check(planOf('tag:high_spender', { request: { dimensions: [], tiers: ['high', 'mid', 'low'] } }), new Set(['tag:high_spender']));
+    expect(miss.status).toBe('invalid');
+    expect(miss.issues[0]).toMatchObject({ path: 'request.tiers', entryId: 'tag:high_spender', next: '改选口径匹配的定义，或改为 draft_definition 起草新定义' });
+    expect(miss.issues[0]!.message).toContain('3 档');
+    expect(miss.issues[0]!.message).toContain('mid');
+    expect(miss.issues[0]!.message).toContain('low');
+  });
+
+  it('reuse_result 选标签：窗口天数经标签依赖的指标去比，不同 invalid、相同或没提无事', () => {
+    const mismatch = check(planOf('tag:high_spender', { request: { dimensions: [], windowDays: 90 } }), new Set(['tag:high_spender']));
+    expect(mismatch.status).toBe('invalid');
+    expect(mismatch.issues[0]).toMatchObject({ path: 'request.windowDays', entryId: 'tag:high_spender' });
+    expect(mismatch.issues[0]!.message).toContain('90');
+    expect(mismatch.issues[0]!.message).toContain('30');
+    expect(check(planOf('tag:high_spender', { request: { dimensions: [], windowDays: 30 } }), new Set(['tag:high_spender'])).status).toBe('valid');
+    expect(check(planOf('tag:high_spender'), new Set(['tag:high_spender'])).status).toBe('valid');
+  });
+
+  it('reuse_result 选指标：度量与定义不同返回 invalid（path request.measure），相同或没提无事', () => {
+    expect(check(planOf(undefined, { request: { dimensions: [], measure: 'sum(amount)' } })).status).toBe('valid');
+    const miss = check(planOf(undefined, { request: { dimensions: [], measure: 'count()' } }));
+    expect(miss.status).toBe('invalid');
+    expect(miss.issues[0]).toMatchObject({ path: 'request.measure', entryId: 'metric:revenue_30d' });
+    expect(miss.issues[0]!.message).toContain('count()');
+    expect(miss.issues[0]!.message).toContain('sum(amount)');
+  });
+
+  it('reuse_result 选指标：过滤与定义不同（含定义没有过滤）返回 invalid（path request.filter），相同无事', () => {
+    // revenue_30d 的过滤：status in [paid, shipped, completed]
+    const same = check(planOf(undefined, { request: { dimensions: [], filter: [{ field: 'status', op: 'in', value: ['paid', 'shipped', 'completed'] }] } }));
+    expect(same.status).toBe('valid');
+    const diff = check(planOf(undefined, { request: { dimensions: [], filter: [{ field: 'status', op: 'in', value: ['paid'] }] } }));
+    expect(diff.status).toBe('invalid');
+    expect(diff.issues[0]).toMatchObject({ path: 'request.filter', entryId: 'metric:revenue_30d' });
+    // item_revenue_30d 没有过滤，要求了过滤就是不吻合
+    const none = check(planOf('metric:item_revenue_30d', { request: { dimensions: [], measure: 'sum(amount)', filter: [{ field: 'status', op: 'in', value: ['paid'] }] } }), new Set(['metric:item_revenue_30d']));
+    expect(none.status).toBe('invalid');
+    expect(none.issues[0]).toMatchObject({ path: 'request.filter', entryId: 'metric:item_revenue_30d' });
+  });
+
+  it('draft_query 只查五类声明，不比档位、度量、过滤与窗口（自己写 SQL，#1184 口径）', () => {
+    const r = check(planOf(undefined, {
+      mode: 'draft_query',
+      request: { dimensions: [], tiers: ['high', 'mid', 'low'], measure: 'count()', filter: [{ field: 'status', op: 'in', value: ['paid'] }], windowDays: 7 },
+    }));
+    expect(r.status).toBe('valid');
+    expect(r.issues).toEqual([]);
+  });
+});
+
+describe('分析计划校验 validatePlan()：代码补排除列表（#1471 验收 2）', () => {
+  /** 一份手工拼的目录：m1 与需求完全吻合（选中），m2 / m3 / m4 / m6 各有口径不吻合处，m5 完全吻合；
+   *  t1 档位含 high（吻合）、t2 不含（不吻合），标签依赖的指标窗口分别 30 / 365 天 */
+  const fitCatalog = (): Catalog => buildCatalog({
+    definitions: [
+      { kind: 'metric', key: 'm1', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm2', version: 1, yaml: 'base: order\nmeasure: { agg: count }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm3', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 365 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm4', version: 1, yaml: 'base: order\nmeasure: { agg: avg, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm5', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm6', version: 1, yaml: 'base: order\nmeasure: { agg: count }\nwindow: { field: created_at, days: 365 }\n', spaceId: SPACE },
+      { kind: 'tag', key: 't1', version: 1, yaml: 'metric: m1\nrules:\n  - value: high\n    when: { gte: 1000 }\ndefault: normal\n', spaceId: SPACE },
+      { kind: 'tag', key: 't2', version: 1, yaml: 'metric: m3\nrules:\n  - value: vip\n    when: { gte: 5000 }\ndefault: normal\n', spaceId: SPACE },
+    ],
+  });
+  const fitPlan = (c: Catalog, id: string, request: AnalysisPlan['request'], excluded?: AnalysisPlan['excluded']): AnalysisPlan => {
+    const e = entryOf(c, id) as MetricEntry;
+    return {
+      schemaVersion: 1,
+      mode: 'reuse_result',
+      selected: [{ id, version: e.version, semanticHash: semanticHash(e) }],
+      request,
+      steps: [{ id: 's1', action: 'answer', inputs: [id] }],
+      assumptions: [],
+      questions: [],
+      ...(excluded && { excluded }),
+    };
+  };
+  /** 检索排名：m2、m5、m3、t1、m4、m6、t2（m1 选中不在候选里） */
+  const RANKED = ['metric:m2', 'metric:m5', 'metric:m3', 'tag:t1', 'metric:m4', 'metric:m6', 'tag:t2'];
+  const NO_GROUPS: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
+  const FIT_REQUEST = { dimensions: [] as string[], windowDays: 30, measure: 'sum(amount)' };
+
+  it('校验通过的 reuse_result 计划：检索到、口径不吻合的同类条目按检索排名补进 excluded，最多 3 条，吻合的与不同种类的不补', () => {
+    const c = fitCatalog();
+    const plan = fitPlan(c, 'metric:m1', FIT_REQUEST);
+    const r = validatePlan(plan, { catalog: c, retrieved: new Set(['metric:m1', ...RANKED]), ambiguity: NO_GROUPS });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4']);
+    expect(r.plan!.excluded![0]!.reason).toContain('count()');
+    // 补在拷贝上，传入的 plan 对象不动
+    expect(plan.excluded).toBeUndefined();
+  });
+
+  it('校验没通过（口径不吻合）不补；已在 excluded 的条目不重复补、保留模型写的 reason', () => {
+    const c = fitCatalog();
+    // 选中的 m2 度量是 count，与要求的 sum(amount) 不吻合 → invalid，不补排除列表
+    const bad = validatePlan(fitPlan(c, 'metric:m2', FIT_REQUEST), { catalog: c, retrieved: new Set(['metric:m2', ...RANKED]), ambiguity: NO_GROUPS });
+    expect(bad.status).toBe('invalid');
+    expect(bad.plan!.excluded).toBeUndefined();
+    // 模型已排除 m2：不重复补（新补的仍是最多 3 条），reason 保留模型写的
+    const plan = fitPlan(c, 'metric:m1', FIT_REQUEST, [{ id: 'metric:m2', reason: '模型自己排除的' }]);
+    const r = validatePlan(plan, { catalog: c, retrieved: new Set(['metric:m1', ...RANKED]), ambiguity: NO_GROUPS });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4', 'metric:m6']);
+    expect(r.plan!.excluded![0]).toMatchObject({ id: 'metric:m2', reason: '模型自己排除的' });
+  });
+
+  it('不传 ambiguity 的重校验（存草稿、填工作台、计划卡）不补，带 excluded 的计划原样返回也照样合法', () => {
+    const c = fitCatalog();
+    const plan = fitPlan(c, 'metric:m1', FIT_REQUEST);
+    const once = validatePlan(plan, { catalog: c, retrieved: new Set(['metric:m1', ...RANKED]), ambiguity: NO_GROUPS });
+    const again = validatePlan(once.plan!, { catalog: c, retrieved: planRetrievedIds(once.plan!) });
+    expect(again.status).toBe('valid');
+    expect(again.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4']);
+  });
+
+  it('draft_definition：填了 tiers 或原话含「标签」按标签补排除，口径吻合的标签与不同种类的条目不补', () => {
+    const c = fitCatalog();
+    const plan: AnalysisPlan = {
+      schemaVersion: 1, mode: 'draft_definition', selected: [],
+      request: { dimensions: [], tiers: ['high'] }, steps: [], assumptions: [], questions: [],
+    };
+    const r = validatePlan(plan, { catalog: c, retrieved: new Set(RANKED), ambiguity: NO_GROUPS, memberText: '帮我做一个分层标签' });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.excluded?.map(x => x.id)).toEqual(['tag:t2']);
+    expect(r.plan!.excluded![0]!.reason).toContain('vip');
+    // 原话没说标签、request 没填 tiers 时按指标补
+    const metricPlan = { ...plan, request: { dimensions: [] as string[], windowDays: 30, measure: 'sum(amount)' } };
+    const m = validatePlan(metricPlan, { catalog: c, retrieved: new Set(RANKED), ambiguity: NO_GROUPS });
+    expect(m.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4']);
   });
 });
 

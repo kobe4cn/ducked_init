@@ -251,7 +251,8 @@ export const PLAN_MODE_RULE = [
 /** validate_plan 的工具说明（附 PLAN_MODE_RULE 与 PLAN_EXAMPLE）：助手工具与计划模式评测（scripts/eval-requirements/score.ts）共用 */
 export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：结构、步骤与选中的目录条目、口径可加性与平台能力。计划只能引用本轮 catalog_search / catalog_expand 返回过的条目或对话里最近一份计划引用过的条目，'
   + '并带上返回的 semanticHash（指标、标签、模板还要带 version）；可选的 excluded 列出检索到但没选的口径（id 也必须来自本轮检索或对话里最近一份计划）和原因，'
-  + '可选的 rationale 说明为何选；原因里不要写目录以外的名称。返回 status（valid / needs_clarification / unsupported / invalid）与逐条问题。'
+  + '可选的 rationale 说明为何选；原因里不要写目录以外的名称。request 的 tiers（成员要的档位）、measure（度量，写法如 sum(amount)）、filter（过滤条件）按成员原话填，成员没提到就不填、也不比较。'
+  + '本轮检索到、与需求同种类但口径不吻合的条目，平台会自动补进 excluded 并说明原因，不必自己列全。返回 status（valid / needs_clarification / unsupported / invalid）与逐条问题。'
   + PLAN_MODE_RULE
   + `最小合法示例（draft_query）：${JSON.stringify(PLAN_EXAMPLE)}`;
 
