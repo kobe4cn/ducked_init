@@ -19,12 +19,13 @@ import { can, deniedReason } from '../access';
 import type { CurrentMember } from '../auth';
 import { formatServer } from '../i18n';
 import type { Role } from '../db/schema';
-import { planRetrievedIds, type AnalysisPlan, type PlanStatus } from '../catalog/plan';
+import { planRetrievedIds, type AnalysisPlan, type PlanIssue, type PlanStatus } from '../catalog/plan';
 import { DSL_KEY_PATTERN } from '../dsl-definitions';
 import { ABORTED, chatToolsWith, LlmError, resolveRoute, withLlmContext, type LlmMessage, type LlmRoute } from '../llm';
 import { dataOnlyNotice } from '../llm-prompts';
 import { toolSupport } from '../model-provider';
 import type { ChoiceGroup } from './conversations';
+import { missedPlan } from './no-plan';
 import { invokeTool, PLAN_MODE_RULE, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
 import { msg } from '~/lib/i18n';
 
@@ -75,8 +76,6 @@ export const NO_PLAN_PROMPT = formatServer('zh-CN', msg('本轮已检索到目�
 export const CLARIFY_PROMPT = formatServer('zh-CN', msg('平台判定这个需求不必追问。请按默认口径起草，把口径写成未确认的假设，再交给 validate_plan。'));
 /** 退回过一次仍没出计划卡时追加在答复末尾的一句 */
 export const NO_PLAN_SUFFIX = formatServer('zh-CN', msg('这次没有生成计划卡，回复『出计划』可以重试'));
-/** 走过这些工具的轮次本来就不以出计划卡为目的（起草 / 保存 / 填工作台），不退回（#1441） */
-const DRAFT_TOOLS = ['validate_definition', 'save_definition_draft', 'validate_mapping', 'save_mapping_draft', 'prefill_workbench'];
 
 /** 交给成员的问题清单最多列几行、YAML 最多几个字（侧栏把答复截到 4000 字，代码块要能闭合） */
 const MAX_ISSUE_LINES = 20;
@@ -109,10 +108,12 @@ function sameKindValid(name: string, args: string, lastValid?: { kind: string; y
 
 const TOOLS_UNSUPPORTED = '该模型服务不支持工具调用，AI 助手无法使用：请管理员到「模型服务」页换一个支持工具调用的模型';
 
-/** 各个 return 共用的展开：本轮校验过的计划、它的 status（#1451）、通过校验的 SQL 与最后一次搜索留下的歧义候选（⑥-3），没有的键不出现 */
+/** 各个 return 共用的展开：本轮校验过的计划、它的 status（#1451）、最后一次 validate_plan 的问题清单（#1466，结构不合法时也记）、
+ *  通过校验的 SQL 与最后一次搜索留下的歧义候选（⑥-3），没有的键不出现 */
 const extras = (ctx: ToolCtx) => ({
   ...(ctx.plan ? { plan: ctx.plan } : {}),
   ...(ctx.planStatus ? { planStatus: ctx.planStatus } : {}),
+  ...(ctx.planIssues?.length ? { planIssues: ctx.planIssues } : {}),
   ...(ctx.workbenchSql ? { workbenchSql: ctx.workbenchSql } : {}),
   ...(ctx.choices?.length ? { choices: ctx.choices } : {}),
 });
@@ -291,11 +292,18 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  */
 export async function assistantTurn(
   actor: CurrentMember, history: ChatTurn[], page: AssistantPage, priorPlan?: AnalysisPlan, signal?: AbortSignal,
-): Promise<{ reply: string; toolsUsed: string[]; plan?: AnalysisPlan; planStatus?: PlanStatus; workbenchSql?: string; choices?: ChoiceGroup[]; retried?: boolean }> {
+): Promise<{
+  reply: string; toolsUsed: string[]; plan?: AnalysisPlan; planStatus?: PlanStatus; planIssues?: PlanIssue[]; workbenchSql?: string; choices?: ChoiceGroup[];
+  retried?: boolean; retryReason?: 'no_plan' | 'extra_ask'; searched?: true;
+}> {
   // 整轮包进 withLlmContext（#1253）：这一轮里的所有模型调用（含工具里查询向量的 embedding）在 llm_calls 里共用同一个 turn_id、记提问人；
   // 跑完打一行 assistant_turn 结构化日志（#1442）再返回
-  // 兜底每轮最多退回 1 次（#1441）：放在闭包外（#1451），函数末尾统一把 retried 合进返回值，一处覆盖全部出口
+  // 兜底每轮最多退回 1 次（#1441）：放在闭包外（#1451），函数末尾统一把 retried 合进返回值，一处覆盖全部出口；
+  // retryReason 是这次退回的原因（#1466，评测记「没出计划卡 / 多余追问」），searched 是本轮有没有新检索过条目（#1466，
+  // 评测与兜底共用 missedPlan 的入参；retrieved 只在工具调用里长，工具调完查一次就够，出口都在工具调用之后）
   let retried = false;
+  let retryReason: 'no_plan' | 'extra_ask' | undefined;
+  let searched = false;
   const turn = await withLlmContext({ actorEmail: actor.email }, async () => {
     checkHistory(history);
     const tenantId = actor.tenant.id;
@@ -345,14 +353,13 @@ export async function assistantTurn(
       }
       if (!response.toolCalls.length) {
         // 兜底（#1441，决议 #1431）：本该出计划卡却只回了文字、或多问了一轮，就退回去重来一次；每轮最多 1 次。
-        // 退回不计入 toolsUsed（不占工具次数），退回提示只放进本轮的 messages，不进对话历史
-        const noPlan = !retried
-          && ctx.retrieved.size > preloaded
-          && !toolsUsed.includes('validate_plan')
-          && !DRAFT_TOOLS.some(name => toolsUsed.includes(name));
+        // 退回不计入 toolsUsed（不占工具次数），退回提示只放进本轮的 messages，不进对话历史。
+        // 「该出计划卡却没出」用 missedPlan（#1466）：与评测的 noPlan 计数同一个函数，触发范围不变
+        const noPlan = !retried && missedPlan({ toolsUsed, searched: ctx.retrieved.size > preloaded });
         const extraAsk = !retried && ctx.plan?.mode === 'clarify' && !ctx.clarifyNeeded;
         if (noPlan || extraAsk) {
           retried = true;
+          retryReason = noPlan ? 'no_plan' : 'extra_ask';
           messages.push({ role: 'assistant', content: response.content ?? '' });
           messages.push({ role: 'system', content: noPlan ? NO_PLAN_PROMPT : CLARIFY_PROMPT });
           continue;
@@ -380,6 +387,8 @@ export async function assistantTurn(
         if (free) freePrefills++;
         toolsUsed.push(c.name);
         const result = await callTool(via, c.name, c.arguments, ctx);
+        // 本轮新检索过条目（#1466）：retrieved 只在目录工具里长，每次工具调完查一次；一旦超过预填数就不再回去
+        if (ctx.retrieved.size > preloaded) searched = true;
         if (c.name === 'validate_plan' && result.text.startsWith('status: valid')) planValid = true;
         if (result.validated) lastValid = result.validated;
         if (result.rejected && ++failures > fixLimit) {
@@ -394,6 +403,7 @@ export async function assistantTurn(
   // 一轮结束打一行结构化日志（#1442）：选模式提示词的版本、租户、本轮用过的工具次数与本轮计划的模式；
   // 只有这些结果字段，不记成员的提问、答复与计划内容（ADR-0043）；抛错的轮次不走这里
   console.info(JSON.stringify({ event: 'assistant_turn', planPromptVersion, tenantId: actor.tenant.id, tools: turn.toolsUsed.length, planMode: turn.plan?.mode ?? null }));
-  // 本轮退回过时带上 retried（#1451，评测按它计数）：只在 true 时写这个键，false 不写
-  return retried ? { ...turn, retried: true } : turn;
+  // 本轮退回过时带上 retried（#1451，评测按它计数）与退回原因 retryReason（#1466）、新检索过条目时带上 searched（#1466）：
+  // 都只在有值 / 为 true 时写键（沿用 #1451「false 不写」的约定）
+  return { ...turn, ...(retried ? { retried: true, retryReason } : {}), ...(searched ? { searched: true } : {}) };
 }
