@@ -123,8 +123,10 @@ const ROWS: Row[] = [
   // PL5：客单价是比率，要分别汇总分子分母再相除（工作台 SQL）；模型往 request 里填 unit——aov_365d 的 knowledge 没声明单位，
   // 派生的 unknown 不追问（#1475），原话也没点单位
   { id: 'pl5-aov-sum', question: questionOf('pl5-aov-sum'), plan: c => planOf('draft_query', entryOf(c, 'metric:aov_365d'), { unit: 'currency_major' }), status: 'valid', clarifyNeeded: false },
-  // PL4：「营收」命中几个口径不同的指标（revenue_30d / revenue_paid_30d / gross_revenue_30d），没有默认指向——选中的条目落在歧义组里，代码判定必须追问（规则 a）
-  { id: 'pl4-top100', question: questionOf('pl4-top100'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_paid_30d')), status: 'needs_clarification', clarifyNeeded: true },
+  // PL4：「营收」命中几个口径不同的指标（revenue_30d / revenue_paid_30d / gross_revenue_30d / revenue_365d / gmv_365d——
+  // 评测租户给 365 天口径挂「营收」别名，#1486），没有默认指向——选中的条目落在歧义组里，代码判定必须追问（规则 a）。
+  // 模型在对话评测里三次都选 revenue_365d（#1486），行上照抄它的选择
+  { id: 'pl4-top100', question: questionOf('pl4-top100'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_365d')), status: 'needs_clarification', clarifyNeeded: true },
   // PL7：gmv_365d 的「扣除退款=否」记在 v1 上、v2 发布后待复核（读取时按 unknown 处理），点名「不扣退款」就追问（规则 b）
   { id: 'pl7-pending-claim', question: questionOf('pl7-pending-claim'), plan: c => planOf('reuse_result', entryOf(c, 'metric:gmv_365d'), { refundDeducted: 'no' }), status: 'needs_clarification', paths: ['request.refundDeducted'], clarifyNeeded: true },
   // PL8（#1475 正例，id 不在对话题集里、题面写在本行）：拷一份目录把 revenue_365d 的含税声明改成待复核，原话点了
@@ -170,7 +172,8 @@ describe('代码判定的回归用例表：按对话题固定计划跑 validateP
     const cat = row.catalog ? row.catalog(catalog) : catalog;
     const plan = row.plan(cat);
     // 固定计划选中的条目并进本轮检索：这张表断言的是计划判定，不是检索召回（gmv_365d 没有 GMV 别名、排不进前 20，
-    // revenue_365d 没挂别名也没有说明），不并的话口径检查会被「不在本次检索结果里」淹没；extraRetrieved 同理（A2 的相近标签）
+    // A2 的相近标签也不依赖召回；例外是 PL4——revenue_365d 要靠「营收」别名进前 20 才进组，#1486），
+    // 不并的话口径检查会被「不在本次检索结果里」淹没；extraRetrieved 同理
     const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id), ...(row.extraRetrieved ?? [])]);
     const ambiguity = judgeAmbiguity(ranked, catalog, row.question);
     return validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.question });
