@@ -17,6 +17,9 @@
 //（未命中的 chosen 带 kind: 'missing'，⑥-6 按它出「记为别名」卡片）；任一项不满足 400 且不请求模型；
 // choice.entryId 为 null 是「都不是」（⑥-5）：只在上一轮有未命中组时有效，生成「『词』不是这些候选里的任何一个」（不带 chosen），否则 400；
 // { intent: 'share' | 'unshare', conversationId, email } 分享或撤销分享自己的对话；
+// { intent: 'feedback', conversationId, index, reason, note? }（#1506，#1458 拆分 2）把「这次回答不对」的反馈（原因四选一、可附一句话）
+// 存进该轮 assistant 消息（随对话加密保存、可覆盖、不更新 updatedAt）并记审计 assistant.feedback（不记 note 原文）；只有本人能提交，
+// 被分享人 403、别人与不存在的 id 404、index 越界或指向 user 消息 400；?id= 读回自动带 feedback（消息按 ...m 展开），不进发给模型的历史；
 // { intent: 'knowledge.propose', conversationId, index }（⑥-4 / ⑥-6，ADR-0046 / 0056）把对话里点选候选时存下的 chosen 确认成一条
 // 待复核的提案：歧义点选出 term_default、未命中点选（kind: 'missing'）出 alias；只收这两个字段，词与条目从服务端存下的 chosen 里取（不收客户端传来的值），
 // 卡片的显示条件（无权限 / 已有同词提案 / 词已是名称或别名 / 指纹已拒绝）同样挡住提交（403 / 409）。出错返回 { error } 与对应状态码
@@ -25,13 +28,13 @@ import { can } from '~/.server/access';
 import { requireMember } from '~/.server/auth';
 import type { Catalog } from '~/.server/catalog';
 import type { AnalysisPlan } from '~/.server/catalog/plan';
-import { errorText } from '~/.server/i18n';
+import { errorText, formatServer } from '~/.server/i18n';
 import { resolveProvider } from '~/.server/llm';
 import { getLocale } from '~/.server/locale';
 import { toolSupport } from '~/.server/model-provider';
 import {
-  appendTurn, ConversationError, historyTurns, lastChoices, listMyConversations, listSharedWithMe, readConversation, shareConversation, unshareConversation,
-  type Conversation, type StoredMessage,
+  appendTurn, ConversationError, FEEDBACK_NOTE_MAX, FEEDBACK_REASONS, historyTurns, lastChoices, listMyConversations, listSharedWithMe, readConversation, setFeedback, shareConversation, unshareConversation,
+  type Conversation, type MessageFeedback, type StoredMessage,
 } from '~/.server/assistant/conversations';
 import { askCardFor, proposeFromChoice, type AskCard } from '~/.server/assistant/knowledge-ask';
 import { AssistantError, assistantTurn, claimTurn, MAX_HISTORY, TURN_BUSY, type ChatTurn } from '~/.server/assistant/loop';
@@ -39,7 +42,7 @@ import { planCardView, type PlanCardView } from '~/.server/assistant/plan-card';
 import { catalogFor, catalogPairFor, toolsFor } from '~/.server/assistant/tools';
 import { KnowledgeError } from '~/.server/knowledge/basis';
 import { ProposalError } from '~/.server/knowledge/proposals';
-import type { Locale } from '~/lib/i18n';
+import { msg, type Locale, type Msg } from '~/lib/i18n';
 
 /** 追问候选组的视图（⑥-3 歧义 / ⑥-5 未命中）：按读者自己的目录只留看得到的条目并带名称（#539：看不到的条目 id 与名称都不出现） */
 interface ChoiceGroupView { term: string; kind?: 'missing'; candidates: { entryId: string; name: string }[] }
@@ -116,7 +119,7 @@ export async function loader({ request }: Route.LoaderArgs) {
 
 export async function action({ request }: Route.ActionArgs) {
   const member = await requireMember(request);
-  let body: { intent?: unknown; conversationId?: unknown; message?: unknown; choice?: unknown; email?: unknown; index?: unknown; page?: { path?: unknown; title?: unknown } };
+  let body: { intent?: unknown; conversationId?: unknown; message?: unknown; choice?: unknown; email?: unknown; index?: unknown; reason?: unknown; note?: unknown; page?: { path?: unknown; title?: unknown } };
   try {
     body = await request.json();
   } catch {
@@ -135,6 +138,26 @@ export async function action({ request }: Route.ActionArgs) {
       if (typeof body.index !== 'number' || !Number.isInteger(body.index)) return Response.json({ error: 'index 要是整数' }, { status: 400 });
       const out = await proposeFromChoice(member, id, body.index);
       return out instanceof Response ? out : Response.json(out);
+    }
+    if (body?.intent === 'feedback') {
+      // 「这次回答不对」反馈（#1506，#1458 拆分 2）：只收 conversationId、index、reason（白名单 FEEDBACK_REASONS）与 note（可选字符串，
+      // 服务端去首尾空白、超 FEEDBACK_NOTE_MAX 截断），词与条目都不涉及；提交存进该轮 assistant 消息并记审计，返回 { ok, feedback }。
+      // 权限在 setFeedback 之外先判：readConversation 把别人的 / 不存在的 id 直接 404，被分享人（owned: false）403；
+      // index 越界或指向 user 消息 400。新报错文字走 msg()（词典在 en.server.json），routes 的棘轮计数不涨
+      const locale = await getLocale(request);
+      const reject = (status: 400 | 403, detail: Msg) => Response.json({ error: formatServer(locale, detail) }, { status });
+      if (!id) return reject(400, msg('缺少对话'));
+      if (typeof body.index !== 'number' || !Number.isInteger(body.index)) return reject(400, msg('index 要是整数'));
+      const reason = FEEDBACK_REASONS.find(r => r === body.reason);
+      if (!reason) return reject(400, msg('原因不在可选范围'));
+      if (body.note !== undefined && typeof body.note !== 'string') return reject(400, msg('备注要是字符串'));
+      const read = await readConversation(member, id);
+      if (!read.owned) return reject(403, msg('分享给你的对话只能看，不能提交反馈'));
+      if (read.messages[body.index]?.role !== 'assistant') return reject(400, msg('只能对助手的回答提交反馈'));
+      const note = typeof body.note === 'string' ? body.note.trim().slice(0, FEEDBACK_NOTE_MAX) : undefined;
+      const feedback: MessageFeedback = { reason, ...(note ? { note } : {}), at: new Date().toISOString() };
+      await setFeedback(member, id, body.index, feedback);
+      return Response.json({ ok: true, feedback });
     }
     const message = typeof body?.message === 'string' ? body.message.trim() : '';
     // choice（⑥-3 / ⑥-5）：点选上一轮追问的候选来回答，与 message 互斥；entryId 以外的都不收（term 由服务端从存着的候选反查，ADR-0046）；

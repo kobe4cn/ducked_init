@@ -50,6 +50,7 @@ const messages: Message[] = [
   { role: 'user', content: 'What entities are in the catalog?' },
   { role: 'user', content: 'Interpret this query', query: { sql: 'SELECT 1 AS n', rows: 3, columns: ['n', 'kind'] } },
   { role: 'assistant', content: 'Here is the answer.', toolsUsed: ['catalog_search', 'catalog_search', 'validate_plan'] },
+  { role: 'assistant', content: 'Answer with feedback.', feedback: { reason: 'wrong_definition', note: 'picked the wrong window', at: '2026-11-30T10:00:00Z' } },
   { role: 'assistant', content: 'SQL drafted.', workbenchSql: 'SELECT 2' },
   { role: 'assistant', content: 'Which one?', choices: [
     { term: 'revenue', candidates: [{ entryId: 'metric:paid', name: 'Revenue (paid)' }] },
@@ -80,7 +81,7 @@ function states(locale: 'en' | 'zh-CN'): Record<string, string> {
     面板回答中: panel(overview(), 'submitting'),
     对话列表: render(createElement(ConversationList, { title: t('我的对话'), items: [{ id: 'c1', title: 'Q3 revenue', updatedAt: '2026-11-01T10:00:00Z', owner: 'de@acme.com' }] as Summary[], testId: 'my-conversations', onOpen: () => {} })),
     空对话列表: render(createElement(ConversationList, { title: t('分享给我的'), items: [], testId: 'shared-conversations', onOpen: () => {} })),
-    消息区只读: render(createElement(AssistantMessages, { messages, busy: false, readOnlyOwner: 'boss@acme.test', conversationId: null, onPickChoice: () => {} })),
+    消息区只读: render(createElement(AssistantMessages, { messages, busy: false, readOnlyOwner: 'boss@acme.test', conversationId: 'c1', onPickChoice: () => {} })),
     消息区可续写: render(createElement(AssistantMessages, { messages, busy: true, readOnlyOwner: null, conversationId: 'c1', onFollowUp: () => {}, onPickChoice: () => {} })),
     计划卡通过复用: plan(card({
       mode: 'reuse_result', resultHref: '/analytics/definitions/metric/revenue_30d',
@@ -107,6 +108,14 @@ describe('助手面板的界面文字按界面语言翻译（ADR-0060）', () =>
     // 带数量的句子走 ICU 复数（单数不出 "1 rows" / "last 1 days"）
     expect(en.消息区只读).toContain('3 rows, columns: ');
     expect(en.计划卡通过复用).toContain('; window: last 30 days');
+    // 「这次回答不对」反馈（#1506）：可续写时有入口与「重新反馈」，只读没有入口、只有已反馈状态
+    expect(en.消息区可续写).toContain('This answer is wrong');
+    expect(en.消息区可续写).toContain('Flagged: Wrong definition');
+    expect(en.消息区可续写).toContain('Give feedback again');
+    expect(en.消息区只读).not.toContain('This answer is wrong');
+    expect(en.消息区只读).not.toContain('Give feedback again');
+    expect(en.消息区只读).toContain('Flagged: Wrong definition');
+    expect(en.消息区只读).toContain('Note: picked the wrong window');
     const t = makeT('en', enClient);
     expect(t('{rows} 行，列：{columns}', { rows: 1, columns: 'n' })).toBe('1 row, columns: n');
     expect(t('；窗口：近 {days} 天', { days: 1 })).toBe('; window: last day');
@@ -146,6 +155,14 @@ describe('助手面板的界面文字按界面语言翻译（ADR-0060）', () =>
     expect(zh.消息区可续写).toContain('用过的工具：catalog_search、validate_plan');
     expect(zh.消息区可续写).toContain('把『revenue』默认指向 〈Revenue (paid)〉？');
     expect(zh.消息区可续写).toContain('把『revenue』记为 〈Revenue (paid)〉 的别名？');
+    // 「这次回答不对」反馈（#1506）：可续写有入口（含已反馈消息的「重新反馈」与备注），只读只有已反馈状态
+    expect(zh.消息区可续写).toContain('这次回答不对');
+    expect(zh.消息区可续写).toContain('已反馈：口径不对');
+    expect(zh.消息区可续写).toContain('备注：picked the wrong window');
+    expect(zh.消息区可续写).toContain('重新反馈');
+    expect(zh.消息区只读).not.toContain('这次回答不对');
+    expect(zh.消息区只读).not.toContain('重新反馈');
+    expect(zh.消息区只读).toContain('已反馈：口径不对');
     // 计划卡：标题、块标题、说明行与下一步入口
     expect(zh.计划卡通过复用).toContain('计划已通过校验');
     expect(zh.计划卡通过复用).toContain('查看已有结果');
