@@ -66,8 +66,14 @@ if (ARGS.includes('--conversation')) {
     console.log('--write-baseline 和 --compare-baseline 不能同时用');
     process.exit(1);
   }
+  const casesArg = ARGS.find(a => a.startsWith('--cases='))?.slice('--cases='.length) ?? '';
+  // 只跑部分题时没法写基线、也没法和整份基线比（缺的题会被当成退步）
+  if (casesArg && (writeBaselineArg || compareBaselineArg)) {
+    console.log('--cases 不能和 --write-baseline / --compare-baseline 同时用');
+    process.exit(1);
+  }
   const { runConversationEval } = await import('./eval-requirements/conversation');
-  const summaries = await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '');
+  const summaries = await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '', casesArg);
   if (writeBaselineArg || compareBaselineArg) {
     // 评测被跳过（缺模型配置或没有模型名）时既没有基线可写、也没法和基线比
     if (!summaries) {
