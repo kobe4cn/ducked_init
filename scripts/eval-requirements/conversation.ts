@@ -340,7 +340,7 @@ export interface ModelSummary {
 
 /** --conversation 的驱动：建租户灌目录 → 每个模型每道题跑 RUNS_PER_MODEL 次 → 按模型打印「过了 x / N」与 pass^3、四项计数，
  *  结果文件按模型分组（out/ 已在 .gitignore），返回按模型汇总（跳过时返回 null，#1452 验收标准 2）。结束时关掉连接池 */
-export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[] | null> {
+export async function runConversationEval(modelsArg = '', casesArg = ''): Promise<ModelSummary[] | null> {
   const startedAt = new Date();
   const started = Date.now();
   try {
@@ -354,13 +354,18 @@ export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[
       console.log(`\n对话评测：跳过（${configured ? '没有可用模型名' : '缺少环境变量 LLM_BASE_URL、LLM_MODEL、LLM_API_KEY'}），评测租户已就绪`);
       return null;
     }
-    console.log(`\n对话评测：模型 ${models.join('、')}，${CONVERSATION_CASES.length} 题 × 每模型 ${RUNS_PER_MODEL} 次`);
+    // --cases=a,b 只跑这几题（控制模型费用：验证单个修复时只跑受影响的题；不能和基线参数同用，见 eval-requirements.ts）
+    const wanted = casesArg.split(',').map(c => c.trim()).filter(Boolean);
+    const unknown = wanted.filter(id => !CONVERSATION_CASES.some(c => c.id === id));
+    if (unknown.length) throw new Error(`没有这些对话题：${unknown.join('、')}`);
+    const picked = wanted.length ? CONVERSATION_CASES.filter(c => wanted.includes(c.id)) : CONVERSATION_CASES;
+    console.log(`\n对话评测：模型 ${models.join('、')}，${picked.length} 题 × 每模型 ${RUNS_PER_MODEL} 次`);
     const summaries: ModelSummary[] = [];
     for (const model of models) {
       // assistant 用途走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
       process.env.LLM_REASONING_MODEL = model;
       const byCase = new Map<string, ConversationRun[]>();
-      for (const c of CONVERSATION_CASES) {
+      for (const c of picked) {
         const runs: ConversationRun[] = [];
         for (let i = 1; i <= RUNS_PER_MODEL; i++) {
           const r = await runConversationCase(c, analyst);
@@ -369,7 +374,7 @@ export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[
         }
         byCase.set(c.id, runs);
       }
-      const cases = CONVERSATION_CASES.map(c => {
+      const cases = picked.map(c => {
         const runs = byCase.get(c.id) ?? [];
         const passes = countPassed(runs, c);
         const pass3 = runs.length > 0 && passes === runs.length;
@@ -377,7 +382,7 @@ export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[
         for (const line of failureLines(runs, c)) console.log(`[${model}] ${c.id} ${line}`);
         return { id: c.id, passes, pass3, runs };
       });
-      const counts = sumSignals(CONVERSATION_CASES.map(c => countSignals(byCase.get(c.id) ?? [], c)));
+      const counts = sumSignals(picked.map(c => countSignals(byCase.get(c.id) ?? [], c)));
       console.log(`[${model}] 四项计数：多余追问 ${counts.overClarify}，漏追问 ${counts.underClarify}，没出计划卡 ${counts.noPlan}，退回 ${counts.retried}`);
       summaries.push({ model, cases, counts });
     }

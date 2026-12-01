@@ -309,16 +309,15 @@ stage /tmp/gate-test.log $testcmd || exit 1
 const GATE_EVAL_SCRIPT = String.raw`
 # 沙箱容器没有 pnpm 命令（hooks 装依赖用的是 npx -y pnpm@x），corepack 能按 package.json 的 packageManager 跑同一版
 pnpm() { COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm "$@"; }
-if [ ! -f scripts/eval-requirements/baseline/qwen4-max.json ] || [ ! -f scripts/eval-requirements/baseline/qwen-plus.json ]; then
+if [ ! -f scripts/eval-requirements/baseline/qwen4-max.json ]; then
   echo "GATE_EVAL: 还没有基线（等 #1445），跳过评测"
   exit 0
 fi
-# 计划模式评测不连库、只在崩溃时退出码非 0，只拿它当报告
-pnpm eval:requirements > /tmp/gate-eval-plan.log 2>&1 || { echo "GATE_EVAL: 计划模式评测崩溃"; tail -20 /tmp/gate-eval-plan.log; exit 1; }
-# 对话评测按 --models 对 qwen4-max、qwen-plus 各跑一遍再和基线比，退步 / 多余追问增量以退出码给出
+# 控制模型费用（2026-12-01）：门槛只跑卡合并的那一项——qwen4-max 对话评测与基线比。
+# 只当报告看的单次计划模式评测和 qwen-plus 对话评测不在门槛里跑，需要时由人按需跑（见 docs/agents/sandcastle.md）
 code=0
-pnpm eval:requirements --conversation --compare-baseline --models=qwen4-max,qwen-plus > /tmp/gate-eval-conv.log 2>&1 || code=$?
-grep -E '^(qwen4-max|qwen-plus)：|没有基线|跳过' /tmp/gate-eval-conv.log | sed 's/^/GATE_EVAL: /'
+pnpm eval:requirements --conversation --compare-baseline --models=qwen4-max > /tmp/gate-eval-conv.log 2>&1 || code=$?
+grep -E '^qwen4-max：|没有基线|跳过' /tmp/gate-eval-conv.log | sed 's/^/GATE_EVAL: /'
 exit $code
 `;
 
