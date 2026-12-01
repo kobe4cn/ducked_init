@@ -188,4 +188,19 @@ describe('计划卡视图 planCardView', () => {
     expect(JSON.stringify(card.excluded)).not.toContain('metric:missing');
     expect(planCardView(RETRIEVAL_CATALOG, planOf())).not.toHaveProperty('excluded');
   });
+
+  it('draft_query 计划带着非空 questions、selected 都有效时卡片 status 收成 needs_clarification（#1501：读时的重算不带歧义信息，靠存下的问题保持追问）', () => {
+    const e = RETRIEVAL_CATALOG.entries.find(x => x.id === 'metric:revenue_30d')!;
+    if (e.kind !== 'metric') throw new Error('metric:revenue_30d 不在目录里');
+    const card = planCardView(RETRIEVAL_CATALOG, {
+      schemaVersion: 1, mode: 'draft_query',
+      selected: [{ id: e.id, version: e.version, semanticHash: semanticHash(e) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: [e.id] }],
+      assumptions: [],
+      questions: ['营收按下单时间还是支付时间算？'],
+    });
+    expect(card.status).toBe('needs_clarification');
+    expect(card.questions).toEqual(['营收按下单时间还是支付时间算？']);
+  });
 });
