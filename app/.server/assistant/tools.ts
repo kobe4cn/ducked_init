@@ -86,6 +86,10 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话 */
 export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; memberText?: string }
 
+/** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
+ * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
+const memberTextFor = (ctx?: ToolCtx): string | undefined => (ctx?.plan ? ctx.memberText : undefined);
+
 const TEXT = { type: 'string' };
 /** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
 const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
@@ -417,8 +421,9 @@ export const TOOLS: AssistantTool[] = [
       // 没有计划（外部经 MCP 或本轮和对话里都没有）时不校验，与原来一致
       const plan = ctx?.plan ?? ctx?.priorPlan;
       if (plan) {
-        // 同样带成员原话（#1476）：在对话轮里存草稿时口径判定与 validate_plan 一致
-        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: ctx?.memberText });
+        // 同样带成员原话（#1476）：在对话轮里存草稿时口径判定与 validate_plan 一致；只有本轮校验过的计划配本轮原话，
+        // 沿用对话里旧计划（priorPlan）时本轮原话多半只是「存吧」，不能拿它放过旧计划该追问的口径，按 request 字段判
+        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx) });
         if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues);
       }
       return savedOrRejected(yaml, async () => {
@@ -492,8 +497,8 @@ export const TOOLS: AssistantTool[] = [
       if (!plan) return '未填入：本轮和对话里都没有校验过的分析计划，先检索并用 validate_plan 校验一份 draft_query 计划';
       if (plan.mode !== 'draft_query') return `未填入：计划的 mode 是 ${plan.mode}，只有 draft_query 的计划能填入工作台`;
       // 填入前对当前目录重新校验（ADR-0050）：selected 与 excluded 都当作检索过（planRetrievedIds），拦下来的是依赖变了、看不到所选条目，以及口径不合 / 需追问（#1184）；
-      // 同样带成员原话（#1476）：在对话轮里填工作台时口径判定与 validate_plan 一致
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: ctx?.memberText });
+      // 同样带成员原话（#1476）：在对话轮里填工作台时口径判定与 validate_plan 一致（沿用旧计划时不带，见 memberTextFor）
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx) });
       if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues, 'prefill');
       if ((sql as string).length > MAX_PREFILL_SQL) return `未填入：SQL 超过 ${MAX_PREFILL_SQL} 字，工作台的链接放不下，请精简后重试`;
       // 只按工作台白名单检查、不执行（ADR-0043）；挂载出错时抛 WorkbenchError，由助手循环转成工具错误
