@@ -451,14 +451,13 @@ export function validatePlan(input: unknown, ctx: {
     clarifyNeeded = true;
     raise('needs_clarification');
   }
-  for (const g of ctx.ambiguity?.groups ?? []) {
-    const id = waivedFieldPick(g);
-    if (id === undefined) continue;
-    assumptions.push({ text: `按 ${expand(ctx.catalog, id)?.name ?? id} 理解『${g.term}』`, confirmed: false });
-  }
-  for (const { term, entryId } of ctx.ambiguity?.defaults ?? []) {
-    if (!picked.has(entryId)) continue;
-    assumptions.push({ text: `按默认口径 ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
+  // 先补字段组豁免的假设，再补按默认口径作答的假设；两种共用一个句式，只差「默认口径」几个字
+  const assumed = [
+    ...(ctx.ambiguity?.groups ?? []).flatMap(g => { const entryId = waivedFieldPick(g); return entryId === undefined ? [] : [{ term: g.term, entryId, isDefault: false }]; }),
+    ...(ctx.ambiguity?.defaults ?? []).filter(d => picked.has(d.entryId)).map(d => ({ ...d, isDefault: true })),
+  ];
+  for (const { term, entryId, isDefault } of assumed) {
+    assumptions.push({ text: `按${isDefault ? '默认口径' : ''} ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
   }
 
   // 可加性检查（ADR-0050）：比率、去重计数、最新 / 最早值不能在分组上直接求和或平均——沿 inputs 追到 selected 条目
