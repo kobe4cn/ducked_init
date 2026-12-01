@@ -3,13 +3,15 @@
 // 校验工具（定义、映射）把问题转成给模型的文本；validate_plan 校验分析计划（ADR-0050）：只认本轮 catalog_search / catalog_expand 检索到的条目，
 // search / expand 的输出给每个条目带按角色裁剪的目录上算出的语义哈希；
 // 分层总览（#854）：catalog_overview 只给第一层分组（查看者没有 group:sources 汇总行），catalog_expand 认 group: 分组标识，组内条目记进本轮检索；
-// validate_plan 发给模型的参数 Schema 是剥掉条件关键字的 PLAN_SCHEMA、说明附最小示例，结构错误仍以逐条问题返回而不是 400（#1178）
+// validate_plan 发给模型的参数 Schema 是剥掉条件关键字的 PLAN_SCHEMA、说明附最小示例，结构错误仍以逐条问题返回而不是 400（#1178）；
+// validate_plan 判歧义以成员原话为准（#1484）：有 memberText 时按原话检索一次目录做 judgeAmbiguity，与最后一次 catalog_search 的判定合并（mergeAmbiguity）
 import { Ajv } from 'ajv';
 import { createHash } from 'node:crypto';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { knowledgeAliases } from '../../app/.server/db/schema';
-import { catalogFor, invokeTool, PLAN_EXAMPLE, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor, VALIDATE_PLAN_DESCRIPTION, type ToolCtx } from '../../app/.server/assistant/tools';
+import { catalogFor, invokeTool, mergeAmbiguity, PLAN_EXAMPLE, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor, VALIDATE_PLAN_DESCRIPTION, type ToolCtx } from '../../app/.server/assistant/tools';
+import type { Ambiguity } from '../../app/.server/catalog/ambiguity';
 import { PLAN_SCHEMA, semanticHash, validatePlan } from '../../app/.server/catalog/plan';
 import { createDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { saveClaim } from '../../app/.server/knowledge/claims';
@@ -265,6 +267,143 @@ describe('AI 助手的工具注册表', () => {
     const yaml = 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 近 30 天营收\n';
     const stale = await invokeTool(analyst, 'save_definition_draft', { kind: 'metric', key: 'revenue_30d_draft', yaml }, {}, { retrieved: new Set(), priorPlan: plan, memberText: '就这样存吧' });
     expect(stale.text).toContain('needs_clarification');
+  });
+
+  it('validate_plan 按成员原话判歧义（#1484 验收标准 1）：本轮没调 catalog_search、原话含「营收」并选了组内条目时 needs_clarification，问题换成候选对比、ctx.choices 是这一组；原话没有歧义词时与不带原话一致', async () => {
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    // 两个营收指标同挂别名「营收」（与 catalog_search 的歧义用例同一套数据）
+    const BY_CREATED = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n';
+    const BY_PAID = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    for (const [key, yaml] of [['revenue_created', BY_CREATED], ['revenue_paid', BY_PAID]] as const) {
+      await createDefinition(author, 'metric', key, yaml);
+      await publishDefinition(reviewer, 'metric', key, 1);
+    }
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:revenue_created', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+      { tenantId: acme, targetId: 'metric:revenue_paid', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+    const catalog = await catalogFor(analyst);
+    const created = catalog.entries.find(e => e.id === 'metric:revenue_created')!;
+    if (created.kind !== 'metric') throw new Error('revenue_created 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const,
+      mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:revenue_created', version: created.version, semanticHash: semanticHash(created) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:revenue_created'] }],
+      assumptions: [],
+      questions: [],
+    };
+    // 本轮没调 catalog_search（retrieved 由 priorPlan 预填的后续轮形态），成员原话含「营收」→ 按原话判出歧义组，选中组内条目必须追问
+    const ctx: ToolCtx = { retrieved: new Set(['metric:revenue_created']), memberText: '近一年营收最高的 100 个人' };
+    const asked = await invokeTool(analyst, 'validate_plan', { plan }, {}, ctx);
+    expect(asked.text).toBe('status: needs_clarification');
+    // 问题是这一组的候选对比（口径对比的追问），choices 给前端可点的候选
+    expect(ctx.plan!.questions.length).toBeGreaterThan(0);
+    expect(ctx.plan!.questions.join('\n')).toContain('营收');
+    expect(ctx.choices).toEqual([{ term: '营收', candidates: ['metric:revenue_created', 'metric:revenue_paid'] }]);
+    // 原话检索到的条目不算本轮检索到：没选过的组内另一个条目进不了候选集合
+    expect(ctx.retrieved.has('metric:revenue_paid')).toBe(false);
+    // 原话没有歧义词：结果与不带原话一致（valid）
+    const plain = await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set(['metric:revenue_created']), memberText: '近 30 天消费者人数' });
+    expect(plain.text).toBe('status: valid');
+  });
+
+  it('validate_plan 按成员原话判歧义（#1484 验收标准 2）：本轮调了 catalog_search 但检索词不含歧义词、原话含「营收」时同样 needs_clarification；两次搜索、最后一次不歧义时也一样', async () => {
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    const BY_CREATED = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n';
+    const BY_PAID = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    for (const [key, yaml] of [['revenue_created', BY_CREATED], ['revenue_paid', BY_PAID]] as const) {
+      await createDefinition(author, 'metric', key, yaml);
+      await publishDefinition(reviewer, 'metric', key, 1);
+    }
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:revenue_created', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+      { tenantId: acme, targetId: 'metric:revenue_paid', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+    const created = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:revenue_created')!;
+    if (created.kind !== 'metric') throw new Error('revenue_created 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const,
+      mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:revenue_created', version: created.version, semanticHash: semanticHash(created) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:revenue_created'] }],
+      assumptions: [],
+      questions: [],
+    };
+    // 检索词不含歧义词（模型绕开了「营收」）：最后一次 catalog_search 判「没有歧义」，原话判出的组照样进校验
+    const ctx: ToolCtx = { retrieved: new Set(['metric:revenue_created']), memberText: '近一年营收最高的 100 个人' };
+    await invokeTool(analyst, 'catalog_search', { query: '最高 100 人 排名' }, {}, ctx);
+    expect(ctx.ambiguity!.ambiguous).toBe(false);
+    const asked = await invokeTool(analyst, 'validate_plan', { plan }, {}, ctx);
+    expect(asked.text).toBe('status: needs_clarification');
+    expect(ctx.choices).toEqual([{ term: '营收', candidates: ['metric:revenue_created', 'metric:revenue_paid'] }]);
+    // revenue-ambiguous 的失败形态：先搜出歧义、再搜一次不歧义的词（最后一次搜索说了算，ctx.ambiguity 被清空）→ 仍 needs_clarification
+    const twice: ToolCtx = { retrieved: new Set(['metric:revenue_created']), memberText: '近一年营收最高的 100 个人' };
+    await invokeTool(analyst, 'catalog_search', { query: '营收' }, {}, twice);
+    expect(twice.ambiguity!.ambiguous).toBe(true);
+    await invokeTool(analyst, 'catalog_search', { query: '消费者' }, {}, twice);
+    expect(twice.ambiguity!.ambiguous).toBe(false);
+    const askedAgain = await invokeTool(analyst, 'validate_plan', { plan }, {}, twice);
+    expect(askedAgain.text).toBe('status: needs_clarification');
+    expect(twice.choices).toEqual([{ term: '营收', candidates: ['metric:revenue_created', 'metric:revenue_paid'] }]);
+  });
+
+  it('validate_plan 按成员原话判歧义（#1484 验收标准 3）：追问后的下一轮成员回答不含歧义词时不重复追问（valid）；不带 memberText 时行为与现在一致', async () => {
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
+    const BY_CREATED = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n';
+    const BY_PAID = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    for (const [key, yaml] of [['revenue_created', BY_CREATED], ['revenue_paid', BY_PAID]] as const) {
+      await createDefinition(author, 'metric', key, yaml);
+      await publishDefinition(reviewer, 'metric', key, 1);
+    }
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:revenue_created', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+      { tenantId: acme, targetId: 'metric:revenue_paid', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+    // 追问后成员选了按支付时间的口径：下一轮回答「按支付时间算」不含歧义词，计划选中组里的一个候选 → valid，不重复追问
+    const paid = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:revenue_paid')!;
+    if (paid.kind !== 'metric') throw new Error('revenue_paid 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const,
+      mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:revenue_paid', version: paid.version, semanticHash: semanticHash(paid) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:revenue_paid'] }],
+      assumptions: [],
+      questions: [],
+    };
+    const answered = await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set(['metric:revenue_paid']), memberText: '按支付时间算' });
+    expect(answered.text).toBe('status: valid');
+    // 不带 memberText（外部调用）：与现在一致，本轮没搜索、没有歧义 → valid
+    const external = await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set(['metric:revenue_paid']) });
+    expect(external.text).toBe('status: valid');
+  });
+
+  it('mergeAmbiguity：同一个词两边都判过时以原话的结果为准（大小写不敏感），检索判定里其余词的组与默认指向追加进来（#1484）', () => {
+    // 原话判「营收」歧义：检索给它的默认指向不算，其余词的默认指向保留
+    const member: Ambiguity = { ambiguous: true, groups: [{ term: '营收', candidates: ['metric:a', 'metric:b'], diffs: [], questions: ['营收按哪个时间算？'] }], defaults: [] };
+    const searched: Ambiguity = { ambiguous: true, groups: [], defaults: [{ term: '营收', entryId: 'metric:a' }, { term: '人数', entryId: 'metric:c' }] };
+    expect(mergeAmbiguity(member, searched)).toEqual({
+      ambiguous: true,
+      groups: [{ term: '营收', candidates: ['metric:a', 'metric:b'], diffs: [], questions: ['营收按哪个时间算？'] }],
+      defaults: [{ term: '人数', entryId: 'metric:c' }],
+    });
+    // 反过来：原话按默认指向处理的词（GMV），检索判了歧义（gmv，大小写不同也算同一个词）也按原话不追问；检索里其余词的组追加
+    const byDefault = mergeAmbiguity(
+      { ambiguous: false, groups: [], defaults: [{ term: 'GMV', entryId: 'metric:a' }] },
+      { ambiguous: true, groups: [{ term: 'gmv', candidates: ['metric:a', 'metric:b'], diffs: [], questions: [] }], defaults: [] },
+    );
+    expect(byDefault.ambiguous).toBe(false);
+    expect(byDefault.groups).toEqual([]);
+    expect(byDefault.defaults).toEqual([{ term: 'GMV', entryId: 'metric:a' }]);
+    // 两边都没有组时不歧义
+    const none: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
+    expect(mergeAmbiguity(none, none)).toEqual({ ambiguous: false, groups: [], defaults: [] });
   });
 
   it('catalog_expand 展开分组：组内条目每行带语义哈希并记进本轮检索，计划只经分组引用它们也通过', async () => {
