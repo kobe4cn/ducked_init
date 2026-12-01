@@ -216,7 +216,7 @@ function mappingTable(yaml: string): unknown {
 /** prefill_workbench 接受的 SQL 上限：工作台路由 ?sql= 超过这个字数会被忽略（app/routes/workbench.tsx 的 MAX_SQL_PARAM 同值，不从路由文件导入） */
 const MAX_PREFILL_SQL = 20_000;
 
-/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：按城市数消费者人数——判定表第 3 行 draft_query 的第一种情形；字段没有 version；fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
+/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：按城市数消费者人数——判定表第 3 行每组一行汇总的情形（数消费者人数并按属性分组）；字段没有 version；fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
 export const PLAN_EXAMPLE: AnalysisPlan = {
   schemaVersion: 1,
   mode: 'draft_query',
@@ -227,22 +227,23 @@ export const PLAN_EXAMPLE: AnalysisPlan = {
   questions: [],
 };
 
-/** 选计划模式的规则（#1227、#1442、#1468，决议 #1435）：validate_plan 说明与能起草定义的角色的助手系统提示共用。
+/** 选计划模式的规则（#1227、#1442、#1468、#1469，决议 #1435）：validate_plan 说明与能起草定义的角色的助手系统提示共用。
  *  判定表从上到下取第一个命中的分支，后面附对照示例（一句需求配一个模式）；口径没说清按默认口径出计划，要不要追问由 validate_plan 告诉模型，不让模型自己拿主意。
- *  复用的定义（#1468）：目录里已发布的指标或标签、或上一轮结果，与需求在度量、窗口、过滤、维度上都完全一致才用 reuse_result；有一项不一致就起草 */
+ *  复用的定义（#1468）：目录里已发布的指标或标签、或上一轮结果，与需求在度量、窗口、过滤、维度上都完全一致才用 reuse_result；有一项不一致就起草。
+ *  按结果形状分（#1469）：每组一行的汇总 draft_query，每消费者一行 draft_definition */
 export const PLAN_MODE_RULE = [
   '怎么选模式：按下面的判定表从上到下，取第一个命中的分支。',
   '口径没说清时按默认口径出计划，把口径写进 assumptions；需要追问时平台会在 validate_plan 的结果里告诉你。',
   '1. 平台做不到的口径：小时粒度这类指标 DSL 和工作台都写不出的，用 unsupported 并写明原因与建议的下一步。',
   '2. 目录里已发布的指标或标签、或上一轮结果，与这次需求在度量、窗口、过滤、维度上都完全一致时，用 reuse_result 选中它；有一项不一致就按下面的分支起草。',
-  '3. draft_query 写工作台 SQL，只留给三种情形：数消费者人数并按属性分组；看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）；指标 DSL 写不出、工作台能查的一次性查询。',
-  `4. 其余能写成指标的需求（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度），即使带「各渠道 / 每个城市」，也仍是消费者粒度的口径，用 draft_definition 起草指标或标签定义，渠道 / 城市这类维度写进指标的 dimensions。`,
+  '3. draft_query 写工作台 SQL，只留给三种情形：结果是按城市、渠道、等级等分组、每组一行的汇总（包括数消费者人数并按属性分组）；看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）；指标 DSL 写不出、工作台能查的一次性查询。',
+  `4. 其余结果是每个消费者一行的需求（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度），城市 / 渠道只是过滤条件或消费者身上的维度，是消费者粒度的口径，用 draft_definition 起草指标或标签定义，维度写进指标的 dimensions。`,
   '5. clarify 只在平台要求时用：validate_plan 返回 needs_clarification 才把计划里的问题逐条向成员追问，不要自己决定要不要追问口径。',
   '对照示例（一句需求配一个模式）：',
   '「本周每分钟的下单笔数」→ unsupported：分钟粒度指标 DSL 和工作台都写不出；',
   '「近 30 天各门店的到店人次」→ reuse_result：目录里已发布的指标在度量、窗口、过滤、维度上都和需求完全一致；',
-  '「近 60 天下过单的会员里，各会员等级分别有多少人」→ draft_query：数消费者人数并按属性分组；',
-  '「近 45 天各会员等级的下单笔数」→ draft_definition：能写成指标，等级写进指标的 dimensions；',
+  '「近 90 天每个城市的退款总额」→ draft_query：每个城市一行的汇总，走工作台 SQL；',
+  '「住在银川的会员每人近 90 天的退款总额」→ draft_definition：每个消费者一行，城市只是过滤条件；',
   '「把近一年两次大促的下单数按周排成一张表」→ draft_query：指标 DSL 写不出的一次性查询；',
   '「这笔统计的源表里有哪些列」→ draft_query：看源表，仅限能看源表的成员。',
 ].join('\n');

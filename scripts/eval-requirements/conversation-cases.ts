@@ -25,7 +25,7 @@ const NEW_CASES: ConversationCase[] = [
   // 而且评测租户的订单映射（test/pipeline/identity-fixtures.ts 的三个 CRM / loyalty 订单映射）没映射 channel，silver 里这一列是空的。
   // 渠道是按业务说明猜的：期望计划里带一条未确认的假设（validate_plan 会把模型填的 confirmed 一律改成 false，#1438）
   { id: 'pl2-draft-def', question: '每个消费者近 180 天在天猫渠道的消费金额', mode: 'draft_definition', status: 'valid', unconfirmedAssumption: true },
-  // AI-PL3：DSL 只能算到统一消费者粒度，按城市汇总走工作台 SQL
+  // AI-PL3：每个城市一行的汇总，按 #1469 走工作台 SQL；与黄金集 paid-revenue-by-city 同为 draft_query
   { id: 'pl3-by-city', question: '近 365 天各城市的实收合计，按城市排序', mode: 'draft_query', status: 'valid' },
   // AI-PL4：「营收」命中几个口径不同的指标，要先追问
   { id: 'pl4-top100', question: '近一年营收最高的 100 个人', mode: 'clarify', status: 'needs_clarification' },

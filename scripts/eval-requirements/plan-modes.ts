@@ -5,8 +5,8 @@
 // 2. 其余 clarify 不为 null（需求有歧义，要先追问）→ clarify；
 // 3. RETRIEVAL_CATALOG 里已有口径完全一致的已发布指标 / 标签能直接回答 → reuse_result（查看者只看 viewerView 里的；
 //    有期望定义的按「去掉 description 后与目录定义深相等」核对，test/eval-requirements-metrics.test.ts 有断言，#1324）；
-// 4. 有 kind（黄金集里有期望的指标或标签定义，目录里没有同口径的现成定义）→ draft_definition；
-// 5. 剩下的逐条标：要查源表、看血缘、按消费者属性分组数人数这类（起草工作台 SQL）→ draft_query；
+// 4. 有 kind 且结果每个消费者一行（期望定义不带 dimensions）→ draft_definition；期望定义带 dimensions、结果每组一行的归规则 5 的 draft_query（#1469，ADR-0050 平台能力检查）；
+// 5. 剩下的逐条标：要查源表、看血缘、按城市 / 渠道每组一行汇总、按消费者属性分组数人数这类（起草工作台 SQL）→ draft_query；
 //    查看者问血缘 / 源表属于权限做不到（目录里看不到），标 unsupported（看血缘只对能看源表的角色走 draft_query）。
 // 纯数据，不读库、不走模型
 import type { PlanMode } from '../../app/.server/catalog/plan';
@@ -42,7 +42,7 @@ export const PLAN_MODE_BY_ID: Record<string, PlanMode> = {
   'revenue-by-paid-time': 'reuse_result', // revenue_paid_30d 直接回答：近 30 天营收（按支付时间；已支付 / 已发货 / 已完成，不含退款）
   'revenue-with-refund': 'reuse_result', // gross_revenue_30d 直接回答：近 30 天营收（按下单时间；含已退款的订单）
   'viewer-paid-revenue': 'reuse_result', // revenue_paid_30d，查看者目录里也有
-  // 4. 有期望定义、目录里没有同口径现成指标的：要 draft_definition
+  // 4. 有期望定义、结果每个消费者一行的：要 draft_definition（期望定义带 dimensions、每组一行的见第 5 组，#1469）
   'add-to-cart-7d': 'draft_definition',
   'avg-completed-order-amount': 'draft_definition',
   'churn-risk': 'draft_definition',
@@ -50,16 +50,16 @@ export const PLAN_MODE_BY_ID: Record<string, PlanMode> = {
   'frequent-buyer': 'draft_definition',
   'item-revenue-30d': 'draft_definition', // 目录里的 item_revenue_30d 不带订单状态过滤，本条期望带（#367 起租户营收口径如此），口径不同不能复用（#1324）
   'order-count-90d': 'draft_definition',
-  'orders-by-channel-30d': 'draft_definition',
-  'paid-revenue-by-city': 'draft_definition',
   'pv-7d-alias': 'draft_definition',
   'refund-rate': 'draft_definition',
   'spend-tier': 'draft_definition',
-  'touch-by-channel-30d': 'draft_definition',
-  // 5. 其余：要查源表 / 血缘 / 属性分组的 draft_query；其中查看者问血缘的是手工标的 unsupported（目录不带血缘、没有源表，权限做不到）
+  // 5. 其余：要查源表 / 血缘 / 每组一行汇总 / 属性分组的 draft_query；其中查看者问血缘的是手工标的 unsupported（目录不带血缘、没有源表，权限做不到）
   'analyst-pos-sales': 'draft_query', // 看 pos_sales 源表，不是指标
   'analyst-source-tables': 'draft_query', // 列商城数据源的源表
+  'orders-by-channel-30d': 'draft_query', // 各下单渠道的订单数：每个渠道一行的汇总，走工作台 SQL（#1469）
+  'paid-revenue-by-city': 'draft_query', // 每个城市一行的已支付实付金额合计：按城市汇总走工作台 SQL（#1469）
   'region-alias': 'draft_query', // 各地区消费者人数：没有现成指标，按属性分组数人数走工作台 SQL
+  'touch-by-channel-30d': 'draft_query', // 各触达渠道的触达次数：每个渠道一行的汇总，走工作台 SQL（#1469）
   'vip-level-alias': 'draft_query', // gold 等级消费者人数：同上
   'viewer-amount-lineage': 'unsupported', // 订单实付金额的血缘（来自哪个源表）：问的是血缘，写 SQL 回答不了；查看者目录不带血缘、没有源表，权限做不到（同 viewer-source-tables）
   'viewer-store-orders': 'draft_query', // 门店成交归属，看 order.store_id
