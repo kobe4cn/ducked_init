@@ -11,7 +11,7 @@ import { readResult } from './pipeline/task-contracts';
 import type { VerifyTableParam } from './pipeline/verify-engine';
 import { requireSource, SourceError } from './source-config';
 import { enqueueSourceTask, ofSource, syncStatus } from './source-sync';
-import { confirmedTables, syncTables } from './sources';
+import { awaitsWatermark, confirmedTables, syncTables } from './sources';
 import type { LakeCoverage } from '../lib/sources';
 
 /** 调度器多久为每个有同步表的数据源核对一次（SOURCE_VERIFY_INTERVAL_HOURS，默认 24 小时） */
@@ -46,7 +46,8 @@ async function verifyParams(tenantId: string, sourceId: string): Promise<VerifyT
     const profiled = tables.find(p => p.table.name === t.tableName);
     const reason = notInLakeReason(
       { inScope: t.inScope, gone: !!t.goneAt, readable: t.readable },
-      profiled && { needsWatermark: !profiled.watermark && profiled.table.watermarkCandidates.length > 0 },
+      // 只有创建时间候选（只追加的表）不算待确认水位线：确认前照常全量比对（#1404）
+      profiled && { needsWatermark: awaitsWatermark(profiled.table, profiled.watermark?.column ?? null) },
       history[t.tableName],
     );
     const param = synced.get(t.tableName);
