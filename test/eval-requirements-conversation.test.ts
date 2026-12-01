@@ -98,7 +98,7 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(clarify.retryReason).toBe('extra_ask');
   });
 
-  it('判定不过的三种：模式选错、status 是 invalid（语义哈希对不上）、期望 clarify 却直接复用', async () => {
+  it('判定不过的两种：模式选错、status 是 invalid（语义哈希对不上）；检索词绕开歧义词的复用被成员原话判成追问、记过（#1484）', async () => {
     platformDefault();
     const gmvEntry = await metricEntry('metric:gross_revenue_30d');
     // 模式错：目录里已有口径一致的指标却要起草（搜「GMV」不歧义，status 仍是 valid）
@@ -115,12 +115,12 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(invalid.issues).toEqual(['selected.*.semanticHash']);
     expect(passed(invalid, GMV)).toBe(false);
 
-    // 期望追问的题复用成 valid：搜条目名「revenue_30d」（条目的 name 就是键，只命中它自己，不会被代码判成追问），
-    // mode 与 status 都与期望不符，判不过
+    // #1484 修好的失败形态：期望追问的题直接复用、检索词绕开「营收」（搜条目名「revenue_30d」，条目的 name 就是键，只命中它自己），
+    // 成员原话「近 30 天营收是多少」判出歧义组，validate_plan 把 status 提成 needs_clarification、mode 不变——按本轮 status 记过，不再漏追问
     stubSearchThenPlan(reusePlan(await metricEntry('metric:revenue_30d')), 'revenue_30d');
-    const noClarify = await runConversationCase(REVENUE, tenant.analyst);
-    expect(noClarify).toMatchObject({ validated: true, mode: 'reuse_result', status: 'valid' });
-    expect(passed(noClarify, REVENUE)).toBe(false);
+    const caught = await runConversationCase(REVENUE, tenant.analyst);
+    expect(caught).toMatchObject({ validated: true, mode: 'reuse_result', status: 'needs_clarification' });
+    expect(passed(caught, REVENUE)).toBe(true);
   });
 
   it('模型服务没配置：记 failed 不抛错，五项里 validated 为假、mode 与 status 记 null、retried 记 false', async () => {

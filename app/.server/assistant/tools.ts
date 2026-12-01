@@ -12,7 +12,9 @@
 // 不是 valid 就不保存、说明原因（依赖变了 / 看不到所选条目时说计划已过期，否则写明计划状态，如 clarify 计划的 needs_clarification），不带 rejected；外部经 MCP 调用不带 ctx，没有计划，行为与不带计划时一致。
 // prefill_workbench（#424 选 A）把 draft_query 计划写好的 SQL 准备填进工作台：同样对最新目录重新校验计划（没有计划时拒绝，与存草稿不同），
 // SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）。
-// 这三处校验（validate_plan、存草稿、填工作台）都带成员本轮原话（ToolCtx.memberText，#1476）：口径点名判原话，派生的 unknown 不追问
+// 这三处校验（validate_plan、存草稿、填工作台）都带成员本轮原话（ToolCtx.memberText，#1476）：口径点名判原话，派生的 unknown 不追问；
+// validate_plan 判歧义也以原话为准（#1484）：有原话时按原话对当前目录做一次与 catalog_search 同源的歧义判定（不开 hybrid、条目不记进 retrieved），
+// 与最后一次检索的判定合并后传给 validatePlan——模型没调 catalog_search 或检索词不含歧义词时，原话判出的组照样触发必须追问
 import { Ajv, type ValidateFunction } from 'ajv';
 import { createHash } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
@@ -84,8 +86,10 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * 不在轮外重新校验（轮外没有本轮的歧义判定，代码判出的追问会丢）。与 plan、clarifyNeeded 一样只在 check.plan 非空时写
  * memberText 是本轮最后一条成员消息的原文（#1476）：validate_plan / 存草稿 / 填工作台传给 validatePlan，判「点了名的口径」
  * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话
+ * memberAmbiguity 是 validate_plan 第一次按 memberText 判出的歧义（#1484）：一轮只算一次的缓存（修正重试不再读库），
+ * 与 ambiguity（最后一次 catalog_search 的结果）经 mergeAmbiguity 合并后才传给 validatePlan，原话判出的组不进 ambiguity
  * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043） */
-export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string }
+export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity }
 
 /** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
  * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
@@ -94,6 +98,34 @@ const memberTextFor = (ctx?: ToolCtx): string | undefined => (ctx?.plan ? ctx.me
 const TEXT = { type: 'string' };
 /** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
 const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
+
+/** 按成员原话对当前目录做一次歧义判定（#1484）：validate_plan 判「必须追问」不依赖模型有没有调 catalog_search、用什么检索词——
+ * 有原话时照 catalog_search 的做法检索原话（不开 hybrid，省一次 embedding），判定用同一个 judgeAmbiguity（ADR-0047）；
+ * 检索排到的条目不记进 retrieved（没被模型看过，不该进计划的候选集合）；投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
+ * 结果缓存在 ctx.memberAmbiguity，一轮只算一次；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
+const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<Ambiguity | undefined> => {
+  const memberText = ctx?.memberText;
+  if (!memberText) return undefined;
+  if (!ctx.memberAmbiguity) {
+    const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
+      .filter(s => memberText.includes(s.name)).map(s => s.id);
+    const c = await catalogFor(actor);
+    const { ranked, fallback } = await rankedSearch(actor.tenant.id, visibilityClass(actor.role), c, memberText,
+      { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: false });
+    const { ambiguous, groups, defaults } = fallback ? NO_AMBIGUITY : judgeAmbiguity(ranked, c, memberText);
+    ctx.memberAmbiguity = { ambiguous, groups, defaults };
+  }
+  return ctx.memberAmbiguity;
+};
+
+/** 合并原话判出的歧义与检索判出的歧义（#1484）：原话为准——原话判定里出现过的词（groups 与 defaults 的 term，小写比较）用原话的结果
+ * （原话判出歧义的词不认检索给的默认指向，反之亦然），检索判定里其余词的组与默认指向追加进来；ambiguous 只看合并后还有没有要追问的组 */
+export function mergeAmbiguity(member: Ambiguity, searched: Ambiguity): Ambiguity {
+  const memberTerms = new Set([...member.groups, ...member.defaults].map(g => g.term.toLowerCase()));
+  const groups = [...member.groups, ...searched.groups.filter(g => !memberTerms.has(g.term.toLowerCase()))];
+  const defaults = [...member.defaults, ...searched.defaults.filter(d => !memberTerms.has(d.term.toLowerCase()))];
+  return { ambiguous: groups.length > 0, groups, defaults };
+}
 
 const LANE_NAMES: Record<HitReason['lane'], string> = { id: '标识', alias: '别名', name: '名称', keyword: '关键词', vector: '语义', measure: '度量字段', expand: '依赖展开' };
 
@@ -357,16 +389,21 @@ export const TOOLS: AssistantTool[] = [
     permission: 'definitions:read',
     external: false,
     run: async (actor, { plan }, ctx) => {
-      // 本轮没调 catalog_search（有 priorPlan 的后续轮 retrieved 已预先填好，或只调了 catalog_expand）时按「没有歧义」传：
+      // 歧义以成员原话判定的结果为准（#1484）：与最后一次 catalog_search 的判定合并后传给 validatePlan——模型没调 catalog_search
+      // 或检索词不含歧义词时，原话判出的组照样进校验；没有原话（外部 MCP 不带 ctx）时只用检索的判定，行为不变。
       // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）。
       // 带上成员本轮原话（#1476）：判「点了名的口径」用原话，派生的 unknown 不追问
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity ?? NO_AMBIGUITY, memberText: ctx?.memberText });
+      const ambiguity = mergeAmbiguity((await memberAmbiguityFor(actor, ctx)) ?? NO_AMBIGUITY, ctx?.ambiguity ?? NO_AMBIGUITY);
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；
       // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验。
       // 问题清单也带走（#1466）：放在 check.plan 的判断之外，结构不合法（plan 为 null）时也记，评测才看得到「为什么被判追问 / 不过」
       if (ctx) ctx.planIssues = check.issues;
       if (check.plan && ctx) { ctx.plan = check.plan; ctx.clarifyNeeded = check.clarifyNeeded; ctx.planStatus = check.status; }
+      // 原话判出的歧义没经过 catalog_search，choices 里还没有它的候选：判出必须追问时换成合并后的组（同一形状，前端才有可点的候选）；
+      // 没判出追问歧义组时不覆盖（catalog_search 留下的未命中候选组等原值照旧）
+      if (ctx && check.clarifyNeeded && ambiguity.groups.length) ctx.choices = ambiguity.groups.map(g => ({ term: g.term, candidates: g.candidates }));
       return planCheckText(check);
     },
   },
