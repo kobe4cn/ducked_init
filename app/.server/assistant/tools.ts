@@ -83,8 +83,9 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * planStatus 是本轮最后一次 validate_plan 给出的 status：用的同样是带本轮 ambiguity 的那次校验（#1451），评测直接判它，
  * 不在轮外重新校验（轮外没有本轮的歧义判定，代码判出的追问会丢）。与 plan、clarifyNeeded 一样只在 check.plan 非空时写
  * memberText 是本轮最后一条成员消息的原文（#1476）：validate_plan / 存草稿 / 填工作台传给 validatePlan，判「点了名的口径」
- * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话 */
-export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; memberText?: string }
+ * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话
+ * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043） */
+export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string }
 
 /** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
  * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
@@ -359,7 +360,9 @@ export const TOOLS: AssistantTool[] = [
       const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity ?? NO_AMBIGUITY, memberText: ctx?.memberText });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；
-      // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验
+      // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验。
+      // 问题清单也带走（#1466）：放在 check.plan 的判断之外，结构不合法（plan 为 null）时也记，评测才看得到「为什么被判追问 / 不过」
+      if (ctx) ctx.planIssues = check.issues;
       if (check.plan && ctx) { ctx.plan = check.plan; ctx.clarifyNeeded = check.clarifyNeeded; ctx.planStatus = check.status; }
       return planCheckText(check);
     },
