@@ -1,6 +1,7 @@
 // scripts/eval-requirements/conversation-cases.ts —— 按整条对话评测的 14 道题与期望（#1439 立骨架，#1452 补齐）：
 // 纯数据，不连库、不走模型。表 1 是新增 8 道——题面把黄金集里引用 fmcg 条目的改写成黄金目录里的同类情形，
-// 原题见 docs/test-plans/acceptance-plan.md 的 AI-PL1–7 与 AI-A2（917 行、940-946 行）；表 2 是旧题 6 道，题面与期望直接取黄金集与
+// 原题见 docs/test-plans/acceptance-plan.md 的 AI-PL1–7 与 AI-A2（各行的对应关系见该文件行尾的 `<!-- case:… -->` 标记，
+// test/eval-requirements-metrics.test.ts 会比对标记与这里的 mode / status 一致）；表 2 是旧题 6 道，题面与期望直接取黄金集与
 // PLAN_MODE_BY_ID。评测租户里 PL1、PL6、PL7 要用的口径声明与 gmv_365d 条目由 conversation.ts 的 seedEvalExtras 灌（决议 #1443 第 4 条）
 import type { PlanMode, PlanStatus } from '../../app/.server/catalog/plan';
 import { GOLDEN_ALL } from './golden';

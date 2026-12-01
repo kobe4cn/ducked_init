@@ -65,6 +65,19 @@ export const PLAN_MODE_BY_ID: Record<string, PlanMode> = {
   'viewer-store-orders': 'draft_query', // 门店成交归属，看 order.store_id
 };
 
+/** 同类需求对照（#1472）：同一类问法的需求期望模式必须一致——对话评测的新题（conversation-cases.ts 的表 1）与黄金集 /
+ *  PLAN_MODE_BY_ID 里问法相近的条目按组对照，期望以这两处为准、验收计划跟着改（docs/test-plans/acceptance-plan.md 行尾的 case 标记）。
+ *  只放 id 字符串，不 import conversation-cases.ts（它已经 import 本文件，会成环）；组内模式不一致时必须写 reason 说明差在哪
+ *  （现在三组都一致，不需要 reason；revenue-yoy 的 YAML 仍是 d 类但期望 clarify，#1477，与同组追问类不算差异） */
+export const SIMILAR_GROUPS: { label: string; ids: string[]; reason?: string }[] = [
+  // 按城市 / 渠道每组一行汇总：DSL 只能算到消费者粒度，都走工作台 SQL（#1469）
+  { label: '按城市汇总', ids: ['pl3-by-city', 'paid-revenue-by-city'] },
+  // 目录里已有口径完全一致的发布定义：都直接复用（第 3 组的 9 条 reuse_result 加对话题的 PL1）
+  { label: '目录复用', ids: ['pl1-reuse', 'aov-per-order', 'days-since-last-order', 'gmv-alias', 'login-count-30d', 'member-revenue-365d', 'paid-order-count-365d', 'revenue-by-paid-time', 'revenue-with-refund', 'viewer-paid-revenue'] },
+  // 「营收」命中几个口径不同的指标且没有默认指向：都要先追问（#1430 规则 (a)，#1477 的 revenue-yoy 同理）
+  { label: '「营收」追问', ids: ['pl4-top100', 'revenue-ambiguous', 'revenue-yoy', 'sales-amount-alias'] },
+];
+
 /** 一条的期望模式；表里漏了这条 id 会直接抛错（test/eval-requirements-metrics.test.ts 保证覆盖全部条目，黄金集加了 YAML 忘了标注在这里暴露） */
 export const expectedMode = (g: GoldenEntry): PlanMode => {
   const mode = PLAN_MODE_BY_ID[g.id];
