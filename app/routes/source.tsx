@@ -518,12 +518,17 @@ function TableMappingDrift({ drift }: { drift: TableView['drift'] }) {
 function Watermark({ table, canWrite, submitting }: { table: TableView; canWrite: boolean; submitting: boolean }) {
   const t = useT();
   if (!table.watermarkCandidates.length) return null;
+  // 候选的类型标签：只追加的表是创建时间（确认后只能发现新增），其余按更新时间 / 自增主键（#1404）
+  const kindOf = (c: TableView['watermarkCandidates'][number]) => {
+    if (c.appendOnly) return t('创建时间');
+    return c.kind === 'updated_at' ? t('更新时间') : t('自增主键');
+  };
   return (
     <ul className="space-y-1 text-xs">
       {table.watermarkCandidates.map(c => (
         <li key={c.column} className="flex items-center gap-2" data-candidate={c.column}>
           <span className="font-mono">{c.column}</span>
-          <span className="text-muted-foreground">{t('{kind}：{reason}', { kind: c.kind === 'updated_at' ? t('更新时间') : t('自增主键'), reason: c.reason })}</span>
+          <span className="text-muted-foreground">{t('{kind}：{reason}', { kind: kindOf(c), reason: c.reason })}</span>
           {table.watermark === c.column ? (
             <Badge variant="secondary">{t('已确认{by}', { by: table.confirmedBy ? t('（{who}）', { who: table.confirmedBy }) : '' })}</Badge>
           ) : canWrite ? (
