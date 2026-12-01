@@ -155,6 +155,8 @@ describe('passed 的规则（#1451，验收标准 2）', () => {
   it('期望不是追问时 status 不要求与期望相等：reuse_result / unsupported 对 GMV（reuse_result / valid）记过；status 为 null 不过', () => {
     expect(passed(run({ status: 'unsupported' }), GMV)).toBe(true);
     expect(passed(run({ status: null }), GMV)).toBe(false);
+    // 期望追问的题直接复用成 valid 判不过（整条对话的这种形态 #1484 后会被原话判成追问，规则本身留在这里覆盖）
+    expect(passed(run(), REVENUE)).toBe(false);
   });
 
   it('附加条件（#1452）：题目要求未确认假设时计划里得有 confirmed 为 false 的 assumption，要求排除时 excluded 里得有那个条目', () => {
