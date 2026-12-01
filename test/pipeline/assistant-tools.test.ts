@@ -246,7 +246,7 @@ describe('AI 助手的工具注册表', () => {
     const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:paid_revenue')!;
     if (entry.kind !== 'metric') throw new Error('paid_revenue 发布后不在目录里');
     const plan = {
-      schemaVersion: 1,
+      schemaVersion: 1 as const,
       mode: 'reuse_result' as const,
       selected: [{ id: 'metric:paid_revenue', version: entry.version, semanticHash: semanticHash(entry) }],
       request: { dimensions: [], unit: 'currency_major' as const },
@@ -261,6 +261,10 @@ describe('AI 助手的工具注册表', () => {
     const withoutText = await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set(['metric:paid_revenue']) });
     expect(withoutText.text).toContain('status: needs_clarification');
     expect(withoutText.text).toContain('request.unit');
+    // 下一轮沿用对话里的旧计划存草稿（priorPlan，本轮没校验）：本轮原话「就这样存吧」不配旧计划，按 request 字段判 → 不保存
+    const yaml = 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 近 30 天营收\n';
+    const stale = await invokeTool(analyst, 'save_definition_draft', { kind: 'metric', key: 'revenue_30d_draft', yaml }, {}, { retrieved: new Set(), priorPlan: plan, memberText: '就这样存吧' });
+    expect(stale.text).toContain('needs_clarification');
   });
 
   it('catalog_expand 展开分组：组内条目每行带语义哈希并记进本轮检索，计划只经分组引用它们也通过', async () => {
