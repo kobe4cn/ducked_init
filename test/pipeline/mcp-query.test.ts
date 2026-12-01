@@ -107,6 +107,8 @@ describe('run_query', () => {
     ['COLUMNS(*) 包在表达式里穿过 CTE 列别名表', `${C}, t(b) AS (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`, ['b']],
     ['COLUMNS(*) 包在表达式里穿过子查询列别名表', `SELECT b FROM (SELECT columns(*)::varchar FROM (${C} SELECT birthday AS x FROM c)) AS y(b)`, ['b']],
     ['递归 CTE 的星号穿过列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday), t(b) AS (SELECT * FROM (SELECT birthday::varchar AS x FROM c) UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t`, ['b']],
+    // #1410：集合运算任一项带裸星号时按位置对不上输出名，整份按敏感处理（::varchar 避开 VARCHAR 与 DATE UNION 的类型问题）
+    ['集合运算右边是裸星号（#1410）', `${C} SELECT 'a' AS v UNION ALL SELECT * FROM (SELECT birthday::varchar FROM c)`, ['v']],
     // #1420：结构体整体展开（s.* / unnest(s) / COLUMNS(s.*)）的输出列是结构体字段名，展开出哪些列静态算不出，整份按敏感处理
     ['结构体整体展开 s.*', `${C} SELECT s.* FROM (SELECT struct_pack(x := birthday) AS s FROM c)`, ['x']],
     ['结构体整体展开 unnest(s)', `${C} SELECT unnest(s) FROM (SELECT struct_pack(x := birthday) AS s FROM c)`, ['x']],

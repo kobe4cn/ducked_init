@@ -374,6 +374,8 @@ describe('AI 解读结果', () => {
     ['COLUMNS(*) 包在表达式里穿过 CTE 列别名表', `${C}, t(b) AS (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
     ['COLUMNS(*) 包在表达式里穿过子查询列别名表', `SELECT b FROM (SELECT columns(*)::varchar FROM (${C} SELECT birthday AS x FROM c)) AS y(b)`],
     ['递归 CTE 的星号穿过列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday), t(b) AS (SELECT * FROM (SELECT birthday::varchar AS x FROM c) UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t`],
+    // #1410：集合运算任一项带裸星号时按位置对不上输出名，整份按敏感处理（::varchar 避开 VARCHAR 与 DATE UNION 的类型问题）
+    ['集合运算右边是裸星号（#1410）', `${C} SELECT 'a' AS v UNION ALL SELECT * FROM (SELECT birthday::varchar FROM c)`],
     // #1420：结构体整体展开（s.* / unnest(s) / COLUMNS(s.*)）的输出列是结构体字段名，展开出哪些列静态算不出，整份按敏感处理
     ['结构体整体展开 s.*', `${C} SELECT s.* FROM (SELECT struct_pack(x := birthday) AS s FROM c)`],
     ['结构体整体展开 unnest(s)', `${C} SELECT unnest(s) FROM (SELECT struct_pack(x := birthday) AS s FROM c)`],
@@ -682,6 +684,19 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     // 嵌套集合运算两边都看：B 的第 i 项没名字时 C 的敏感也能传上来；B 有名字时 w 本身就带着生日、也标敏感
     await just("SELECT 'a' AS v UNION ALL (SELECT 'b' AS w UNION ALL SELECT birthday FROM silver.customer)", ['birthday', 'v', 'w']);
     // 回归：两边都不敏感的集合运算不误剔
+    await just('SELECT a FROM x UNION ALL SELECT b FROM y', []);
+  });
+
+  it('集合运算任一项带星号整份敏感（#1410）', async () => {
+    // 星号展开后右边第 i 项是哪一列静态算不出，按位置对不上：任一项带星号就整份按敏感处理（宁可多剔，维护者拍板）
+    expect(await outputs("SELECT 'a' AS v UNION ALL SELECT * FROM (SELECT birthday FROM silver.customer)")).toContain('*');
+    // 左边带星号的对称写法同样算不出（左边输出名取不到，右边的敏感带不过去）
+    expect(await outputs("SELECT * FROM (SELECT 'a' AS v) UNION ALL SELECT birthday::varchar FROM silver.customer")).toContain('*');
+    // 两边都是 SELECT * 且无敏感列的查询也被整份剔掉（无敏感列的 SELECT * UNION SELECT * 一起挡是接受的代价）
+    expect(await outputs('SELECT * FROM (SELECT 1 AS a) UNION ALL SELECT * FROM (SELECT 2 AS a)')).toContain('*');
+    // 回归：不含星号的集合运算仍按位置精确剔除，不退化成整份敏感
+    expect(await outputs("SELECT name AS n FROM silver.customer UNION ALL SELECT birthday FROM silver.customer")).not.toContain('*');
+    await just("SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM silver.customer", ['v']);
     await just('SELECT a FROM x UNION ALL SELECT b FROM y', []);
   });
 

@@ -144,7 +144,8 @@ const hasStar = (node: unknown): boolean => {
  * 一个输出列只要引用了名字命中 isSensitive 的列、或引用了已在集合里的输出名就算敏感，算到不动点，CTE、FROM 子查询与多层别名链都能追上；
  * 列别名表（CTE 的 aliases、子查询表引用的 column_name_alias）里的查询有一个输出敏感时整张表的名字都算敏感（宁可多剔）；
  * 集合运算（递归 CTE 的 RECURSIVE_CTE_NODE 也算）的输出名取左边，右边第 i 项敏感时把左边第 i 项也算敏感——右边那一项
- * 没起别名、算不出输出名时（SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM …）回到解析树按位置看它的引用（#1403）。
+ * 没起别名、算不出输出名时（SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM …）回到解析树按位置看它的引用（#1403）；
+ * 任一项带裸星号时（含项本身是 SELECT * FROM (…)、递归 CTE 的锚点 / 递归项）星号展开后按位置对不上，整份按敏感（#1410）。
  * 列引用按 column_names 的每一段算（#1393）：结构体字段访问 s.x 的前缀 s 是派生敏感输出时，取字段的输出列也算敏感；
  * t.col 的表别名、表名段照名字规则判，本身命中敏感名或与派生敏感输出同名时会多剔（宁可多剔）。
  * UNPIVOT 把 ON 子句各列转成 VALUE 列里的行（#1393）：ON 引用的列敏感（名字命中、已在集合里，或是 COLUMNS 的星号）时 VALUE 列算敏感；
@@ -184,6 +185,8 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
       selects.push({ items: items.map(({ output, refs }) => ({ output, refs })) });
       for (const it of items) if (it.expand.length) expanders.push(it.expand);
     } else if (o.type === 'SET_OPERATION_NODE' || o.type === 'RECURSIVE_CTE_NODE') {
+      // 任一项带裸星号（hasStar 递归看两边、只看各项自己的 select_list）时按位置对不上输出名，整份按敏感（#1410）
+      if (hasStar(o)) all = true;
       setops.push({ left: o.left, right: o.right });
     } else if (o.type === 'PIVOT' && Array.isArray(o.unpivot_names) && o.unpivot_names.length) {
       // UNPIVOT 的表引用（#1393）：顶层 unpivot_names 是 VALUE 列名；ON 子句的列在 pivots[i].entries 里序列化成字面量（ON x → values:[{value:"x"}]），
