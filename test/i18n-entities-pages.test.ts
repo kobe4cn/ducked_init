@@ -196,7 +196,7 @@ describe('英文界面：自定义实体列表与详情页', () => {
     expect(html).not.toMatch(/[一-鿿]/);
     expect(html).toContain('>Authors</th>');
     // 发布时间：邮箱与时间用英文逗号分隔，日期按英文格式（zh-CN 是 admin@acme.com，2026/11/21 10:30:00）
-    expect(html).toMatch(/admin@acme\.com, \d{1,2}\/\d{2}\/\d{4}, \d{1,2}:\d{2}:\d{2} [AP]M/);
+    expect(html).toMatch(/admin@acme\.com, \d{1,2}\/\d{1,2}\/\d{4}, \d{1,2}:\d{2}:\d{2} [AP]M/);
     expect(html).toContain('>View</a>');
   });
 });
@@ -210,7 +210,7 @@ describe('中文界面：输出与改造前一致', () => {
     expect(detail).toContain('编辑');
     expect(detail).toContain('版本（1）');
     const versions = await (await author.get(`${page}?tab=versions`)).text();
-    expect(versions).toMatch(/admin@acme\.com，\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}/);
+    expect(versions).toMatch(/admin@acme\.com，\d{4}\/\d{1,2}\/\d{1,2} \d{1,2}:\d{2}:\d{2}/);
   });
 });
 
