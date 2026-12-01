@@ -10,7 +10,7 @@ import { sources, tasks } from '../../app/.server/db/schema';
 import { createDispatcher } from '../../app/.server/pipeline/dispatcher';
 import { openSource } from '../../app/.server/pipeline/source-engine';
 import { loadSourceSpec, parseUploadOptions } from '../../app/.server/source-config';
-import { confirmWatermark, getSource, registerSource, SourceError, testSource, updateSource } from '../../app/.server/sources';
+import { confirmKey, confirmWatermark, getSource, registerSource, SourceError, testSource, updateSource } from '../../app/.server/sources';
 import { bronzeSchema } from '../../app/.server/pipeline/sync-engine';
 import { syncSource } from '../../app/.server/source-sync';
 import { tenantPiiSalt } from '../../app/.server/secrets';
@@ -227,6 +227,48 @@ describe('采集表清单、列统计与水位线候选', () => {
     const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
     expect((await getSource(analyst, id)).tables.length).toBe(4);
     await expect(confirmWatermark(analyst, id, 'orders', 'order_id')).rejects.toMatchObject({ init: { status: 403 } });
+  });
+
+  it('只追加的表把创建时间列列为水位线候选，确认前照常全量比对；没有主键的表不列（#1404）', async () => {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const input = await pgSourceInput(READER);
+    await grantOnSource(`
+      CREATE TABLE shop.scan_log (id VARCHAR PRIMARY KEY, store text, created_at TIMESTAMP NOT NULL);
+      INSERT INTO shop.scan_log SELECT 'S' || i, '门店' || (i % 3), TIMESTAMP '2024-06-01' + i * INTERVAL '1 minute' FROM generate_series(1, 20) i;
+      CREATE TABLE shop.scan_nokey (code VARCHAR, created_at TIMESTAMP NOT NULL);
+      INSERT INTO shop.scan_nokey SELECT 'C' || i, TIMESTAMP '2024-06-01' + i * INTERVAL '1 minute' FROM generate_series(1, 10) i;
+      GRANT SELECT ON shop.scan_log, shop.scan_nokey TO ${READER.user};`);
+    const { id } = await registerSource(engineer, input);
+    await selectAllTables(engineer, id);
+    await createDispatcher({ maxWorkers: 2 }).runUntilIdle();
+
+    const source = await getSource(engineer, id);
+    const byName = Object.fromEntries(source.tables.map(t => [t.name, t]));
+    // 有主键、没有更新时间 / 自增主键候选：创建时间列为候选，复用 updated_at 种类并打 appendOnly 标记
+    expect(byName.scan_log.watermarkCandidates).toEqual([{
+      column: 'created_at', kind: 'updated_at', appendOnly: true,
+      reason: expect.stringContaining('只能发现新增，源端修改的行不会同步，适合只追加的表'),
+    }]);
+    expect(byName.scan_log.syncMode).toBe('full_compare');
+    expect(byName.scan_log.syncModeNote).toContain('确认前每小时全量比对一次');
+    // 没有主键、也没有已确认业务主键的表不列创建时间候选
+    expect(byName.scan_nokey.watermarkCandidates).toEqual([]);
+    expect(byName.scan_nokey.syncModeNote).toBe('没有更新时间或自增主键：每小时全量比对一次');
+    // 已有更新时间 / 自增主键候选的表候选不变
+    expect(byName.customers.watermarkCandidates.map(c => [c.column, c.kind])).toEqual([['updated_at', 'updated_at'], ['customer_id', 'increment']]);
+    expect(byName.orders.watermarkCandidates.map(c => [c.column, c.kind])).toEqual([['order_id', 'increment']]);
+
+    await confirmWatermark(engineer, id, 'scan_log', 'created_at');
+    expect((await getSource(engineer, id)).tables.find(t => t.name === 'scan_log'))
+      .toMatchObject({ watermark: 'created_at', syncMode: 'watermark' });
+
+    // 没有主键的表后来确认了业务主键：创建时间候选随之出现，不用重新采集
+    await confirmKey(engineer, id, 'scan_nokey', ['code']);
+    await createDispatcher({ maxWorkers: 2 }).runUntilIdle();
+    const nokey = (await getSource(engineer, id)).tables.find(t => t.name === 'scan_nokey')!;
+    expect(nokey.key).toEqual(['code']);
+    expect(nokey.watermarkCandidates.map(c => [c.column, c.appendOnly])).toEqual([['created_at', true]]);
   });
 });
 
