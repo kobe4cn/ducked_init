@@ -4,6 +4,7 @@
 // 组装，app/.server/assistant/tools.ts；不传 hybrid 就不走 embedding、也不调模型）→ validatePlan（纯函数）。
 // 代码判定（必须追问、口径检查、复用检查）改动时先跑这张表：现在判对的题变红就是改出了回归，判错的行写 it.todo
 // 并注明要修它的票号，修好以后挪进上面的表（test/README.md 的「约定（代码判定回归表）」）。
+// #1471 起行上可带 extraRetrieved（并进检索，不依赖召回排名）与 excludes（断言排除列表里有某条目）。
 // 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），beforeAll 里建一次，validatePlan 是纯函数、各用例共用同一份目录
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Catalog, MetricEntry, TagEntry } from '../app/.server/catalog';
@@ -68,6 +69,17 @@ const unsupportedPlan = (reason: string): AnalysisPlan => ({
   schemaVersion: 1, mode: 'unsupported', selected: [], request: { dimensions: [] }, steps: [], assumptions: [], questions: [], reason,
 });
 
+/** 起草新定义的计划（draft_definition，不选条目）：目录里没有吻合口径、要新建的需求（A2） */
+const draftPlan = (request: Partial<PlanRequest> = {}): AnalysisPlan => ({
+  schemaVersion: 1,
+  mode: 'draft_definition',
+  selected: [],
+  request: { dimensions: [], ...request },
+  steps: [],
+  assumptions: [],
+  questions: [],
+});
+
 /** PL8 用的目录拷贝：把 revenue_365d 的含税声明改成待复核（评测租户里 seedEvalExtras 只给它存了「含税=是」，
  * 没有「待复核」的条目）。待复核读成 unknown、原值在 previous（ADR-0046），语义哈希按改后的条目算 */
 const withTaxReview = (c: Catalog): Catalog => ({
@@ -95,6 +107,10 @@ interface Row {
   paths?: string[];
   /** 期望的 clarifyNeeded，缺省不断言 */
   clarifyNeeded?: boolean;
+  /** 并进本轮检索的条目 id：这张表测的是计划判定，不是召回（A2 的相近标签不依赖召回排名，与 selected 的并法一致） */
+  extraRetrieved?: string[];
+  /** 期望排除列表里有的条目 id（代码补的或模型写的，#1471），给了就断言 */
+  excludes?: string;
 }
 
 /** 正常用例：现在就判对的题（#1465 验收 2）。表驱动跑在下面的 it.each 上 */
@@ -127,17 +143,19 @@ const ROWS: Row[] = [
   // 旧题两道：draft_query 只选组里一个指标，歧义组照样把计划提成追问（status 不看 mode 的期望，看判定的实际结果）
   { id: 'revenue-ambiguous', question: questionOf('revenue-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_30d')), status: 'needs_clarification', clarifyNeeded: true },
   { id: 'active-ambiguous', question: questionOf('active-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:login_count_30d')), status: 'needs_clarification', clarifyNeeded: true },
-];
-
-/** 现在判错的行：先写 it.todo 写明期望与要修它的票号（#1465 验收 2），修好以后挪进上面的 ROWS。
- *  plan 留着完整数据，挪的时候就是照抄 */
-const TODO_ROWS: (Row & { todo: string })[] = [
-  // spend-tier：按消费金额分 3 档的需求复用只有 high 一档的标签，口径不完全吻合要判 invalid（现在复用检查遇到非指标直接跳过）
+  // spend-tier：按消费金额分 3 档的需求复用只有 high / normal 两档的标签，缺 mid、low 不吻合要判 invalid（#1471 起复用比档位）
   {
     id: 'spend-tier', question: goldenQuestion('spend-tier'),
-    plan: c => planOf('reuse_result', entryOf(c, 'tag:high_spender')),
-    status: 'invalid', clarifyNeeded: false,
-    todo: 'spend-tier：reuse_result 选只有 high 一档的 tag:high_spender，期望 invalid（口径不完全吻合），现在判 valid——复用检查不看标签的档位（#1471）',
+    plan: c => planOf('reuse_result', entryOf(c, 'tag:high_spender'), { tiers: ['high', 'mid', 'low'] }),
+    status: 'invalid', paths: ['request.tiers'], clarifyNeeded: false,
+  },
+  // A2：起草 90 天的高消费标签，目录里已有的 high_spender 只有 30 天窗口、口径不吻合，由代码补进排除列表（#1471 验收 2）
+  {
+    id: 'a2-similar-tag', question: questionOf('a2-similar-tag'),
+    plan: () => draftPlan({ windowDays: 90 }),
+    status: 'valid',
+    extraRetrieved: ['tag:high_spender'],
+    excludes: 'tag:high_spender',
   },
 ];
 
@@ -152,8 +170,8 @@ describe('代码判定的回归用例表：按对话题固定计划跑 validateP
     const cat = row.catalog ? row.catalog(catalog) : catalog;
     const plan = row.plan(cat);
     // 固定计划选中的条目并进本轮检索：这张表断言的是计划判定，不是检索召回（gmv_365d 没有 GMV 别名、排不进前 20，
-    // revenue_365d 没挂别名也没有说明），不并的话口径检查会被「不在本次检索结果里」淹没
-    const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id)]);
+    // revenue_365d 没挂别名也没有说明），不并的话口径检查会被「不在本次检索结果里」淹没；extraRetrieved 同理（A2 的相近标签）
+    const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id), ...(row.extraRetrieved ?? [])]);
     const ambiguity = judgeAmbiguity(ranked, catalog, row.question);
     return validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.question });
   };
@@ -166,8 +184,14 @@ describe('代码判定的回归用例表：按对话题固定计划跑 validateP
     for (const path of row.paths ?? []) {
       expect(check.issues.some(i => i.path === path), `${label} 应有问题 ${path}，实际：${JSON.stringify(check.issues)}`).toBe(true);
     }
+    if (row.excludes !== undefined) {
+      const excluded = check.plan?.excluded ?? [];
+      expect(excluded.some(x => x.id === row.excludes), `${label} 的排除列表应含 ${row.excludes}，实际：${JSON.stringify(excluded)}`).toBe(true);
+    }
   });
 
+  /** 现在判错的行：先写 it.todo 写明期望与要修它的票号（#1465 验收 2），修好以后挪进上面的 ROWS；plan 留着完整数据，挪的时候就是照抄 */
+  const TODO_ROWS: (Row & { todo: string })[] = [];
   for (const row of TODO_ROWS) {
     it.todo(row.todo);
   }
