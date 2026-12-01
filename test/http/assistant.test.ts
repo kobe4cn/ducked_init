@@ -7,6 +7,7 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { assistantConversations, llmCalls } from '../../app/.server/db/schema';
+import { NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
 import { memberOf, newTenant } from '../pipeline/fixtures';
 import { fakeLlm, json, platformDefault, platformTier, text, toolCalls } from '../pipeline/llm-fixtures';
 import { loginAs, resetDb, startApp, type Client, type TestApp } from './harness';
@@ -38,7 +39,8 @@ describe('AI 助手', () => {
     fakeLlm(setLlm, n => n === 1 ? toolCalls({ id: 'c1', name: 'catalog_overview', args: {} }) : text('有客户、订单等实体'));
     const res = await ask(viewer, TURN);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ conversationId: expect.any(String), reply: '有客户、订单等实体', toolsUsed: ['catalog_overview'] });
+    // 只调 catalog_overview 看目录不出计划：被兜底退回一次后仍没出，答复带「没出计划卡」的提示（#1467）
+    expect(await res.json()).toEqual({ conversationId: expect.any(String), reply: `有客户、订单等实体\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_overview'] });
   });
 
   it('模型服务返回 400 时提示不支持工具调用而不是 500；没配置 409；问题为空或超长 400', async () => {

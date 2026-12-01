@@ -36,12 +36,16 @@ const PAGE = { path: '/lineage', title: '数据地图' };
 const post = (client: Client, body: unknown) =>
   client.request('/assistant', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
-/** 假模型：每次请求记下收到的请求，先调一次目录工具，再按顺序给出答复 */
+/** 假模型：每次请求记下收到的请求，先调一次目录工具，再按顺序给出答复；只看目录不出计划会被兜底退回一次（#1467），
+ *  退回后的重试（末条是 system 的退回提示）给同一条答复、不推进序号，这轮的答复会带「没出计划卡」的提示 */
 function fakeModel(replies: string[]) {
   let i = 0;
-  return fakeLlm(f => app.setLlmFetch(f), (_n, body) => body.messages.at(-1)!.role === 'user'
-    ? toolCalls({ id: 'c1', name: 'catalog_overview', args: {} })
-    : text(replies[i++])).received;
+  return fakeLlm(f => app.setLlmFetch(f), (_n, body) => {
+    const last = body.messages.at(-1)!.role;
+    if (last === 'user') return toolCalls({ id: 'c1', name: 'catalog_overview', args: {} });
+    if (last === 'tool') return text(replies[i++]);
+    return text(replies[i - 1]);
+  }).received;
 }
 
 async function analystAndPeer() {
@@ -94,16 +98,16 @@ describe('助手对话', () => {
       id, owned: true, sharedWith: [], title: '有哪些机密实体？',
       messages: [
         { role: 'user', content: '有哪些机密实体？' },
-        { role: 'assistant', content: '有客户、订单等实体', toolsUsed: ['catalog_overview'] },
+        { role: 'assistant', content: `有客户、订单等实体\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_overview'] },
         { role: 'user', content: '客户有哪些字段？' },
-        { role: 'assistant', content: '客户有姓名、手机号等字段', toolsUsed: ['catalog_overview'] },
+        { role: 'assistant', content: `客户有姓名、手机号等字段\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_overview'] },
       ],
     });
 
-    // 续写时把保存的历史交给模型，不带工具输出
+    // 续写时把保存的历史交给模型，不带工具输出（只看目录的两轮都被兜底退回过，答复带「没出计划卡」的提示，#1467）
     const requests = fakeModel(['好的']);
     expect((await post(client, { conversationId: id, message: '谢谢', page: PAGE })).status).toBe(200);
-    expect(requests[0].body.messages.filter(m => m.role !== 'system').map(m => m.content)).toEqual(['有哪些机密实体？', '有客户、订单等实体', '客户有哪些字段？', '客户有姓名、手机号等字段', '谢谢']);
+    expect(requests[0].body.messages.filter(m => m.role !== 'system').map(m => m.content)).toEqual(['有哪些机密实体？', `有客户、订单等实体\n${NO_PLAN_SUFFIX}`, '客户有哪些字段？', `客户有姓名、手机号等字段\n${NO_PLAN_SUFFIX}`, '谢谢']);
 
     const admin = await loginAs(app, 'admin@acme.com');
     for (const other of [peer, admin]) {
