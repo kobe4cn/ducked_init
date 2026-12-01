@@ -214,6 +214,23 @@ knownFailing（3 次里过不了 2 次，按 #1436 写进基线、不卡合并�
 
 qwen-plus 其余 3 次都错的：clarify 类（active / aov / revenue / sales-amount / purchase-frequency 给 reuse_result，channel 给 draft_query，dormant、points 给 draft_definition，consumption-amount 2 次 reuse_result）、avg-completed-order-amount 与 item-revenue-30d 给 reuse_result、revenue-yoy 给 draft_definition、viewer-store-orders 给 clarify，member-revenue-365d 2 次 draft_definition，paid-revenue-by-city 1 次计划不合格。qwen4-max 另有 refund-rate 3 次 draft_query。
 
+## 从对话采题
+
+`pnpm eval:collect`（#1505，#1458 拆分 1）从平台自有测试租户的助手对话里抽评测候选题，输出待人工标注的文件 `scripts/eval-requirements/collected/candidates-<日期>.json`（目录已进 `.gitignore`，不提交——里面是成员原话）。解密对话要 `.env` 里与写入时同一把 `PLATFORM_MASTER_KEY`。
+
+- **白名单**（写死在 `scripts/eval-requirements/collect.ts` 的 `ALLOWED_TENANT_SLUGS`）：`fmcglab`、`crmlab-smoke`、`eval-requirements`（对话评测专用租户）。客户租户一律不读（#1458 的隐私决定），要采得另行征得同意、单独开票；白名单不提供命令行参数扩展。租户不在当前库时打印一行跳过。
+- **三类信号**（#1458）：`over_clarify` 多余追问——本轮计划要追问（mode 为 clarify / 带问题 / 带追问候选组），成员下一条却回「按默认」或点选了候选；`no_plan` 没出计划卡——用过 `validate_plan` / `catalog_overview` 却没出计划、也没走起草类工具（只走 `catalog_search` 的知识问答不算，存下来的数据里没有 `searched`，宁可漏几条也不误报）；`assumption_corrected` 假设被纠正——计划带未确认假设，成员下一条不是纯肯定答复。解读轮（原话是 SQL）整轮跳过；一轮命中多类时各出一条；按遮敏后的原话去重（同一题保留最近一次）。
+- **输出字段**：每条候选带 `signal`（信号类别）、`tenant` / `conversationId` / `turn`（来源）、`question`（成员原话，邮箱与手机号已遮成 `[邮箱]` / `[手机号]`）、`plan`（计划卡近似结构：`mode` / `status` / `selected` / `excluded` 的条目 id / `questions` / `assumptions` 的文字与 `confirmed`；没出计划卡的轮次为 null）、`duplicateOf`（与现有对话评测题重复时的题 id）。不含助手回复全文、工具输出与查询结果。
+- **`plan.status` 是近似值**：存进对话的计划不带校验结果（status 只在运行时由 `validate_plan` 给出），采集时按追问迹象近似（needs_clarification / unsupported / null），标注时以人工判断为准。
+
+### 人工标注后转成评测题
+
+1. 逐条过候选：`question` 是不是一道值得进集合的题（原话被遮敏破坏语境的、太依赖当轮目录状态的，不收）；`duplicateOf` 非空的直接丢弃。
+2. 按验收计划与决议标期望：`id`（`<信号或主题>-<短语>`，如 `over-clarify-revenue-top`）、`question`、`mode` / `status`（以人工判断为准，别照抄近似 status）、`unconfirmedAssumption` / `excludes`（要断言未确认假设 / 排除口径时）。沿用对话评测的单题判定格式，需要时加 `coversGroup` / `notAssumes` 等断言。
+3. **agent 先标、人工确认后才算数**（#1458 判题决定）：agent 按候选与当时的验收计划拟一版期望，人逐条确认；有争议的题不进集合，开决策票。
+4. 加进 `scripts/eval-requirements/conversation-cases.ts` 的表 1（新增题数组），`test/eval-requirements-metrics.test.ts` 的模式比对会自动带上。
+5. **留出集**（#1458 留出决定）：每批新题按类别分层抽 30% 作留出，只用来检验、不用于调提示词或判定逻辑；留出集分数在评测输出与本文档里单列，不进 Sandcastle 门槛（门槛只用调优集与人写题）。新题攒满 20 道换一批留出。
+
 ## 起草
 
 2026-11-28（98562cf7）重测，数字取输出里的「总体（调参集）」「总体（验收集）」两行：
