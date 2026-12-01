@@ -261,6 +261,8 @@ export const fitIssues = (request: PlanRequest, e: MetricEntry | TagEntry, catal
  * 把原话带给 validate_plan 与存草稿、填工作台的重新校验（#1476）；不传的只剩计划卡（plan-card.ts 读时重算，拿不到原话）与
  * 外部 MCP 调用，沿用 request 字段判。有原话时点名不看 request 字段：原话点了、request 没填，待复核 / 未知声明照样追问；
  * 原话没点、request 却填了，待复核声明补未确认假设。两处都只改「必须追问」的判定，口径相容性照旧只在 request 字段写了具体值时比较
+ * status 收口（#1501）：valid 且输出计划的 questions 非空一律收成 needs_clarification——计划卡 / 存草稿 / 填工作台的
+ * 不带歧义的重算（拿不到本轮的歧义分组）靠存下的问题保持追问，不再出现「status valid 但带追问问题」的卡片
  */
 export function validatePlan(input: unknown, ctx: {
   catalog: Catalog;
@@ -549,5 +551,9 @@ export function validatePlan(input: unknown, ctx: {
     assumptions: [...plan.assumptions.map(a => a.confirmed ? { ...a, confirmed: false } : a), ...assumptions],
     ...(supplemented.length ? { excluded: [...(plan.excluded ?? []), ...supplemented] } : {}),
   };
+  // 收口（#1501）：计划里带着没答的问题就不算可执行——status 判成 valid 而输出计划的 questions 非空时一律收成
+  // needs_clarification。计划卡读时的重算（plan-card.ts）不传 ambiguity，规则 (a) 看不到歧义组，靠这一条兜住存下来的
+  // 问题；clarifyNeeded 不动（它是「代码判定必须追问」的信号，模型自写的问题不算，#1441 的兜底票靠它区分）
+  if (status === 'valid' && planOut.questions.length > 0) raise('needs_clarification');
   return { status, plan: planOut, issues, clarifyNeeded };
 }

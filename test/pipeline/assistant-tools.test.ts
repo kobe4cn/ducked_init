@@ -151,12 +151,13 @@ describe('AI 助手的工具注册表', () => {
       assumptions: [{ text: '模型写的假设', confirmed: true }],
       questions: ['模型自己写的问题'],
     };
-    // 没有歧义：状态与问题原样，模型填的 confirmed 不再采用（一律未确认）
+    // 没有歧义：模型填的 confirmed 不再采用（一律未确认）、问题原样带回；计划带着模型自己写的问题时
+    // status 收成 needs_clarification（#1501：带着没答的问题就不是可执行的）
     const noAsk = await invokeTool(author, 'validate_plan', { plan }, {}, {
       retrieved: new Set(['entity:coupon']),
       ambiguity: { ambiguous: false, groups: [], defaults: [] },
     });
-    expect(noAsk.text).toBe('status: valid');
+    expect(noAsk.text).toBe('status: needs_clarification');
 
     // 选中条目落在没有默认指向的歧义组里：needs_clarification，计划的问题换成检索给出的候选对比（计划卡读 plan）
     const ctx: ToolCtx = {
@@ -172,13 +173,13 @@ describe('AI 助手的工具注册表', () => {
     expect(ctx.plan!.questions).toEqual(['优惠券算发放张数还是使用张数？']);
     expect(ctx.plan!.assumptions).toEqual([{ text: '模型写的假设', confirmed: false }]);
 
-    // 同一轮不歧义也不带默认指向时（最后一次搜索说了算）：状态与问题原样
+    // 同一轮不歧义也不带默认指向时（最后一次搜索说了算）：问题原样带回，status 同样收成 needs_clarification（#1501）
     const laterCtx: ToolCtx = {
       retrieved: new Set(['entity:coupon']),
       ambiguity: { ambiguous: false, groups: [], defaults: [] },
     };
     const later = await invokeTool(author, 'validate_plan', { plan }, {}, laterCtx);
-    expect(later.text).toBe('status: valid');
+    expect(later.text).toBe('status: needs_clarification');
     expect(laterCtx.plan!.questions).toEqual(['模型自己写的问题']);
   });
 

@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { buildCatalog, type Catalog, type MetricEntry } from '../app/.server/catalog';
 import type { Ambiguity, AmbiguityGroup } from '../app/.server/catalog/ambiguity';
 import { planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan } from '../app/.server/catalog/plan';
+import { planCardView } from '../app/.server/assistant/plan-card';
 import type { Claim } from '../app/.server/knowledge/catalog';
 import { RETRIEVAL_CATALOG } from '../scripts/eval-requirements/retrieval-catalog';
 
@@ -677,14 +678,14 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
     expect(check(planOf(undefined, { mode: 'clarify', questions: ['模型自己写的问题'] })).clarifyNeeded).toBe(false);
   });
 
-  it('歧义词没被计划用到时不改状态、不改问题，clarifyNeeded 为 false', () => {
+  it('歧义词没被计划用到时不改问题、clarifyNeeded 为 false；计划带着模型自己写的问题时 status 收成 needs_clarification（#1501）', () => {
     const plan = planOf(undefined, { questions: ['模型自己写的问题'] });
     const r = checkAmbiguous(plan, {
       ambiguous: true,
       groups: [revenueGroup({ candidates: ['metric:gross_revenue_30d', 'metric:item_revenue_30d'] })],
       defaults: [],
     });
-    expect(r.status).toBe('valid');
+    expect(r.status).toBe('needs_clarification');
     expect(r.plan!.questions).toEqual(['模型自己写的问题']);
     expect(r.clarifyNeeded).toBe(false);
     expect(r.plan!.assumptions).toEqual([]);
@@ -842,6 +843,76 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       expect(r.status).toBe('needs_clarification');
       expect(r.clarifyNeeded).toBe(true);
       expect(understood(r)).toEqual([]);
+    });
+  });
+
+  describe('#1501 valid 带问题收口：计划带着没答的问题就不是可执行的', () => {
+    /** 租户 A 的形状：两条指标都挂「营收」别名（手拼目录加知识，gmv_365d 不在检索黄金集里）、gmv 的一条声明待复核 */
+    const tenantA = (): Catalog => buildCatalog({
+      definitions: [
+        { kind: 'metric', key: 'revenue_365d', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nfilter:\n  - { field: status, op: in, value: [paid, shipped, completed] }\nwindow: { field: created_at, days: 365 }\n', spaceId: SPACE },
+        { kind: 'metric', key: 'gmv_365d', version: 2, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 365 }\n', spaceId: SPACE },
+      ],
+      knowledge: { byTarget: new Map([
+        ['metric:revenue_365d', { aliases: ['营收'] }],
+        ['metric:gmv_365d', { aliases: ['营收'], claims: [{ type: 'refund_deducted', value: 'unknown', previous: 'no', needsReview: true }] }],
+      ]) },
+    });
+    const ref = (c: Catalog, id: string) => {
+      const e = entryOf(c, id);
+      if (e.kind !== 'metric') throw new Error(`${id} 不是指标`);
+      return { id, version: e.version, semanticHash: semanticHash(e) };
+    };
+    /** draft_query 选 revenue、排除 gmv：PL4 首轮的计划形状 */
+    const pl4Plan = (c: Catalog): AnalysisPlan => ({
+      schemaVersion: 1,
+      mode: 'draft_query',
+      selected: [ref(c, 'metric:revenue_365d')],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['metric:revenue_365d'] }],
+      assumptions: [],
+      questions: [],
+      excluded: [{ id: 'metric:gmv_365d', reason: 'GMV 含退款单，口径不吻合' }],
+    });
+    const run = (plan: AnalysisPlan, c: Catalog, ambiguity?: Ambiguity, memberText?: string) =>
+      validatePlan(plan, {
+        catalog: c,
+        retrieved: new Set([...plan.selected.map(s => s.id), ...(plan.excluded ?? []).map(x => x.id)]),
+        ...(ambiguity && { ambiguity }),
+        ...(memberText && { memberText }),
+      });
+
+    it('① 不传 ambiguity、draft_query 合法计划带着模型自己写的问题时收成 needs_clarification，clarifyNeeded 仍是 false（不是代码判的追问）', () => {
+      const r = run(planOf(undefined, { mode: 'draft_query', questions: ['模型自己写的问题'] }), RETRIEVAL_CATALOG);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(false);
+      expect(r.plan!.questions).toEqual(['模型自己写的问题']); // 存下的问题原样带回，卡片才有内容可问
+      // 同一份计划 questions 为空时照旧 valid
+      const empty = run(planOf(undefined, { mode: 'draft_query' }), RETRIEVAL_CATALOG);
+      expect(empty.status).toBe('valid');
+      expect(empty.clarifyNeeded).toBe(false);
+    });
+
+    it('② 租户 A 的形状（验收 1）：两条指标挂「营收」别名、gmv 的声明待复核，带原话判 needs_clarification；check.plan 再经 planCardView 重算（不带歧义）也是 needs_clarification', () => {
+      const c = tenantA();
+      const plan = pl4Plan(c);
+      // 歧义组照 judgeAmbiguity 的产物手拼：组内有候选（待复核声明读成 unknown，口径声明不同 → claims 维度也进 diffs）
+      const revenueGroup: AmbiguityGroup = {
+        term: '营收',
+        candidates: ['metric:revenue_365d', 'metric:gmv_365d'],
+        diffs: [
+          { dimension: 'timeField', label: '时间字段', values: { 'metric:revenue_365d': 'created_at', 'metric:gmv_365d': 'paid_at' } },
+          { dimension: 'claims', label: '口径声明', values: { 'metric:revenue_365d': '是否扣除退款：是', 'metric:gmv_365d': '是否扣除退款：需复核（原为「否」，依据已变）' } },
+        ],
+        questions: ['营收按 created_at 还是 paid_at 算？', '营收的口径声明是 是 还是 需复核（原为「否」，依据已变）？'],
+      };
+      const r = run(plan, c, { ambiguous: true, groups: [revenueGroup], defaults: [] }, '近一年营收最高的 100 个人');
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.questions).toEqual(revenueGroup.questions); // 问题由检索给出的候选对比换上
+      // 页面读时的重算（plan-card.ts 的路径）：不传 ambiguity / memberText，靠存下的问题保持追问
+      const card = planCardView(c, r.plan!);
+      expect(card.status).toBe('needs_clarification');
     });
   });
 

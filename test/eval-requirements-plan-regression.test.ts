@@ -104,6 +104,22 @@ const withTaxReview = (c: Catalog): Catalog => ({
   }),
 });
 
+/** PL4 复跑用的目录拷贝（#1501，租户 A 的形状）：gmv_365d 已经有一条待复核声明（seedEvalExtras 记在 v1 上、v2 发布后待复核），
+ * 这里不依赖那一种灌法，显式把「扣除退款」标成待复核、并给 gmv_365d 补「营收」别名（评测租户 seedEvalExtras 已挂，
+ * 双保险：别名不在的话「营收」组判不出、行会假装通过） */
+const withGmvReview = (c: Catalog): Catalog => ({
+  ...c,
+  entries: c.entries.map(e => {
+    if (e.kind !== 'metric' || e.id !== 'metric:gmv_365d') return e;
+    const claims: Claim[] = [
+      ...(e.knowledge?.claims ?? []).filter(x => x.type !== 'refund_deducted'),
+      { type: 'refund_deducted', value: 'unknown', previous: 'no', needsReview: true },
+    ];
+    const aliases = [...new Set([...(e.knowledge?.aliases ?? []), '营收'])];
+    return { ...e, knowledge: { ...e.knowledge, claims, aliases } };
+  }),
+});
+
 /** 表的一行：id 是对话评测题的 id（题面从 CONVERSATION_CASES 取，spend-tier 取黄金集），plan(c) 用目录里的条目拼固定计划；
  *  status / paths（issues[].path）/ clarifyNeeded 是 validatePlan 的期望 */
 interface Row {
@@ -145,6 +161,29 @@ const ROWS: Row[] = [
   // 评测租户给 365 天口径挂「营收」别名，#1486），没有默认指向——选中的条目落在歧义组里，代码判定必须追问（规则 a）。
   // 模型在对话评测里三次都选 revenue_365d（#1486），行上照抄它的选择
   { id: 'pl4-top100', question: questionOf('pl4-top100'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_365d')), status: 'needs_clarification', clarifyNeeded: true },
+  // PL4 复跑（#1501，租户 A 的形状）：两条指标都挂「营收」别名、gmv 的一条声明待复核，计划选 revenue、排除 gmv——
+  // 页面接口上出过「status=valid 却带 3 条追问」的组合。带原话判 needs_clarification（规则 a 不看 excluded），
+  // coversGroup 锁住「营收」组确实是选一排余；修复只调 validatePlan 时这一行本来就绿（带 ambiguity 的判定没坏），
+  // 收口坏的是读时重算，由 catalog-plan.test.ts 的 planCardView 一步锁住
+  {
+    id: 'pl4-top100-review',
+    question: questionOf('pl4-top100'),
+    catalog: withGmvReview,
+    plan: c => ({
+      ...planOf('draft_query', entryOf(c, 'metric:revenue_365d')),
+      excluded: [
+        { id: 'metric:gmv_365d', reason: 'GMV 含退款单、按支付时间统计，与问的净营收不符' },
+        { id: 'metric:revenue_30d', reason: '窗口只有 30 天，与问的近一年不符' },
+        { id: 'metric:revenue_paid_30d', reason: '按支付时间统计且窗口只有 30 天，与问的不符' },
+        { id: 'metric:gross_revenue_30d', reason: '含已退款订单，与问的净营收不符' },
+      ],
+    }),
+    status: 'needs_clarification',
+    clarifyNeeded: true,
+    extraRetrieved: ['metric:gmv_365d'],
+    ambiguityTerms: ['营收'],
+    coversGroup: '营收',
+  },
   // PL7：gmv_365d 的「扣除退款=否」记在 v1 上、v2 发布后待复核（读取时按 unknown 处理），点名「不扣退款」就追问（规则 b）
   { id: 'pl7-pending-claim', question: questionOf('pl7-pending-claim'), plan: c => planOf('reuse_result', entryOf(c, 'metric:gmv_365d'), { refundDeducted: 'no' }), status: 'needs_clarification', paths: ['request.refundDeducted'], clarifyNeeded: true },
   // PL8（#1475 正例，id 不在对话题集里、题面写在本行）：拷一份目录把 revenue_365d 的含税声明改成待复核，原话点了
