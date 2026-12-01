@@ -123,6 +123,10 @@ interface Row {
   ambiguityTerms?: string[];
   /** 期望某条未确认假设里含这段文字（#1499 豁免的组补假设），给了就断言 */
   assumes?: string;
+  /** 断言计划对这个说法的歧义组是「选一排余」：组内恰好选中一个、其余都在 excluded（#1499 指标组反例：组一变行会红，不会退化成没排全） */
+  coversGroup?: string;
+  /** 期望没有任何假设含这段文字（#1499 指标组不补「理解『…』」），给了就断言 */
+  notAssumes?: string;
   /** 期望排除列表里有的条目 id（代码补的或模型写的，#1471），给了就断言 */
   excludes?: string;
 }
@@ -199,8 +203,22 @@ const ROWS: Row[] = [
     ambiguityTerms: ['渠道'],
     assumes: '理解『渠道』',
   },
-  // 购买频次（#1499）：order_count_365d / paid_order_count_365d 都挂「购买频次」别名，指标组即使选一个排其余也照旧追问（豁免只给字段组）
-  { id: 'purchase-frequency-alias', question: questionOf('purchase-frequency-alias'), plan: c => planOf('draft_query', entryOf(c, 'metric:order_count_365d')), status: 'needs_clarification', clarifyNeeded: true, ambiguityTerms: ['购买频次'] },
+  // 购买频次（#1499）：order_count_365d / paid_order_count_365d 都挂「购买频次」别名，指标组即使为新建定义（draft_definition）
+  // 选一个、显式排除其余也照旧追问（豁免只给字段组，决议否掉选项 B），不补「理解『购买频次』」的假设
+  {
+    id: 'purchase-frequency-alias',
+    question: questionOf('purchase-frequency-alias'),
+    plan: c => ({
+      ...planOf('draft_definition', entryOf(c, 'metric:order_count_365d')),
+      excluded: [{ id: 'metric:paid_order_count_365d', reason: '口径不吻合，按全部订单数新建定义' }],
+    }),
+    status: 'needs_clarification',
+    clarifyNeeded: true,
+    extraRetrieved: ['metric:paid_order_count_365d'],
+    ambiguityTerms: ['购买频次'],
+    coversGroup: '购买频次',
+    notAssumes: '理解『购买频次』',
+  },
 ];
 
 describe('代码判定的回归用例表：按对话题固定计划跑 validatePlan（#1465）', () => {
@@ -236,6 +254,18 @@ describe('代码判定的回归用例表：按对话题固定计划跑 validateP
       const want = row.assumes;
       const found = (check.plan?.assumptions ?? []).some(a => !a.confirmed && a.text.includes(want));
       expect(found, `${label} 应有含『${want}』的未确认假设，实际：${JSON.stringify(check.plan?.assumptions)}`).toBe(true);
+    }
+    if (row.coversGroup !== undefined) {
+      const g = ambiguity.groups.find(x => x.term === row.coversGroup);
+      const plan = row.plan(row.catalog ? row.catalog(catalog) : catalog);
+      const picked = new Set(plan.selected.map(s => s.id));
+      const excluded = new Set(plan.excluded?.map(x => x.id) ?? []);
+      expect(g?.candidates.filter(c => picked.has(c)).length, `${label} 应恰好选中『${row.coversGroup}』组的一个候选，组：${JSON.stringify(g?.candidates)}`).toBe(1);
+      expect(g!.candidates.every(c => picked.has(c) || excluded.has(c)), `${label} 应排除『${row.coversGroup}』组的其余候选，组：${JSON.stringify(g!.candidates)}`).toBe(true);
+    }
+    if (row.notAssumes !== undefined) {
+      const bad = row.notAssumes;
+      expect((check.plan?.assumptions ?? []).filter(a => a.text.includes(bad)), `${label} 不应有含『${bad}』的假设`).toEqual([]);
     }
     if (row.excludes !== undefined) {
       const excluded = check.plan?.excluded ?? [];
