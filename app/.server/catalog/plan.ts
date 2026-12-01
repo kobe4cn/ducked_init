@@ -28,7 +28,7 @@ import { sha256 } from '../auth';
 import { stableJson } from '../knowledge/basis';
 import { describeSchemaError } from '../pipeline/mapping-spec';
 import { CONSUMER_ENTITY, FILTER_SCHEMA, type MetricSpec } from '../pipeline/dsl/metric-spec';
-import { claimsOf, type Ambiguity } from './ambiguity';
+import { claimsOf, type Ambiguity, type AmbiguityGroup } from './ambiguity';
 import { expand, type Catalog, type CatalogEntry, type MetricEntry, type TagEntry } from './index';
 import { stripEntryStats } from './versions';
 
@@ -431,13 +431,30 @@ export function validatePlan(input: unknown, ctx: {
   // 代码判定的追问与补假设（#1438，决议 #1430）：只看选中条目所在的组。组能进 ambiguity.groups 就说明它的默认指向没生效
   // （judgeAmbiguity 里有默认的组不进 groups、记进 defaults），选中的条目落在里面时计划改成追问：status 提到
   // needs_clarification（有更严重的问题仍取更严重的），问题换成检索给出的候选对比，不用模型自己写的问题；检索里其他
-  // 没用到的歧义词不算。默认指向的组不追问，计划按默认条目作答（selected 里有 defaults 里的条目）时补一条「按默认口径 …」的假设
+  // 没用到的歧义词不算。默认指向的组不追问，计划按默认条目作答（selected 里有 defaults 里的条目）时补一条「按默认口径 …」的假设。
+  // 字段组豁免（#1499，ADR-0047 修订）：组内全是字段、只差粒度、原话没点实体时点名排除用不上，成员已显式排除组内其余
+  // 候选、按选中的字段起草新定义（draft_definition）就不追问，补一条未确认假设；指标组与标签组照旧追问（口径不同的
+  // 同名指标必须先问，#1430 / ADR-0047），豁免条件里不放宽「组内全是字段」以外的类型
   const picked = new Set(plan.selected.map(s => s.id));
-  const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g => g.candidates.some(id => picked.has(id)));
+  const excludedIds = new Set(plan.excluded?.map(x => x.id) ?? []);
+  /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined */
+  const waivedFieldPick = (g: AmbiguityGroup): string | undefined => {
+    if (plan.mode !== 'draft_definition') return undefined;
+    if (!g.candidates.every(id => expand(ctx.catalog, id)?.kind === 'field')) return undefined;
+    const pickedInGroup = g.candidates.filter(id => picked.has(id));
+    if (pickedInGroup.length !== 1) return undefined;
+    return g.candidates.every(id => picked.has(id) || excludedIds.has(id)) ? pickedInGroup[0] : undefined;
+  };
+  const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g => g.candidates.some(id => picked.has(id)) && waivedFieldPick(g) === undefined);
   // mode 是 unsupported 的计划在说明做不到，不再把选中条目落在歧义组里当成要追问（#1475）；clarify 模式照旧
   if (askedGroups.length && plan.mode !== 'unsupported') {
     clarifyNeeded = true;
     raise('needs_clarification');
+  }
+  for (const g of ctx.ambiguity?.groups ?? []) {
+    const id = waivedFieldPick(g);
+    if (id === undefined) continue;
+    assumptions.push({ text: `按 ${expand(ctx.catalog, id)?.name ?? id} 理解『${g.term}』`, confirmed: false });
   }
   for (const { term, entryId } of ctx.ambiguity?.defaults ?? []) {
     if (!picked.has(entryId)) continue;

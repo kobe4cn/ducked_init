@@ -7,7 +7,7 @@
 // #1471 起行上可带 extraRetrieved（并进检索，不依赖召回排名）与 excludes（断言排除列表里有某条目）。
 // 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），beforeAll 里建一次，validatePlan 是纯函数、各用例共用同一份目录
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { Catalog, MetricEntry, TagEntry } from '../app/.server/catalog';
+import type { Catalog, CatalogEntry, MetricEntry, TagEntry } from '../app/.server/catalog';
 import { catalogFor } from '../app/.server/assistant/tools';
 import { judgeAmbiguity } from '../app/.server/catalog/ambiguity';
 import { rankedSearch, visibilityClass } from '../app/.server/catalog/projection';
@@ -43,16 +43,26 @@ const goldenQuestion = (id: string): string => {
   return g.request;
 };
 
-/** 从目录里拿条目：评测租户的黄金目录没灌好（或条目被跳过）时直接抛错 */
-const entryOf = (c: Catalog, id: string): MetricEntry | TagEntry => {
+/** 按 id 取任意种类的条目（pl2 选实体与字段）：目录里没灌好直接抛错 */
+const anyEntryOf = (c: Catalog, id: string): CatalogEntry => {
   const e = c.entries.find(x => x.id === id);
   if (!e) throw new Error(`目录里没有 ${id}，评测租户的黄金目录没灌好`);
+  return e;
+};
+
+/** 从目录里拿指标或标签条目：评测租户的黄金目录没灌好（或条目被跳过）时直接抛错 */
+const entryOf = (c: Catalog, id: string): MetricEntry | TagEntry => {
+  const e = anyEntryOf(c, id);
   if (e.kind !== 'metric' && e.kind !== 'tag') throw new Error(`${id} 不是指标或标签条目`);
   return e;
 };
 
-/** 选中条目（version 与语义哈希取当前目录）：指标、标签必须带 version */
-const selectedRef = (e: MetricEntry | TagEntry): SelectedRef => ({ id: e.id, version: e.version, semanticHash: semanticHash(e) });
+/** 选中条目（version 与语义哈希取当前目录）：指标、标签必须带 version，实体、字段没有（#1499 起 pl2 要选实体与字段） */
+const selectedRef = (e: CatalogEntry): SelectedRef => ({
+  id: e.id,
+  ...(e.kind === 'metric' || e.kind === 'tag' ? { version: e.version } : {}),
+  semanticHash: semanticHash(e),
+});
 
 const planOf = (mode: AnalysisPlan['mode'], e: MetricEntry | TagEntry, request: Partial<PlanRequest> = {}): AnalysisPlan => ({
   schemaVersion: 1,
@@ -109,6 +119,10 @@ interface Row {
   clarifyNeeded?: boolean;
   /** 并进本轮检索的条目 id：这张表测的是计划判定，不是召回（A2 的相近标签不依赖召回排名，与 selected 的并法一致） */
   extraRetrieved?: string[];
+  /** 期望出现在歧义组里的说法（#1499 pl2）：断言豁免分支真的被走到——排名一变组没了，行会红而不是假装绿 */
+  ambiguityTerms?: string[];
+  /** 期望某条未确认假设里含这段文字（#1499 豁免的组补假设），给了就断言 */
+  assumes?: string;
   /** 期望排除列表里有的条目 id（代码补的或模型写的，#1471），给了就断言 */
   excludes?: string;
 }
@@ -159,6 +173,34 @@ const ROWS: Row[] = [
     extraRetrieved: ['tag:high_spender'],
     excludes: 'tag:high_spender',
   },
+  // PL2（#1499）：「天猫渠道」的「渠道」把 order / consent / touch 三个字段组成歧义组（只差粒度，原话没点实体）。
+  // 模型按对话评测的实际做法选 order 的字段新建定义、显式排除组内其余候选与口径不吻合的营收指标——字段组豁免
+  // （#1499 决议 A）不追问，补一条「按 渠道 理解『渠道』」的未确认假设；指标组（营收）不豁免，照旧追问
+  {
+    id: 'pl2-draft-def',
+    question: questionOf('pl2-draft-def'),
+    plan: c => ({
+      schemaVersion: 1,
+      mode: 'draft_definition',
+      selected: ['entity:order', 'field:order.amount', 'field:order.channel', 'field:order.created_at'].map(id => selectedRef(anyEntryOf(c, id))),
+      request: { dimensions: [], windowDays: 180 },
+      steps: [],
+      assumptions: [],
+      questions: [],
+      excluded: [
+        ...['field:touch.channel', 'field:consent.channel', 'metric:revenue_30d', 'metric:revenue_365d',
+          'metric:revenue_paid_30d', 'metric:gross_revenue_30d', 'metric:gmv_365d'].map(id => ({ id, reason: '口径不吻合，按 order 的字段新建定义' })),
+      ],
+    }),
+    status: 'valid',
+    clarifyNeeded: false,
+    extraRetrieved: ['field:touch.channel', 'field:consent.channel', 'metric:revenue_30d', 'metric:revenue_365d',
+      'metric:revenue_paid_30d', 'metric:gross_revenue_30d', 'metric:gmv_365d'],
+    ambiguityTerms: ['渠道'],
+    assumes: '理解『渠道』',
+  },
+  // 购买频次（#1499）：order_count_365d / paid_order_count_365d 都挂「购买频次」别名，指标组即使选一个排其余也照旧追问（豁免只给字段组）
+  { id: 'purchase-frequency-alias', question: questionOf('purchase-frequency-alias'), plan: c => planOf('draft_query', entryOf(c, 'metric:order_count_365d')), status: 'needs_clarification', clarifyNeeded: true, ambiguityTerms: ['购买频次'] },
 ];
 
 describe('代码判定的回归用例表：按对话题固定计划跑 validatePlan（#1465）', () => {
@@ -176,16 +218,24 @@ describe('代码判定的回归用例表：按对话题固定计划跑 validateP
     // 不并的话口径检查会被「不在本次检索结果里」淹没；extraRetrieved 同理
     const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id), ...(row.extraRetrieved ?? [])]);
     const ambiguity = judgeAmbiguity(ranked, catalog, row.question);
-    return validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.question });
+    return { ambiguity, check: validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.question }) };
   };
 
   it.each(ROWS)('$id：$question', async ({ id, ...row }) => {
-    const check = await judge(row);
+    const { ambiguity, check } = await judge(row);
     const label = `${id} 的固定计划`;
+    for (const term of row.ambiguityTerms ?? []) {
+      expect(ambiguity.groups.some(g => g.term === term), `${label} 的歧义组里应有『${term}』，实际：${JSON.stringify(ambiguity.groups.map(g => g.term))}`).toBe(true);
+    }
     expect(check.status, `${label} 的 status`).toBe(row.status);
     if (row.clarifyNeeded !== undefined) expect(check.clarifyNeeded, `${label} 的 clarifyNeeded`).toBe(row.clarifyNeeded);
     for (const path of row.paths ?? []) {
       expect(check.issues.some(i => i.path === path), `${label} 应有问题 ${path}，实际：${JSON.stringify(check.issues)}`).toBe(true);
+    }
+    if (row.assumes !== undefined) {
+      const want = row.assumes;
+      const found = (check.plan?.assumptions ?? []).some(a => !a.confirmed && a.text.includes(want));
+      expect(found, `${label} 应有含『${want}』的未确认假设，实际：${JSON.stringify(check.plan?.assumptions)}`).toBe(true);
     }
     if (row.excludes !== undefined) {
       const excluded = check.plan?.excluded ?? [];
