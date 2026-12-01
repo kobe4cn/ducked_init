@@ -301,15 +301,15 @@ export interface CaseSignals { overClarify: number; underClarify: number; noPlan
 /**
  * 四项计数（纯函数，AC，口径照决议 #1443 第 2 条）：多余追问是期望不追问、实际却是 mode 为 clarify 或 status 判成
  *  needs_clarification（同一轮的两种表现，一次只记 1）；漏追问是期望 needs_clarification 而实际 status 不是；
- *  没出计划卡用 missedPlan 判（#1466）：与助手循环的兜底（loop.ts）同一个函数——本轮检索过新条目又没调 validate_plan、
- *  也没走起草 / 保存 / 填工作台；调了 validate_plan 但计划结构不合法、没检索过的闲聊都不再计入（failed 的也不算——那是评测
- *  环境的问题，不是模型的）；
+ *  没出计划卡用 missedPlan 判（#1466，#1467 补齐路径）：与助手循环的兜底（loop.ts）同一个函数——本轮没拿到结构合格的计划
+ *  （mode 为 null 时 planned 传 false，结构不合法也计入）、又没走起草 / 保存 / 填工作台，并且检索过新条目或看过目录 / 试过校验；
+ *  一个工具都没调的闲聊不计入（failed 的也不算——那是评测环境的问题，不是模型的）；
  *  退回是 retried 为真，#1441 的两种退回都算：没出计划卡被退回的与多余追问被退回的。
  */
 export const countSignals = (runs: ConversationRun[], expected: Pick<ConversationCase, 'mode' | 'status'>): CaseSignals => ({
   overClarify: runs.filter(r => expected.status !== 'needs_clarification' && (r.mode === 'clarify' || r.status === 'needs_clarification')).length,
   underClarify: runs.filter(r => expected.status === 'needs_clarification' && r.status !== 'needs_clarification').length,
-  noPlan: runs.filter(r => !r.failed && missedPlan(r)).length,
+  noPlan: runs.filter(r => !r.failed && missedPlan({ ...r, planned: r.mode !== null })).length,
   retried: runs.filter(r => r.retried).length,
 });
 

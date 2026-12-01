@@ -11,7 +11,9 @@
 // 本轮 prefill_workbench 通过校验的 SQL（ToolCtx.workbenchSql）随答复返回；本轮最后一次 catalog_search 判为歧义的追问候选（ToolCtx.choices，⑥-3）也随答复返回；
 // 返回给前端的只有文字答复、用过的工具名、本轮的计划、这份 SQL 与歧义候选，不回传工具原文；
 // 工具调用次数到 maxToolCalls()（默认 MAX_TOOL_CALLS，可用 ASSISTANT_MAX_TOOL_CALLS 调）时不带工具再请求一次，让模型总结本轮进展与下一步（#1180，失败时退回 LIMIT_REPLY）；本轮已有 valid 计划后 prefill_workbench 最多免计 2 次；
-// 本该出计划卡却没出（检索过、没调 validate_plan）或多问了一轮（validate_plan 判定不必追问）时退回去重来一次（#1441，决议 #1431），退回提示不进对话历史、不算工具次数；仍没出计划卡时答复末尾加提示并打 assistant_no_plan 日志；
+// 本该出计划卡却没出（#1467：没拿到结构合格的计划，且检索过 / 只看了目录 / 试过校验）或多问了一轮（validate_plan 判定不必追问）时退回去重来一次（#1441，决议 #1431），
+// 退回提示不进对话历史、不算工具次数；仍没出计划卡时答复末尾加提示并打 assistant_no_plan 日志（reason: retried）；撞上限的总结出口没出计划卡时同样加提示（reason: limit）、
+// 一个工具都没调的闲聊不退回不加提示只打日志（reason: chat）；
 // 一轮正常结束时打一行 assistant_turn 结构化日志（#1442），带选模式提示词的版本号 planPromptVersion，只有结果字段、不记对话内容；
 // 中途模型出错且本轮已调用过工具时返回 ERROR_REPLY 与本轮进展，第一次请求就出错仍 422（#1209）；
 // 一轮开始时解析一次 reasoning 档位的路由（#531），整轮每次请求都用同一套端点与模型（chatToolsWith）、在 platform.llm_calls 记一条 assistant（route=reasoning），不存提示词与答复原文
@@ -261,7 +263,8 @@ async function callTool(actor: CurrentMember, name: string, args: string, ctx: T
  * 请求出任何错（含既没有文本也没有工具调用）都退回 LIMIT_REPLY，不转 422：本轮的 plan / workbenchSql 要照常带回。
  * 客户端已中止（signal）时不再请求总结，抛 400 的 AssistantError（#1248）
  */
-async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMessage[], toolsUsed: string[], ctx: ToolCtx, signal?: AbortSignal) {
+async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMessage[], toolsUsed: string[], ctx: ToolCtx, signal: AbortSignal | undefined,
+  noPlan: boolean, retried: boolean) {
   messages.push({ role: 'system', content: LIMIT_PROMPT });
   let reply = LIMIT_REPLY;
   try {
@@ -270,6 +273,11 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
   } catch (e) {
     if (e instanceof LlmError && e.aborted) throw new AssistantError(ABORTED, 400);
     /* 退回 LIMIT_REPLY */
+  }
+  // 撞上限且没出计划卡（#1467）：总结（或 LIMIT_REPLY）末尾加固定提示，并打 reason: 'limit' 的 assistant_no_plan 日志
+  if (noPlan) {
+    console.info(JSON.stringify({ event: 'assistant_no_plan', tenantId, retried, toolsUsed, reason: 'limit' }));
+    reply = `${reply}\n${NO_PLAN_SUFFIX}`;
   }
   return { reply, toolsUsed, ...extras(ctx) };
 }
@@ -285,9 +293,11 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  * 一轮开始时解析一次 reasoning 档位的路由（#531）：整轮所有请求用同一个模型，中途改配置不影响本轮（tool_call 历史对模型敏感）。
  * signal 是这一轮的外部中止（#1248，路由传 request.signal）：客户端中止后不再发后续模型请求、不执行后续工具，抛 400 的
  * AssistantError（不返回 ERROR_REPLY），本轮已存下的草稿与审计照常保留
- * 兜底（#1441，决议 #1431）：模型本该出计划卡却只回了文字（本轮检索过、没调 validate_plan、没走起草 / 保存 / 填工作台），
- * 或选了 clarify 而 validate_plan 判定不必追问（ctx.clarifyNeeded false）时，把退回提示放进本轮 messages 再请求一次（每轮最多 1 次，
- * 不算工具调用次数）；退回后仍没出计划卡时答复末尾加 NO_PLAN_SUFFIX 并打 assistant_no_plan 日志。第二次请求出错沿用 #1209 的分支
+ * 兜底（#1441，决议 #1431）：模型本该出计划卡却只回了文字（missedPlan，#1467 补齐路径：本轮没拿到结构合格的计划、没走起草 / 保存 /
+ * 填工作台，且检索过新条目 / 只看了目录 / 试过校验），或选了 clarify 而 validate_plan 判定不必追问（ctx.clarifyNeeded false）时，
+ * 把退回提示放进本轮 messages 再请求一次（每轮最多 1 次，不算工具调用次数）；没出计划卡的 assistant_no_plan 日志按路径带 reason：
+ * 退回后仍没出（retried）、撞上限的总结出口没出（limit，答复末尾也加 NO_PLAN_SUFFIX）、一个工具都没调的闲聊（chat，不退回、答复不变）。
+ * 第二次请求出错沿用 #1209 的分支
  * 一轮正常结束时打一行 assistant_turn 结构化日志（#1442）：planPromptVersion、租户、本轮工具次数与本轮计划的模式，不记对话内容；抛错的轮次不打
  */
 export async function assistantTurn(
@@ -354,8 +364,9 @@ export async function assistantTurn(
       if (!response.toolCalls.length) {
         // 兜底（#1441，决议 #1431）：本该出计划卡却只回了文字、或多问了一轮，就退回去重来一次；每轮最多 1 次。
         // 退回不计入 toolsUsed（不占工具次数），退回提示只放进本轮的 messages，不进对话历史。
-        // 「该出计划卡却没出」用 missedPlan（#1466）：与评测的 noPlan 计数同一个函数，触发范围不变
-        const noPlan = !retried && missedPlan({ toolsUsed, searched: ctx.retrieved.size > preloaded });
+        // 「该出计划卡却没出」用 missedPlan（#1466，#1467 补齐路径）：与评测的 noPlan 计数同一个函数——
+        // 检索过、看过目录（catalog_overview）、试过校验但结构不合法（planned 为 false）都算
+        const noPlan = !retried && missedPlan({ toolsUsed, searched: ctx.retrieved.size > preloaded, planned: !!ctx.plan });
         const extraAsk = !retried && ctx.plan?.mode === 'clarify' && !ctx.clarifyNeeded;
         if (noPlan || extraAsk) {
           retried = true;
@@ -366,9 +377,11 @@ export async function assistantTurn(
         }
         // 退回过仍没出计划卡：答复末尾加固定提示，并打一条结构化日志（只有结果字段，不记对话内容，ADR-0043）
         if (retried && !ctx.plan) {
-          console.info(JSON.stringify({ event: 'assistant_no_plan', tenantId, retried, toolsUsed }));
+          console.info(JSON.stringify({ event: 'assistant_no_plan', tenantId, retried, toolsUsed, reason: 'retried' }));
           return { reply: `${response.content}\n${NO_PLAN_SUFFIX}`, toolsUsed, ...extras(ctx) };
         }
+        // 一个工具都没调（闲聊，#1467）：不退回、答复不变，只打 reason: 'chat' 的日志——没出计划卡但也不该出
+        if (!toolsUsed.length) console.info(JSON.stringify({ event: 'assistant_no_plan', tenantId, retried, toolsUsed, reason: 'chat' }));
         return { reply: response.content!, toolsUsed, ...extras(ctx) };
       }
       // 一次给出的调用超出剩下的次数时只执行到上限，其余回填「未执行」后请求总结
@@ -382,7 +395,9 @@ export async function assistantTurn(
         const free = c.name === 'prefill_workbench' && planValid && freePrefills < MAX_FREE_PREFILLS;
         if (!free && toolsUsed.length - freePrefills === toolLimit) {
           for (const skipped of response.toolCalls.slice(i)) messages.push({ role: 'tool', tool_call_id: skipped.id, content: wrapToolResult(skipped.name, SKIPPED) });
-          return finishAtLimit(tenantId, route, messages, toolsUsed, ctx, signal);
+          // 撞上限且没出计划卡（#1467）：只能用 !!ctx.plan 判——上限前的 validate_plan 可能已把计划写进 ctx（哪怕 status 不是 valid）
+          return finishAtLimit(tenantId, route, messages, toolsUsed, ctx, signal,
+            missedPlan({ toolsUsed, searched: ctx.retrieved.size > preloaded, planned: !!ctx.plan }), retried);
         }
         if (free) freePrefills++;
         toolsUsed.push(c.name);

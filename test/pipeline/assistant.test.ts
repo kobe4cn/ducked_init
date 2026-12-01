@@ -250,7 +250,8 @@ describe('AI 助手的一轮问答', () => {
 
     const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
     expect(MAX_TOOL_CALLS).toBe(12);
-    expect(turn).toEqual({ reply: SUMMARY, toolsUsed: Array(MAX_TOOL_CALLS).fill('catalog_overview') });
+    // 一直只看目录、没出计划卡：总结末尾带固定提示（#1467）
+    expect(turn).toEqual({ reply: `${SUMMARY}\n${NO_PLAN_SUFFIX}`, toolsUsed: Array(MAX_TOOL_CALLS).fill('catalog_overview') });
     expect(received).toHaveLength(MAX_TOOL_CALLS + 2);
     const last = received.at(-1)!.body;
     expect(last).not.toHaveProperty('tools');
@@ -273,7 +274,7 @@ describe('AI 助手的一轮问答', () => {
       : text(SUMMARY, TEXT_USAGE));
     const batched = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
     expect(batched.toolsUsed).toHaveLength(MAX_TOOL_CALLS);
-    expect(batched.reply).toBe(SUMMARY);
+    expect(batched.reply).toBe(`${SUMMARY}\n${NO_PLAN_SUFFIX}`);
     expect(batch).toHaveLength(2);
     const tools = batch[1].body.messages.filter(m => m.role === 'tool');
     expect(tools.map(m => m.tool_call_id)).toEqual(Array.from({ length: MAX_TOOL_CALLS + 1 }, (_, i) => `b${i}`));
@@ -317,7 +318,7 @@ describe('AI 助手的一轮问答', () => {
       : text(SUMMARY, TEXT_USAGE));
 
     const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
-    expect(turn).toEqual({ reply: SUMMARY, toolsUsed: ['catalog_overview', 'catalog_overview'] });
+    expect(turn).toEqual({ reply: `${SUMMARY}\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_overview', 'catalog_overview'] });
     expect(received).toHaveLength(4);
     expect(received.at(-1)!.body).not.toHaveProperty('tools');
   });
@@ -331,7 +332,8 @@ describe('AI 助手的一轮问答', () => {
       : new Response('boom', { status: 500 }));
 
     const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
-    expect(turn.reply).toBe('本轮工具调用次数用完，已保存目前的进展；回复『继续』可以接着做');
+    // LIMIT_REPLY 同样带没出计划卡的提示（#1467）
+    expect(turn.reply).toBe(`本轮工具调用次数用完，已保存目前的进展；回复『继续』可以接着做\n${NO_PLAN_SUFFIX}`);
     expect(turn.toolsUsed).toHaveLength(MAX_TOOL_CALLS);
     const logged = await calls(acme);
     expect(logged).toHaveLength(MAX_TOOL_CALLS + 2);
@@ -405,9 +407,9 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       expect(received[2].body.messages.at(-2)).toEqual({ role: 'assistant', content: '客户实体有城市等字段' });
       expect(received[2].body.messages.at(-1)).toEqual({ role: 'system', content: NO_PLAN_PROMPT });
       expect(await calls(acme)).toHaveLength(3);
-      // 两条：assistant_no_plan（#1441，本轮结束前）与本轮结束的 assistant_turn（#1442）
+      // 两条：assistant_no_plan（#1441，本轮结束前，reason 标退回后仍没出 #1467）与本轮结束的 assistant_turn（#1442）
       expect(info).toHaveBeenCalledTimes(2);
-      expect(JSON.parse(info.mock.calls[0]![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: true, toolsUsed: ['catalog_search'] });
+      expect(JSON.parse(info.mock.calls[0]![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: true, toolsUsed: ['catalog_search'], reason: 'retried' });
       expect(JSON.parse(info.mock.calls[1]![0] as string)).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 1, planMode: null });
     } finally {
       info.mockRestore();
@@ -439,10 +441,11 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
     }
   });
 
-  it('validate_plan 收到结构不合法的计划：turn 带 planIssues（#1466），plan 为空、不退回', async () => {
+  it('validate_plan 收到结构不合法的计划：也算没出计划卡，退回一次；退回后仍不合法时答复末尾加提示、日志 reason 是 retried，turn 带 planIssues（#1466，#1467）', async () => {
     platformDefault();
     const acme = await newTenant('acme');
     const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
     // 结构不合法：步骤的 inputs 引用步骤自己（成环），校验以 invalid 与逐条问题返回、plan 为 null
     const cyclePlan = {
       schemaVersion: 1 as const, mode: 'reuse_result' as const,
@@ -452,17 +455,85 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
     };
     const { received } = fakeLlm(setLlmFetch, n => {
       if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: 'customer' } }, TOOL_USAGE);
-      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan: cyclePlan } }, TOOL_USAGE);
-      return text('这份计划成环了，我重新整理', TEXT_USAGE);
+      if (n === 2 || n === 4) return toolCalls({ name: 'validate_plan', args: { plan: cyclePlan } }, TOOL_USAGE);
+      return text(n === 3 ? '这份计划成环了，我重新整理' : '还是成环，稍后再试', TEXT_USAGE);
+    });
+    try {
+      const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+      // 问题清单也带走（结构不合法时没有 plan / planStatus，评测靠 issues 看到原因）；没拿到结构合格的计划也算没出计划卡（#1467）
+      expect(turn).toEqual({
+        reply: `还是成环，稍后再试\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search', 'validate_plan', 'validate_plan'],
+        retried: true, retryReason: 'no_plan', searched: true,
+        planIssues: [{ path: 'steps.0.inputs.0', message: 'inputs 不能引用步骤自己（s1），会成环' }],
+      });
+      expect(received).toHaveLength(5);
+      // 第一次只答文字就被退回（重试请求末尾是退回提示），重试交的还是不合法的计划
+      expect(received[3].body.messages.at(-1)).toEqual({ role: 'system', content: NO_PLAN_PROMPT });
+      expect(JSON.parse(info.mock.calls[0]![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: true, toolsUsed: ['catalog_search', 'validate_plan', 'validate_plan'], reason: 'retried' });
+      expect(JSON.parse(info.mock.calls[1]![0] as string)).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 3 });
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('只调了 catalog_overview 看目录、没检索没校验就答文字：也算没出计划卡，退回一次；重试调了 validate_plan 就照常返回（#1467）', async () => {
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const { received } = fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE);
+      if (n === 2) return text('目录里有客户、订单等分组', TEXT_USAGE);
+      if (n === 3) return toolCalls({ name: 'validate_plan', args: { plan: emptyPlan } }, TOOL_USAGE);
+      return text('计划已出', TEXT_USAGE);
     });
 
     const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
-    // 问题清单也带走（结构不合法时没有 plan / planStatus，评测靠 issues 看到原因）；调过 validate_plan 就不算没出计划卡，不退回
-    expect(turn).toEqual({
-      reply: '这份计划成环了，我重新整理', toolsUsed: ['catalog_search', 'validate_plan'], searched: true,
-      planIssues: [{ path: 'steps.0.inputs.0', message: 'inputs 不能引用步骤自己（s1），会成环' }],
-    });
-    expect(received).toHaveLength(3);
+    // catalog_overview 不写本轮候选集合（searched 仍为 false），但看目录本身就该出计划卡（#1467）；重试出了计划就照常结束
+    expect(turn).toEqual({ reply: '计划已出', toolsUsed: ['catalog_overview', 'validate_plan'], plan: emptyPlan, planStatus: 'valid', retried: true, retryReason: 'no_plan' });
+    expect(received).toHaveLength(4);
+    expect(received[2].body.messages.at(-2)).toEqual({ role: 'assistant', content: '目录里有客户、订单等分组' });
+    expect(received[2].body.messages.at(-1)).toEqual({ role: 'system', content: NO_PLAN_PROMPT });
+    expect(await calls(acme)).toHaveLength(4);
+  });
+
+  it('撞工具次数上限（finishAtLimit）且没出计划卡：答复末尾加固定提示并打 reason: limit 的日志，不退回（#1467）', async () => {
+    vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '1');
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const { received } = fakeLlm(setLlmFetch, (_n, body) => body.tools
+      ? toolCalls([{ name: 'catalog_search', args: { query: 'customer' } }, { name: 'catalog_overview', args: {} }], TOOL_USAGE)
+      : text('已查到客户相关分组', TEXT_USAGE));
+    try {
+      const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+      expect(turn).toEqual({ reply: `已查到客户相关分组\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'], searched: true });
+      expect(turn.retried).toBeUndefined();
+      expect(received).toHaveLength(2);
+      expect(received[1].body).not.toHaveProperty('tools');
+      // 撞上限走的是 finishAtLimit 的出口：不退回，但没出计划卡照样加提示、打日志（reason 区分路径）
+      expect(JSON.parse(info.mock.calls[0]![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: false, toolsUsed: ['catalog_search'], reason: 'limit' });
+      expect(JSON.parse(info.mock.calls[1]![0] as string)).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 1 });
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('一个工具都没调（闲聊）：不退回、答复不加提示，只打 reason: chat 的 assistant_no_plan 日志（#1467）', async () => {
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const { received } = fakeLlm(setLlmFetch, () => text('你好，我是数据助手', TEXT_USAGE));
+    try {
+      const turn = await assistantTurn(viewer, [{ role: 'user', content: '你好' }], PAGE);
+      expect(turn).toEqual({ reply: '你好，我是数据助手', toolsUsed: [] });
+      expect(received).toHaveLength(1);
+      expect(JSON.parse(info.mock.calls[0]![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: false, toolsUsed: [], reason: 'chat' });
+      expect(JSON.parse(info.mock.calls[1]![0] as string)).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 0, planMode: null });
+    } finally {
+      info.mockRestore();
+    }
   });
 
   it('三种情况不退回：没检索过的闲聊只请求一次；走了起草流程（validate_definition）的轮次照常结束；工具次数用完的轮次照 #1180 请求总结', async () => {
@@ -490,7 +561,7 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       expect(drafted.retried).toBeUndefined();
       expect(draft.received).toHaveLength(3);
 
-      // 工具次数用完：finishAtLimit 直接返回，不退回
+      // 工具次数用完：finishAtLimit 直接返回，不退回；没出计划卡的答复末尾加提示（#1467）
       vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '1');
       const limited = fakeLlm(setLlmFetch, n => n === 1
         ? toolCalls([
@@ -499,14 +570,18 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
           ], TOOL_USAGE)
         : text('已查到客户相关分组', TEXT_USAGE));
       const limitedTurn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
-      expect(limitedTurn).toEqual({ reply: '已查到客户相关分组', toolsUsed: ['catalog_search'], searched: true });
+      expect(limitedTurn).toEqual({ reply: `已查到客户相关分组\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'], searched: true });
       expect(limitedTurn.retried).toBeUndefined();
       expect(limited.received).toHaveLength(2);
       expect(limited.received[1].body).not.toHaveProperty('tools');
       expect(limited.received[1].body.messages.at(-1)!.content).toContain('本轮工具调用次数已用完');
-      // 三轮都只打本轮结束的 assistant_turn（#1442），没有 assistant_no_plan
-      const events = info.mock.calls.map(([l]) => (JSON.parse(l as string) as { event: string }).event);
-      expect(events).toEqual(['assistant_turn', 'assistant_turn', 'assistant_turn']);
+      // 三轮都不退回；闲聊与撞上限没出计划卡的轮次各先打一条 assistant_no_plan（reason 区分路径，#1467），起草轮次没有
+      const logged = info.mock.calls.map(([l]) => JSON.parse(l as string) as { event: string; reason?: string });
+      expect(logged.map(l => [l.event, l.reason])).toEqual([
+        ['assistant_no_plan', 'chat'], ['assistant_turn', undefined],
+        ['assistant_turn', undefined],
+        ['assistant_no_plan', 'limit'], ['assistant_turn', undefined],
+      ]);
     } finally {
       info.mockRestore();
     }
