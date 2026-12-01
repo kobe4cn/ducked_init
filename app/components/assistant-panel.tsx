@@ -14,6 +14,8 @@
 // 服务端照旧返回 choices，候选按钮、「都不是」与「记为知识提案」卡片只在前端隐藏
 // 「记为知识提案」卡片（KnowledgeAskCard）：点选候选的答复下由服务端确定性生成，确认后生成待复核的提案
 //（歧义点选默认指向、未命中点选别名，文案按 kind 区分）
+// 「这次回答不对」反馈（AssistantFeedback，#1506）：每条助手回复下有入口，本人选原因（可附一句话）提交、
+// 存进这条消息供采题（#1458）；被分享人只读，只看得到已提交的反馈
 // 界面文字按界面语言翻译（ADR-0060）：显示文字走 t()，发给服务端的请求内容（输入的问题、计划卡按钮的固定续写）不翻。
 // 对话列表与消息区抽成 ConversationList / AssistantMessages、面板加 initialOpen：仓库没有 jsdom，静态渲染测试
 //（test/assistant-panel-render.test.ts）点不开内部状态，抽出的纯展示组件与 initialOpen 让典型状态可渲染
@@ -21,6 +23,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useFetcher, useLocation } from 'react-router';
 import { AlertTriangle, History, Send, Sparkles, X } from 'lucide-react';
 import { AssistantMarkdown } from '~/components/assistant-markdown';
+import { AssistantFeedback, type Feedback } from '~/components/assistant-feedback';
 import { KnowledgeAskCard } from '~/components/knowledge-ask-card';
 import { PlanCard } from '~/components/plan-card';
 import { Button } from '~/components/ui/button';
@@ -30,7 +33,7 @@ import { formatDateTime } from '~/lib/format';
 import type { AskCard } from '~/.server/assistant/knowledge-ask';
 import type { PlanCardView } from '~/.server/assistant/plan-card';
 
-export interface Message { role: 'user' | 'assistant'; content: string; toolsUsed?: string[]; query?: { sql: string; rows: number; columns: string[] }; workbenchSql?: string; planCard?: PlanCardView; choices?: { term: string; kind?: 'missing'; candidates: { entryId: string; name: string }[] }[]; askCard?: AskCard }
+export interface Message { role: 'user' | 'assistant'; content: string; toolsUsed?: string[]; query?: { sql: string; rows: number; columns: string[] }; workbenchSql?: string; planCard?: PlanCardView; choices?: { term: string; kind?: 'missing'; candidates: { entryId: string; name: string }[] }[]; askCard?: AskCard; feedback?: Feedback }
 export interface Summary { id: string; title: string; updatedAt: string; owner?: string }
 interface Conversation { id: string; title: string; messages: Message[]; owned: boolean; sharedWith: string[] }
 type Overview = { configured: boolean; toolSupport: boolean | null; canManageProvider: boolean; tools: string[]; mine: Summary[]; shared: Summary[]; conversation?: Conversation } | { error: string };
@@ -292,7 +295,7 @@ export function ConversationList({ title, items, testId, currentId, onOpen }: {
   );
 }
 
-/** 消息区：只读横幅、消息列表（工作台结果解读、计划卡、追问候选与提案卡）与「思考中…」。条目数据原样显示，不翻译 */
+/** 消息区：只读横幅、消息列表（工作台结果解读、计划卡、追问候选、提案卡与「这次回答不对」反馈）与「思考中…」。条目数据原样显示，不翻译 */
 export function AssistantMessages({ messages, busy, readOnlyOwner, conversationId, onFollowUp, onPickChoice }: {
   messages: Message[]; busy: boolean; readOnlyOwner: string | null; conversationId: string | null;
   onFollowUp?: (text: string) => void; onPickChoice: (entryId: string | null) => void;
@@ -339,6 +342,11 @@ export function AssistantMessages({ messages, busy, readOnlyOwner, conversationI
               )}
               {/* 「记为知识提案」卡片（⑥-4）：同样只给本人渲染，被分享人不能替主人提提案 */}
               {!readOnlyOwner && m.askCard && conversationId && <KnowledgeAskCard card={m.askCard} conversationId={conversationId} />}
+              {/* 「这次回答不对」反馈（#1506）：每条助手回复都有入口（工作台解读写进来的也算）；busy 时最后一条正在生成、还没存进对话，不给；
+                  被分享人只读——已提交的反馈照常显示，只是没有提交入口（AssistantFeedback 内部处理） */}
+              {m.role === 'assistant' && conversationId && !(busy && i === messages.length - 1) && (
+                <AssistantFeedback conversationId={conversationId} index={i} feedback={m.feedback} readOnly={!!readOnlyOwner} />
+              )}
             </>
           )}
           {m.toolsUsed && m.toolsUsed.length > 0 && (

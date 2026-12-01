@@ -8,6 +8,7 @@
 // 说法未命中时同一字段存 kind: 'missing' 的候选组（⑥-5，候选是按名称、描述检索最接近的 metric / tag / entity / field 条目）；
 // 点选候选回答时服务端生成的 user 消息带 chosen（词与所选条目 id，ADR-0046），下一张票按它生成知识提案。只有本人能读、续写与分享；
 // 被分享人（同租户成员）只能读。按 id 访问别人没分享给自己的对话一律 404（管理员也一样）。
+// 「这次回答不对」反馈（#1506）随该轮 assistant 消息加密保存（feedback），不进发给模型的历史（historyTurns 不取它）；
 // 成员被移出租户时，其对话与分享经外键级联删除
 import { and, desc, eq } from 'drizzle-orm';
 import type { AnalysisPlan } from '../catalog/plan';
@@ -34,8 +35,17 @@ export class ConversationError extends Error {
 export interface InterpretedQuery { sql: string; rows: number; columns: string[] }
 /** 追问候选组：歧义追问（⑥-3，不带 kind）或说法未命中的候选（⑥-5，kind: 'missing'），只存词与候选条目 id */
 export interface ChoiceGroup { term: string; candidates: string[]; kind?: 'missing' }
+/** 「这次回答不对」的原因（#1506）：依次对应 不该追问 / 没出计划 / 口径不对 / 其他 */
+export const FEEDBACK_REASONS = ['needless_clarify', 'no_plan', 'wrong_definition', 'other'] as const;
+export type FeedbackReason = typeof FEEDBACK_REASONS[number];
+/** 「这次回答不对」的反馈（#1506，#1458 拆分 2）：成员对某一条助手回复的标注，存进那条 assistant 消息供采题；note 去首尾空白、最多 200 字 */
+export interface MessageFeedback { reason: FeedbackReason; note?: string; at: string }
+/** note 的上限（route 组装 feedback 时截断用；面板的输入框同样限制 200 字） */
+export const FEEDBACK_NOTE_MAX = 200;
 export interface StoredMessage {
   role: 'user' | 'assistant'; content: string; toolsUsed?: string[]; query?: InterpretedQuery; plan?: AnalysisPlan; workbenchSql?: string;
+  /** 「这次回答不对」的反馈（#1506）：只有本人能提交、可覆盖；旧消息没有这个字段 */
+  feedback?: MessageFeedback;
   /** 那一轮最后一次 catalog_search 判为歧义（⑥-3）或说法未命中（⑥-5）的追问候选：只存词与候选条目 id，读回时按读者自己的目录组装成带名称的视图 */
   choices?: ChoiceGroup[];
   /** 点选候选回答的那条 user 消息带的选择（⑥-3 / ⑥-5，ADR-0046：用户的回答只当数据，content 由服务端按它生成） */
@@ -186,6 +196,27 @@ async function appendMessages(actor: CurrentMember, id: string | null, title: st
       .set({ sealed: await seal(tenantId, { ...body, messages: [...body.messages, ...turn] }), updatedAt: new Date() })
       .where(eq(assistantConversations.id, id));
     return id;
+  });
+}
+
+/**
+ * 把成员对对话 id 里第 index 条 assistant 消息的「这次回答不对」反馈存进那条消息（#1506）：覆盖旧的，随对话加密保存，
+ * 不更新 updatedAt（反馈不算对话内容，列表不因此重排）。每次提交记一条审计 assistant.feedback（只记 index 与 reason，不记 note 原文，
+ * ADR-0043）。整个读改写在 ownConversation 锁住的同一个事务里，与并发续写互斥。不是自己的对话 404；
+ * index 越界或指向 user 消息也 404（与 route 的前置校验同一判据，锁内重查防并发续写改掉下标）
+ */
+export async function setFeedback(actor: CurrentMember, id: string, index: number, feedback: MessageFeedback): Promise<void> {
+  const tenantId = actor.tenant.id;
+  await getDb().transaction(async tx => {
+    const row = await ownConversation(tx, actor, id);
+    const body = await unseal(tenantId, row.sealed);
+    const message = body.messages[index];
+    if (message?.role !== 'assistant') throw NOT_FOUND();
+    message.feedback = feedback;
+    await tx.update(assistantConversations)
+      .set({ sealed: await seal(tenantId, body) })
+      .where(eq(assistantConversations.id, id));
+    await recordAudit(tx, { tenantId, actor, action: 'assistant.feedback', targetType: 'assistant_conversation', targetId: id, detail: { index, reason: feedback.reason } });
   });
 }
 
