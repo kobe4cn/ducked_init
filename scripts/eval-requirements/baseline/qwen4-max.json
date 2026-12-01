@@ -1,0 +1,99 @@
+{
+  "model": "qwen4-max",
+  "planPromptVersion": "3992d626",
+  "commit": "18c3f0cf",
+  "writtenAt": "2026-12-01T15:38:07.144Z",
+  "cases": {
+    "pl1-reuse": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "pl2-draft-def": {
+      "passes": 2,
+      "runs": 3,
+      "pass3": false,
+      "passed": true
+    },
+    "pl3-by-city": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "pl4-top100": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "pl5-aov-sum": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "pl6-tax-excluded": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "pl7-pending-claim": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "a2-similar-tag": {
+      "passes": 2,
+      "runs": 3,
+      "pass3": false,
+      "passed": true
+    },
+    "revenue-ambiguous": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "active-ambiguous": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "purchase-frequency-alias": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "revenue-yoy": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "churn-forecast": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    },
+    "hourly-orders": {
+      "passes": 3,
+      "runs": 3,
+      "pass3": true,
+      "passed": true
+    }
+  },
+  "counts": {
+    "overClarify": 1,
+    "underClarify": 0,
+    "noPlan": 0,
+    "retried": 0
+  },
+  "knownFailing": []
+}

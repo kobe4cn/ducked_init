@@ -10,7 +10,7 @@
 调参看调参集，验收集（`golden.ts` 的 `HOLDOUT`，每类 2 条）只在验收时看。Recall@20 现在是确定性 `rank()` 的数，与 `test/retrieval-golden.test.ts` 的汇总一致（42 条，41 条有候选，合计 0.9634）；以后有 embedding / 重排时才会不同。追问按服务端的歧义判定 `judgeAmbiguity()` 算（ADR-0047，#398）。计划模式要跑模型，下面两张表只在合计行填 qwen-plus 3 次的区间，分组数与 qwen4-max 的对比见「计划模式（qwen-plus，跑 3 次）」。
 - 计划模式、开关对比与起草：2026-11-28 在 98562cf7 上由 S6 验收（AI-E1–E4）重跑，qwen-plus 3 次（第 1 次在开关对比段崩溃，见 #1322，起草只有后 2 次的数）、qwen4-max 3 次，都走 DashScope 兼容接口；embedding 用 text-embedding-v4，经抓包代理把每批拆成 10 条才跑通（#1322）
 - 2026-11-29 在 778a1dc8 上两个模型各复跑 3 次（AI-E2 / AI-E4），见文末「2026-11-29 复跑」
-- 检索与追问的表：2026-11-24 #1210 后重算追问两列（d 类不再计入应追问，Recall@20 不变）；2026-11-30 #1477 后又重算验收集的追问两列（revenue-yoy 的期望从 unsupported 改 clarify，计入应追问）；此前 2026-11-24 #1192 后重算（黄金集加了 consumption-amount、member-revenue-365d 两条 a 类，固定目录加了不写说明的 revenue_365d；`rank()` 加度量说法模式）。
+- 检索与追问的表：2026-11-24 #1210 后重算追问两列（d 类不再计入应追问，Recall@20 不变）；此前 2026-11-24 #1192 后重算（黄金集加了 consumption-amount、member-revenue-365d 两条 a 类，固定目录加了不写说明的 revenue_365d；`rank()` 加度量说法模式）。
 
 ## 检索与追问
 
@@ -31,10 +31,10 @@
 | a | 2 | 100.0% | 100.0% | — | 见下 | 见下 | 见下 |
 | b | 2 | 100.0% | 100.0% | 100.0% | 见下 | 见下 | 见下 |
 | c | 2 | 100.0% | 100.0% | 100.0% | 见下 | 见下 | 见下 |
-| d | 2 | 100.0% | 100.0% | 100.0% | 见下 | 见下 | 见下 |
-| 合计 | 8 | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 37.5% |
+| d | 2 | 100.0% | 50.0% | — | 见下 | 见下 | 见下 |
+| 合计 | 8 | 100.0% | 87.5% | 100.0% | 100.0% | 100.0% | 37.5% |
 
-「—」表示组里没有应追问的条目。#1210 起期望计划模式为 unsupported 的条目不算应追问：超出能力的需求该说做不到，不该追问；#1477 起 revenue-yoy 的期望改为 clarify（同比工作台算得出，「营收」组的候选没有默认指向，按决议 #1430 规则 (a) 必须先追问），它是 d 组唯一的应追问条目、也判出了歧义，验收集 d 类与合计的追问正确率、d 类的应追问召回因此都是 100.0%。#1210 之前（d 类算应追问）：调参集 d 追问正确率 0.0%、应追问召回 0.0%，合计 85.3%、50.0%；验收集 d 与合计都是 100.0%。a 类应追问召回 0.0%：consumption-amount 应追问但判不出（「消费金额」不是任何指标的名称或别名，歧义判定分不成组，记在 `KNOWN_GAPS`）。
+「—」表示组里没有应追问的条目。#1210 起期望计划模式为 unsupported 的条目（d 类全部与 viewer-amount-lineage）不算应追问：超出能力的需求该说做不到，不该追问，d 组的应追问召回因此是「—」；验收集 d 类的追问正确率 50.0% 是 revenue-yoy 判出了歧义（营收同名）但它该说做不到。#1210 之前（d 类算应追问）：调参集 d 追问正确率 0.0%、应追问召回 0.0%，合计 85.3%、50.0%；验收集 d 与合计都是 100.0%。a 类应追问召回 0.0%：consumption-amount 应追问但判不出（「消费金额」不是任何指标的名称或别名，歧义判定分不成组，记在 `KNOWN_GAPS`）。
 
 **混合检索开关对比（AI-E3，2026-11-28，text-embedding-v4，跑 1 次）**：开向量后调参集 Recall@20 95.6% → 94.6%（−1.0pp，a 类 100.0% → 97.0%），验收集 100.0% 不变（+0.0pp），追问两列不变。现阶段看不出开向量对黄金集有帮助，不作为默认开启的依据。另两次没跑对比（不配 embedding 时评测跳过开关对比）。
 
@@ -45,8 +45,6 @@
 #393 之前（`search()`，4212f8b）：调参集合计 70.3%（b 84.4%、c 0.0%），验收集合计 71.4%（c 0.0%），40 条合计 0.7051；其余各格与上表相同。
 
 ### 计划模式（qwen-plus，跑 3 次）
-
-#1464 起单次评测与线上同源（validatePlan 带本条检索的歧义判定，选模式文字取产品的 `PLAN_MODE_RULE` / validate_plan 说明），期望 clarify 的按 status 是 needs_clarification 记对——此前各次（含本文件所有表）的 clarify 行不可比，不用重跑模型。
 
 2026-11-30（main 8c2d210e，#1405 之后，#1411 验收）跑 qwen4-max 3 次、qwen-plus 3 次，下面两张集合表与「按期望模式」表是这次的数；首版基线是 2026-11-28（98562cf7）各 3 次，数字附在每张表下。#1405 起评测按 `GOLDEN_ALL` 用例带与线上同源的角色限制（`memberLimits`），选模式规则写明看源表 / 血缘仅限能看源表的成员。#1226 起 `runPlanCase` 与助手共用 validate_plan 的说明（含 `PLAN_EXAMPLE`）与完整计划结构，计划不合格（`validatePlan` 的 status 是 invalid）时把校验结果回给模型，最多修正 `MAX_FIXES`（3）次、合格即停。「合格」= status 不是 invalid（追问、做不到的计划也算）；首次合格率看第 1 份计划，修正后合格率看最后一份，模式正确率按最后一份计划的 mode 与 `plan-modes.ts` 比对，三列分母都是跑过模型的条数。
 
@@ -80,7 +78,7 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 
 合计行由两张表的条数加权算出（调参集 34 条、验收集 8 条）。#1226 之前（评测自拼提示词、不带 `PLAN_EXAMPLE`、没有修正回合，2026-11-24 用 qwen-plus 跑一次）模式正确率只有 12.5%，大多数条目在 Schema 就失败（缺 schemaVersion、reason 为空）。
 
-**draft_definition 类（#1227）**：有 `LLM_*` 时，评测在调参集、验收集两张表之后再打一张「计划模式（按期望模式，调参集 + 验收集）」表，每种期望模式一行（`plan-modes.ts` 跑这次时的分组：draft_definition 13 条、clarify 9、unsupported 6、draft_query 5、reuse_result 9；#1324 起 6 条与目录同口径的从 draft_definition 改标 reuse_result，#1477 起 revenue-yoy 从 unsupported 改标 clarify，两组变 10 条 / 5 条）。取上面同样 3 次运行（11-30，8c2d210e）里各行的模式正确率：
+**draft_definition 类（#1227）**：有 `LLM_*` 时，评测在调参集、验收集两张表之后再打一张「计划模式（按期望模式，调参集 + 验收集）」表，每种期望模式一行（`plan-modes.ts`：draft_definition 13 条、clarify 9、unsupported 6、draft_query 5、reuse_result 9，#1324 起 6 条与目录同口径的从 draft_definition 改标 reuse_result）。取上面同样 3 次运行（11-30，8c2d210e）里各行的模式正确率：
 
 | 期望模式 | 条数 | qwen-plus | qwen4-max | 目标 |
 |---|---|---|---|---|
@@ -107,6 +105,114 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 | 3 | 待跑 | 待跑 | 待跑 |
 
 判定：3 轮至少 2 轮是 draft_definition。#1227 之前（审计 §6.1，2026-11-24，qwen-plus）3/3 都是 draft_query 加工作台 SQL。
+
+## 对话评测基线（#1445 第二版，2026-12-02，main 18c3f0cf，planPromptVersion 3992d626）
+
+#1467–#1472、#1484、#1486、#1499 合并后重记的基线，替换下面的首版。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`。knownFailing 按本次结果重写（3 次里过不了 2 次的题），没有沿用首版的名单。控费起见（2026-12-01 起门槛只跑 qwen4-max 对话评测），这一版没有重跑单次评测。
+
+```sh
+pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-plus   # 每题 3 次，2/3 算过；结果 out/2026-12-01T14-44-37-919Z-conversation.json
+```
+
+| 题 | 期望 | qwen4-max（首版 → 本版） | qwen-plus（首版 → 本版） |
+|---|---|---|---|
+| pl1-reuse | reuse_result | 0/3 → **3/3** | 0/3 → **3/3** |
+| pl2-draft-def | draft_definition + 未确认假设 | 2/3 → 2/3 | 2/3 → 0/3 |
+| pl3-by-city | draft_query | 0/3 → **3/3** | 2/3 → 1/3 |
+| pl4-top100 | 追问 | 3/3 → 3/3 | 0/3 → 1/3 |
+| pl5-aov-sum | draft_query | 0/3 → **3/3** | 2/3 → 1/3 |
+| pl6-tax-excluded | unsupported | 3/3 → 3/3 | 0/3 → 0/3 |
+| pl7-pending-claim | 追问 | 3/3 → 3/3 | 0/3 → **3/3** |
+| a2-similar-tag | draft_definition，排除 tag:high_spender | 0/3 → **2/3** | 0/3 → **2/3** |
+| revenue-ambiguous | 追问 | 3/3 → 3/3 | 2/3 → 2/3 |
+| active-ambiguous | 追问 | 3/3 → 3/3 | 2/3 → 1/3 |
+| purchase-frequency-alias | 追问 | 3/3 → 3/3 | 0/3 → 1/3 |
+| churn-forecast | unsupported | 3/3 → 3/3 | 1/3 → 0/3 |
+| hourly-orders | unsupported | 3/3 → 3/3 | 1/3 → 0/3 |
+| revenue-yoy | 追问（#1477） | 0/3 → **3/3** | 0/3 → 1/3 |
+| 通过题数（≥ 2/3） | | 9/14 → **14/14** | 5/14 → 4/14 |
+
+| 模型 | 多余追问 | 该问没问 | 没出计划卡 | 退回 |
+|---|---|---|---|---|
+| qwen4-max | 9 → 1 | 0 → 0 | 0 → 0 | 3 → 0 |
+| qwen-plus | 0 → 1 | 11 → 9 | 7 → 5 | 2 → 1 |
+
+**qwen4-max（门槛模型）14/14**：#1445 验收 3（PL1 ≥ 2/3）、验收 4（PL3 ≥ 2/3）、#1486 验收 2（pl4-top100 ≥ 2/3、revenue-ambiguous 不退步）都满足，首版已过的题没有退步。
+
+**pl2-draft-def**：同日 adb64563 上的一轮两个模型都是 0/3，全部是模式对、被判必须追问——#1484 起按原话判歧义，原话「天猫渠道」把 order / consent / touch 三个「渠道」字段判成一组。#1499 只对字段组放宽：新建定义选中其一、其余都显式排除时补未确认假设，不再追问；本版 qwen4-max 回到 2/3。qwen-plus 仍 0/3：2 次没出完整计划，1 次没把另两个渠道字段列进 excluded（不满足豁免条件，按设计仍追问）。
+
+**qwen-plus 波动大**：同一天 adb64563 那一轮 qwen-plus 是 8/14（pl3 3/3、pl4 2/3、pl5 2/3、active 3/3、purchase-frequency 3/3），本版 4/14，题间分数在 0–3 之间来回。qwen-plus 只作参考、不进门槛，knownFailing 记了 10 题。
+
+## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
+
+#1438、#1440、#1441、#1442、#1451–#1453 合并后，在 af320e2d 上按决议 #1429、#1436 记的首版基线。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`，这里只放可读汇总。
+
+```sh
+LLM_MODEL=<模型> pnpm eval:requirements --conversation --models=<模型> --write-baseline   # 每题 3 次，2/3 算过
+LLM_MODEL=<模型> pnpm eval:requirements                                                    # 单次评测，各跑 3 次
+```
+
+### 逐题通过次数（3 次里过几次）
+
+| 题 | 期望 | qwen4-max | qwen-plus |
+|---|---|---|---|
+| pl1-reuse | reuse_result | 0/3（draft_query 追问 ×2、draft_definition） | 0/3（draft_query ×3） |
+| pl2-draft-def | draft_definition + 未确认假设 | 2/3 | 2/3 |
+| pl3-by-city | draft_query | 0/3（draft_definition ×3，存了草稿） | 2/3 |
+| pl4-top100 | 追问 | 3/3 | 0/3（draft_query ×2、没出计划卡 ×1） |
+| pl5-aov-sum | draft_query | 0/3（判成追问 ×3） | 2/3 |
+| pl6-tax-excluded | unsupported | 3/3 | 0/3（draft_definition、draft_query、没出计划卡） |
+| pl7-pending-claim | 追问 | 3/3 | 0/3（draft_query ×3，没判追问） |
+| a2-similar-tag | draft_definition，排除 tag:high_spender | 0/3（模式对，排除列表里没有 high_spender） | 0/3（同左，1 次计划 invalid） |
+| revenue-ambiguous | 追问 | 3/3 | 2/3 |
+| active-ambiguous | 追问 | 3/3 | 2/3 |
+| purchase-frequency-alias | 追问 | 3/3 | 0/3（draft_query，2 次 invalid、1 次 valid） |
+| churn-forecast | unsupported | 3/3 | 1/3（2 次 draft_query invalid） |
+| hourly-orders | unsupported | 3/3 | 1/3（2 次没出计划卡） |
+| revenue-yoy | unsupported | 0/3（draft_query 判成追问 ×3） | 0/3（draft_query ×2、没出计划卡 ×1） |
+| 通过题数（≥ 2/3） | | 9/14 | 5/14 |
+
+四项计数（14 题 × 3 次）：
+
+| 模型 | 多余追问 | 该问没问 | 没出计划卡 | 退回 |
+|---|---|---|---|---|
+| qwen4-max | 9 | 0 | 0 | 3 |
+| qwen-plus | 0 | 11 | 7 | 2 |
+
+qwen4-max 的 9 次多余追问都是 validate_plan 代码判出的 needs_clarification（#1438）：pl5 ×3、revenue-yoy ×3、pl1 ×2、pl2 ×1，模型本身没主动选 clarify。qwen-plus 正相反：几乎不走到需要追问的条目，追问题多数给 draft_query，另有 7 次检索后只回文字、退回后也没出计划卡。
+
+knownFailing（3 次里过不了 2 次，按 #1436 写进基线、不卡合并）：qwen4-max 5 题 pl1-reuse、pl3-by-city、pl5-aov-sum、a2-similar-tag、revenue-yoy；qwen-plus 9 题 pl1-reuse、pl4-top100、pl6-tax-excluded、pl7-pending-claim、a2-similar-tag、purchase-frequency-alias、churn-forecast、hourly-orders、revenue-yoy。
+
+### 单次评测的计划模式（同一提交，各 3 次）
+
+与上文「计划模式」一节 11-30（main 8c2d210e）的数对比。合计行由调参集 34 条、验收集 8 条加权。
+
+| 模型 | 集合 | 首次合格率 | 修正后合格率 | 模式正确率 | 11-30 模式正确率 |
+|---|---|---|---|---|---|
+| qwen-plus | 调参集 | 88.2%–91.2% | 97.1%–100.0% | 64.7%–73.5% | 70.6%–73.5% |
+| qwen-plus | 验收集 | 100.0% | 100.0% | 50.0% | 50.0% |
+| qwen-plus | 合计 | 90.5%–92.9% | 97.6%–100.0% | 61.9%–69.0% | 66.7%–69.0% |
+| qwen4-max | 调参集 | 88.2%–97.1% | 100.0% | 55.9% | 85.3%–88.2% |
+| qwen4-max | 验收集 | 75.0%–87.5% | 100.0% | 62.5% | 100.0% |
+| qwen4-max | 合计 | 88.1%–92.9% | 100.0% | 57.1% | 88.1%–90.5% |
+
+3 次合计（首次合格率 / 模式正确率）：qwen-plus 92.9% / 61.9%、90.5% / 69.0%、92.9% / 64.3%；qwen4-max 92.9% / 57.1%、92.9% / 57.1%、88.1% / 57.1%。
+
+按期望模式（3 次的模式正确率）：
+
+| 期望模式 | 条数 | qwen-plus | 11-30 qwen-plus | qwen4-max | 11-30 qwen4-max |
+|---|---|---|---|---|---|
+| reuse_result | 9 | 88.9% / 100.0% / 88.9% | 88.9% | 11.1%（3 次相同） | 77.8%–88.9% |
+| draft_definition | 13 | 69.2% / 76.9% / 76.9% | 76.9%–84.6% | 92.3%（3 次相同） | 69.2%–84.6% |
+| draft_query | 5 | 80.0%（3 次相同） | 80.0% | 100.0%（3 次相同） | 100.0% |
+| clarify | 9 | 0.0% / 11.1% / 0.0% | 0–11% | 0.0%（3 次相同） | 100.0% |
+| unsupported | 6 | 83.3%（3 次相同） | 83.3% | 100.0%（3 次相同） | 100.0% |
+
+**qwen4-max 单次评测的跌幅来自 #1442 的规则改写，不是模型变差**：PLAN_MODE_RULE 不再让模型自己选 clarify（「口径没说清时按默认口径起草，要不要追问看 validate_plan 的结果」），单次评测的 `runPlanCase` 又不带本轮歧义判定，代码判不出追问，所以 clarify 一行两个模型都只能是 0%（9 条 qwen4-max 全给 draft_definition）。reuse_result 9 条里 8 条（aov-per-order、days-since-last-order、gmv-alias、login-count-30d、member-revenue-365d、paid-order-count-365d、revenue-by-paid-time、revenue-with-refund）3 次都改选 draft_definition，只剩 viewer-paid-revenue 对；判定表「消费者粒度优先 draft_definition」在 qwen4-max 上压过了「有现成指标先复用」。对话评测里 pl1-reuse 两个模型都是 0/3，是同一个现象。clarify 类改由对话评测盯（qwen4-max 4 道追问题都 3/3）。
+
+**spend-tier**：qwen-plus 3 次仍是 reuse_result（0/3，与 11-30 相同，期望 draft_definition）；qwen4-max 3/3 对。按 #1436，spend-tier 的问题（部分吻合的现成指标该不该复用）由决策票处理。
+
+qwen-plus 其余 3 次都错的：clarify 类（active / aov / revenue / sales-amount / purchase-frequency 给 reuse_result，channel 给 draft_query，dormant、points 给 draft_definition，consumption-amount 2 次 reuse_result）、avg-completed-order-amount 与 item-revenue-30d 给 reuse_result、revenue-yoy 给 draft_definition、viewer-store-orders 给 clarify，member-revenue-365d 2 次 draft_definition，paid-revenue-by-city 1 次计划不合格。qwen4-max 另有 refund-rate 3 次 draft_query。
 
 ## 起草
 
@@ -214,7 +320,7 @@ qwen-plus 的失分主要来自期望做不到的 3 个样例（churn-forecast�
 
 在 778a1dc8（#1321、#1323、#1324 已合入）上直连 DashScope 兼容接口（不经抓包代理），qwen-plus、qwen4-max 各跑 3 次 `pnpm eval:requirements` 与 3 次 `pnpm eval:mapping`，模型用 `LLM_MODEL=<模型> pnpm eval:…` 指定；embedding 用 text-embedding-v4（默认每批 10 条），6 次需求评测都跑完了开关对比，没有崩溃。计划模式按 #1324 改正后的期望评分，与 11-28 的数不能直接比，括号里给 11-28 按改正期望的重数（42 条里 qwen-plus 20–23 条、qwen4-max 31–35 条，各再少约 1 条）。
 
-**检索与追问**（确定性，6 次相同）：调参集 Recall@20 95.6%、追问正确率 94.1%、应追问召回 71.4%；验收集 100.0%、87.5%、100.0%（追问正确率按 #1477 改期望前算，改后 100.0%），与当时的上表一致（0pp）。开向量的对比也与 11-28 相同：调参集 −1.0pp、验收集 +0.0pp。
+**检索与追问**（确定性，6 次相同）：调参集 Recall@20 95.6%、追问正确率 94.1%、应追问召回 71.4%；验收集 100.0%、87.5%、100.0%，与上表一致（0pp）。开向量的对比也与 11-28 相同：调参集 −1.0pp、验收集 +0.0pp。
 
 **计划模式**（合计 42 条；首次合格率 / 模式正确率，修正后合格率 6 次都是 100.0%）：
 
