@@ -22,6 +22,10 @@ scripts/eval-workbench-draft/out/
 scripts/eval-interpret/out/
 scripts/eval-knowledge-import/out/
 
+scripts/eval-knowledge-import/out/
+# 从对话采出的评测候选题（#1505）：待人工标注，含成员原话，不进仓库
+scripts/eval-requirements/collected/
+
 # Sandcastle 沙箱里的浏览器验收：截图与结论（由 .sandcastle/main.ts 拷出附到 PR），playwright-cli 的会话文件
 .browser-check/
 .playwright-cli/
