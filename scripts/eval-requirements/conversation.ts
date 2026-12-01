@@ -321,6 +321,16 @@ export const sumSignals = (parts: CaseSignals[]): CaseSignals => ({
   retried: parts.reduce((n, p) => n + p.retried, 0),
 });
 
+/** 退回原因在报告里的叫法（#1466）；retryReason 为 null 显示「无」 */
+const RETRY_LABEL = { no_plan: '没出计划卡', extra_ask: '多余追问' } as const;
+
+/** 报告里不过的每次各一行（#1466 验收标准 1）：「第 i 次不过：issues …，selected …，退回 …」——校验问题码、选中的条目、退回原因，
+ *  出错时能直接查到为什么；过了的与 failed 的不列，空列表显示「—」。不带「[模型] 题号」前缀，由调用处加 */
+export const failureLines = (runs: ConversationRun[], c: ConversationCase): string[] =>
+  runs.flatMap((r, i) => r.failed || passed(r, c) ? [] : [
+    `第 ${i + 1} 次不过：issues ${r.issues.join('、') || '—'}，selected ${r.selected.join('、') || '—'}，退回 ${r.retryReason ? RETRY_LABEL[r.retryReason] : '无'}`,
+  ]);
+
 /** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用） */
 export interface ModelSummary {
   model: string;
@@ -364,13 +374,7 @@ export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[
         const passes = countPassed(runs, c);
         const pass3 = runs.length > 0 && passes === runs.length;
         console.log(`[${model}] ${c.id}（期望 ${c.mode}/${c.status}）：过了 ${passes} / ${runs.length}${pass3 ? '，pass^3' : ''}`);
-        // 不过的每次列出三项（#1466）：校验问题码、选中的条目、退回原因——出错时能直接查到为什么
-        const RETRY_LABEL = { no_plan: '没出计划卡', extra_ask: '多余追问' } as const;
-        for (const [i, r] of runs.entries()) {
-          if (r.failed || passed(r, c)) continue;
-          const retry = r.retryReason ? RETRY_LABEL[r.retryReason] : '无';
-          console.log(`[${model}] ${c.id} 第 ${i + 1} 次不过：issues ${r.issues.join('、') || '—'}，selected ${r.selected.join('、') || '—'}，退回 ${retry}`);
-        }
+        for (const line of failureLines(runs, c)) console.log(`[${model}] ${c.id} ${line}`);
         return { id: c.id, passes, pass3, runs };
       });
       const counts = sumSignals(CONVERSATION_CASES.map(c => countSignals(byCase.get(c.id) ?? [], c)));
