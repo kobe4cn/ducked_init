@@ -11,7 +11,7 @@ import { planPromptVersion } from '../app/.server/assistant/tools';
 const run = (overrides: Partial<ConversationRun> = {}): ConversationRun => ({
   id: 'x', validated: true, mode: 'reuse_result', status: 'valid', retried: false, toolsUsed: ['catalog_search', 'validate_plan'],
   unconfirmed: false, excluded: [],
-  searched: true, issues: [], selected: [], retryReason: null,
+  searched: true, issues: [], selected: [], aggregated: [], retryReason: null,
   ...overrides,
 });
 

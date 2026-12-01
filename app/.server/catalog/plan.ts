@@ -11,7 +11,7 @@
 // 决议 #1430：ctx.ambiguity 传本轮检索的歧义分组，选中的条目落在没有生效默认指向的组里时 status 改成 needs_clarification、
 // 问题换成检索给出的候选对比；成员没点名的待复核声明与按默认指向的作答各补一条未确认的假设，模型填的 confirmed 不再采用，
 // clarifyNeeded 只在代码判定必须追问时为 true）、可加性（aggregate 的
-// sum / avg 不能作用在比率 / 去重计数 / 最新值这类不可加的度量上）、平台能力（DSL 只能算到统一消费者粒度）。
+// sum / avg 不能作用在比率 / 平均值 / 去重计数 / 最新值这类不可加的度量上）、平台能力（DSL 只能算到统一消费者粒度）。
 // 接入助手工具在 ⑮。
 // 结果 status：invalid（结构或硬性不过、口径不相容）> unsupported（mode 是 unsupported）> needs_clarification
 // （mode 是 clarify，或点名的口径声明未知 / 需复核，或选中条目落在没有默认指向的歧义组里）> valid；mode 是 clarify / unsupported
@@ -462,14 +462,15 @@ export function validatePlan(input: unknown, ctx: {
     assumptions.push({ text: `按${isDefault ? '默认口径' : ''} ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
   }
 
-  // 可加性检查（ADR-0050）：比率、去重计数、最新 / 最早值不能在分组上直接求和或平均——沿 inputs 追到 selected 条目
-  // （传递闭包；结构检查已保证只引用前面的步骤或条目，天然无环），度量前缀（measureText 的 agg(…)）不可加就报。
-  // dimensions 为空（对全体汇总）同样算，所有 mode 都查
-  const NON_ADDITIVE: Record<string, { label: string; remedy: string }> = {
+  // 可加性检查（ADR-0050）：比率、平均值、去重计数、最新 / 最早值不能在分组上直接求和或平均（平均值也不能再平均，#1503）——
+  // 沿 inputs 追到 selected 条目（传递闭包；结构检查已保证只引用前面的步骤或条目，天然无环），度量前缀（measureText 的 agg(…)）不可加就报。
+  // dimensions 为空（对全体汇总）同样算，所有 mode 都查。latest / earliest 文案相同，合写一行是给 avg 腾行数（i18n 棘轮只减不增，ADR-0060）。
+  // cant 是「不能」后面接的短语：只有平均值给（不是「在分组上」的问题，是压根不能直接求和 / 再平均，#1503），缺省按 agg 取「在分组上求和 / 求平均」
+  const NON_ADDITIVE: Record<string, { label: string; cant?: string; remedy: string }> = {
     ratio: { label: '比率', remedy: '要分别汇总分子与分母再相除，改用 draft_query' },
     count_distinct: { label: '去重计数', remedy: '要在分组上重新去重，改用 draft_query' },
-    latest: { label: '最新值', remedy: '要改用 min / max，或改用 draft_query' },
-    earliest: { label: '最早值', remedy: '要改用 min / max，或改用 draft_query' },
+    latest: { label: '最新值', remedy: '要改用 min / max，或改用 draft_query' }, earliest: { label: '最早值', remedy: '要改用 min / max，或改用 draft_query' },
+    avg: { label: '平均值', cant: '直接求和 / 再平均', remedy: '要分别汇总分子（总额）与分母（笔数）再相除，改用 draft_query' },
   };
   /** 从步骤或条目出发沿 inputs 可达的 selected 条目（seen 只作兜底，结构检查已保证无环） */
   const reachedEntries = (id: string, seen: Set<string> = new Set()): string[] => {
@@ -491,10 +492,11 @@ export function validatePlan(input: unknown, ctx: {
       }
     }
     for (const [id, { kind, measure }] of bad) {
+      const na = NON_ADDITIVE[kind]!;
       issues.push({
         path: `steps.${i}.agg`,
         entryId: id,
-        message: `${NON_ADDITIVE[kind]!.label}不能${step.agg === 'sum' ? '在分组上求和' : '在分组上求平均'}（${id} 的度量是 ${measure}）：${NON_ADDITIVE[kind]!.remedy}`,
+        message: `${na.label}不能${na.cant ?? (step.agg === 'sum' ? '在分组上求和' : '在分组上求平均')}（${id} 的度量是 ${measure}）：${na.remedy}`,
       });
       raise('invalid');
     }

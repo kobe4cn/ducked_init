@@ -154,9 +154,24 @@ const ROWS: Row[] = [
   // PL1 像模型一样把 unit 和 currency 填进 request：sum 指标的单位派生为 unknown，但 knowledge 没声明（#1475 派生的 unknown）
   // 且原话没点单位 / 币种（题面只有「扣除退款」）→ 不追问；「扣除退款=是」与声明相容
   { id: 'pl1-reuse-full', question: questionOf('pl1-reuse'), plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d'), { refundDeducted: 'yes', unit: 'currency_major', currency: 'CNY' }), status: 'valid', clarifyNeeded: false },
-  // PL5：客单价是比率，要分别汇总分子分母再相除（工作台 SQL）；模型往 request 里填 unit——aov_365d 的 knowledge 没声明单位，
-  // 派生的 unknown 不追问（#1475），原话也没点单位
+  // PL5：客单价是 avg 度量（语义上是总额 / 笔数的比率），要分别汇总分子分母再相除（工作台 SQL）；模型往 request 里填
+  // unit——aov_365d 的 knowledge 没声明单位，派生的 unknown 不追问（#1475），原话也没点单位
   { id: 'pl5-aov-sum', question: questionOf('pl5-aov-sum'), plan: c => planOf('draft_query', entryOf(c, 'metric:aov_365d'), { unit: 'currency_major' }), status: 'valid', clarifyNeeded: false },
+  // PL5 复跑（#1503）的失败形态：计划把 aggregate(sum) 直接压在 avg 度量的客单价上，可加性检查补上 avg 后判 invalid。
+  // 上面那行只有 answer 步骤（模型在工作台 SQL 里自己求和），计划步骤里没有汇总、照旧 valid——那种形态不在本票范围（见 issue 评论）
+  {
+    id: 'pl5-aov-sum-agg',
+    question: questionOf('pl5-aov-sum'),
+    plan: c => ({
+      ...planOf('draft_query', entryOf(c, 'metric:aov_365d'), { unit: 'currency_major' }),
+      steps: [
+        { id: 's1', action: 'fetch', inputs: ['metric:aov_365d'] },
+        { id: 's2', action: 'aggregate', agg: 'sum', inputs: ['s1'] },
+      ],
+    }),
+    status: 'invalid',
+    paths: ['steps.1.agg'],
+  },
   // PL4：「营收」命中几个口径不同的指标（revenue_30d / revenue_paid_30d / gross_revenue_30d / revenue_365d / gmv_365d——
   // 评测租户给 365 天口径挂「营收」别名，#1486），没有默认指向——选中的条目落在歧义组里，代码判定必须追问（规则 a）。
   // 模型在对话评测里三次都选 revenue_365d（#1486），行上照抄它的选择

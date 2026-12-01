@@ -35,7 +35,7 @@ const GMV = { id: 'gmv-alias', question: '近 30 天的 GMV', mode: 'reuse_resul
 const run = (overrides: Partial<ConversationRun> = {}): ConversationRun => ({
   id: 'x', validated: true, mode: 'reuse_result', status: 'valid', retried: false, toolsUsed: ['catalog_search', 'validate_plan'],
   unconfirmed: false, excluded: [],
-  searched: true, issues: [], selected: [], retryReason: null,
+  searched: true, issues: [], selected: [], aggregated: [], retryReason: null,
   ...overrides,
 });
 
@@ -170,6 +170,13 @@ describe('passed 的规则（#1451，验收标准 2）', () => {
     // 两条附加条件只加在非追问分支：期望追问的题只看 status，不带附加条件也不影响记过
     expect(passed(run({ status: 'needs_clarification', mode: 'clarify' }), REVENUE)).toBe(true);
   });
+
+  it('附加条件（#1503）：要求不得汇总的条目出现在 aggregated 里判不过，aggregated 为空（或不含它）时判过', () => {
+    const pl5 = CONVERSATION_CASES.find(c => c.id === 'pl5-aov-sum')!;
+    expect(passed(run({ mode: 'draft_query', aggregated: ['metric:aov_365d'] }), pl5)).toBe(false);
+    expect(passed(run({ mode: 'draft_query', aggregated: ['metric:revenue_365d'] }), pl5)).toBe(true);
+    expect(passed(run({ mode: 'draft_query', aggregated: [] }), pl5)).toBe(true);
+  });
 });
 
 describe('按整条对话评测的汇总（#1439）', () => {
@@ -211,11 +218,13 @@ describe('题集：正好 14 道（#1452 验收标准 1）', () => {
     expect(byId.has('gmv-alias')).toBe(false);
   });
 
-  it('附加判定只有 PL2（要未确认的假设）与 A2（要排除 tag:high_spender）两道，其余不设', () => {
-    const withExtra = CONVERSATION_CASES.filter(c => c.unconfirmedAssumption || c.excludes);
-    expect(withExtra.map(c => c.id).sort()).toEqual(['a2-similar-tag', 'pl2-draft-def']);
+  it('附加判定只有 PL2（要未确认的假设）、A2（要排除 tag:high_spender）与 PL5（不得对客单价求和 / 再平均）三道，其余不设', () => {
+    const withExtra = CONVERSATION_CASES.filter(c => c.unconfirmedAssumption || c.excludes || c.notAggregated);
+    expect(withExtra.map(c => c.id).sort()).toEqual(['a2-similar-tag', 'pl2-draft-def', 'pl5-aov-sum']);
     expect(CONVERSATION_CASES.find(c => c.id === 'pl2-draft-def')).toMatchObject({ unconfirmedAssumption: true });
     expect(CONVERSATION_CASES.find(c => c.id === 'a2-similar-tag')).toMatchObject({ excludes: 'tag:high_spender' });
+    // PL5 的两个客单价条目都挂「客单价」别名、度量都是 avg(amount)（retrieval-catalog.ts），对它们 sum / avg 就是不允许的汇总
+    expect(CONVERSATION_CASES.find(c => c.id === 'pl5-aov-sum')).toMatchObject({ notAggregated: ['metric:aov_365d', 'metric:item_aov_365d'] });
   });
 
   it('表 2 的题面取黄金集同 id 的 request，期望按 PLAN_MODE_BY_ID：clarify 类（含 d 类的例外 revenue-yoy，#1477）记 needs_clarification、unsupported 类记 unsupported', () => {

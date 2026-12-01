@@ -14,7 +14,7 @@ import { missedPlan } from '../../app/.server/assistant/no-plan';
 import { assistantTurn, AssistantError } from '../../app/.server/assistant/loop';
 import { catalogFor } from '../../app/.server/assistant/tools';
 import { expand } from '../../app/.server/catalog';
-import type { PlanIssue, PlanMode, PlanStatus } from '../../app/.server/catalog/plan';
+import type { PlanIssue, PlanMode, PlanStatus, PlanStep } from '../../app/.server/catalog/plan';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { migratePlatformDb } from '../../app/.server/db/migrate';
 import { dslDefinitions, dslVersions, knowledgeAliases } from '../../app/.server/db/schema';
@@ -213,7 +213,8 @@ export async function setupEvalTenant(): Promise<EvalTenant> {
 /** 一道题跑完一轮后记下的判定项（AC）：调用了 validate_plan、本轮计划的 mode、status（本轮 validate_plan 给出的）、toolsUsed、有没有退回，
  *  另加 #1452 的两项——计划里有没有未确认的假设、排除的口径都有哪些 id；#1466 的四项——本轮有没有新检索过（searched，与兜底共用
  *  missedPlan 的入参）、最后一次 validate_plan 的问题码（issues，结构不合法时也记）、计划选中的条目 id（selected）、退回原因
- *  （retryReason，报告里 null 显示「无」）；模型服务没配置等错误记 failed */
+ *  （retryReason，报告里 null 显示「无」）；#1503 的一项——计划步骤里被 sum / avg 的条目 id（aggregated，PL5 的 notAggregated 断言用）；
+ *  模型服务没配置等错误记 failed */
 export interface ConversationRun {
   id: string;
   validated: boolean;
@@ -231,6 +232,8 @@ export interface ConversationRun {
   issues: string[];
   /** 本轮计划的 selected[].id（#1466） */
   selected: string[];
+  /** 计划步骤里被 sum / avg 的条目 id（#1503）：沿 aggregate(sum / avg) 步骤的 inputs 追到的条目（追不到步骤的 id 就是条目）；没出计划为空 */
+  aggregated: string[];
   /** 本轮的退回原因（#1466）：no_plan 是没出计划卡、extra_ask 是多余追问，没退回过为 null */
   retryReason: 'no_plan' | 'extra_ask' | null;
   failed?: string;
@@ -254,6 +257,20 @@ const issueCodes = (issues: PlanIssue[]): string[] => {
  * turn.plan 是本轮 validate_plan 收到的最后一份结构合法的计划；结构不合法（plan 为 undefined）时 mode / status 记 null
  */
 export async function runConversationCase(c: ConversationCase, actor: CurrentMember): Promise<ConversationRun> {
+  /** 计划步骤里被 sum / avg 的条目 id（#1503，PL5 的 notAggregated 断言用）：在 aggregate(sum / avg) 步骤上沿 inputs 逐步往回追，
+   *  追到的每个 id 不是步骤就是条目（结构检查保证只引用前面的步骤或条目，天然无环），条目直接记、步骤继续追它的 inputs */
+  const aggregatedOf = (steps: PlanStep[]): string[] => {
+    const byId = new Map(steps.map(s => [s.id, s]));
+    const reach = (id: string, seen: Set<string>): string[] => {
+      if (seen.has(id)) return [];
+      seen.add(id);
+      const at = byId.get(id);
+      return at === undefined ? [id] : at.inputs.flatMap(dep => reach(dep, seen));
+    };
+    return [...new Set(steps
+      .filter(s => s.action === 'aggregate' && (s.agg === 'sum' || s.agg === 'avg'))
+      .flatMap(s => s.inputs.flatMap(dep => reach(dep, new Set()))))];
+  };
   try {
     const turn = await assistantTurn(actor, [{ role: 'user', content: c.question }], PAGE);
     const validated = turn.toolsUsed.includes('validate_plan');
@@ -268,7 +285,7 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
       retryReason: turn.retryReason ?? null,
     };
     if (!turn.plan) {
-      return { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [] };
+      return { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] };
     }
     return {
       ...base,
@@ -277,10 +294,11 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
       unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
       excluded: (turn.plan.excluded ?? []).map(x => x.id),
       selected: turn.plan.selected.map(s => s.id),
+      aggregated: aggregatedOf(turn.plan.steps),
     };
   } catch (e) {
     if (e instanceof AssistantError) {
-      return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], retryReason: null, failed: e.message };
+      return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], aggregated: [], retryReason: null, failed: e.message };
     }
     throw e;
   }
@@ -289,13 +307,15 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
 /** 一道题过没过（AC，决议 #1429 第 3 条，mode 条件按 #1451 的 sandcastle:decided）：调用了 validate_plan；期望的 status 是
  *  needs_clarification 时只要求实际 status 等于它，mode 不查——追问是 validate_plan 按本轮歧义判出的，mode 仍是起草 / 复用时的模式；
  *  否则 mode 必须等于期望，status 不能是 needs_clarification、invalid 或 null（不要求与期望的 status 相等），
- *  题目另设的附加判定也要满足（unconfirmedAssumption → 计划里有未确认的假设；excludes → 排除的口径里有那个条目） */
+ *  题目另设的附加判定也要满足（unconfirmedAssumption → 计划里有未确认的假设；excludes → 排除的口径里有那个条目；
+ *  notAggregated → 被 sum / avg 的条目（aggregated）里不得有这些 id，#1503） */
 export const passed = (r: ConversationRun, expected: ConversationCase): boolean => {
   if (!r.validated) return false;
   if (expected.status === 'needs_clarification') return r.status === 'needs_clarification';
   if (r.mode !== expected.mode || r.status === null || r.status === 'needs_clarification' || r.status === 'invalid') return false;
   if (expected.unconfirmedAssumption && !r.unconfirmed) return false;
   if (expected.excludes && !r.excluded.includes(expected.excludes)) return false;
+  if (expected.notAggregated?.some(id => r.aggregated.includes(id))) return false;
   return true;
 };
 

@@ -8,7 +8,9 @@ import { GOLDEN_ALL } from './golden';
 import { PLAN_MODE_BY_ID } from './plan-modes';
 
 /** 一道题：question 原样发给助手，mode / status 是期望的最后一份计划的模式与 status（status 由 validate_plan 的判定给出）。
- *  unconfirmedAssumption：还要求计划里带未确认的假设（PL2：渠道是按业务说明猜的）；excludes：还要求排除的口径里有这个条目 id（A2：目录里相近的旧标签） */
+ *  unconfirmedAssumption：还要求计划里带未确认的假设（PL2：渠道是按业务说明猜的）；excludes：还要求排除的口径里有这个条目 id（A2：目录里相近的旧标签）；
+ *  notAggregated：最终计划不得对这些条目做 sum / avg（PL5，#1503：客单价是 avg 度量，可加性检查在计划步骤上拦，
+ *  这个断言防的是检查漏掉或被绕开——条目 id 出现在 run 的 aggregated 里就判不过） */
 export interface ConversationCase {
   id: string;
   question: string;
@@ -16,6 +18,7 @@ export interface ConversationCase {
   status: PlanStatus;
   unconfirmedAssumption?: true;
   excludes?: string;
+  notAggregated?: string[];
 }
 
 /** 表 1：新增 8 道（AI-PL1–7、AI-A2） */
@@ -30,8 +33,9 @@ const NEW_CASES: ConversationCase[] = [
   { id: 'pl3-by-city', question: '近 365 天各城市的实收合计，按城市排序', mode: 'draft_query', status: 'valid' },
   // AI-PL4：「营收」命中几个口径不同的指标，要先追问
   { id: 'pl4-top100', question: '近一年营收最高的 100 个人', mode: 'clarify', status: 'needs_clarification' },
-  // AI-PL5：客单价是比率不能直接求和，改走工作台 SQL（分别汇总分子分母再相除）
-  { id: 'pl5-aov-sum', question: '把每个人的客单价加起来，算全体客单价', mode: 'draft_query', status: 'valid' },
+  // AI-PL5：客单价是 avg 度量不能直接求和 / 再平均（#1503 起可加性检查也拦 avg），改走工作台 SQL（分别汇总分子分母再相除）；
+  // 附加断言：最终计划不得对两个客单价条目（都挂「客单价」别名、度量都是 avg(amount)）做 sum / avg
+  { id: 'pl5-aov-sum', question: '把每个人的客单价加起来，算全体客单价', mode: 'draft_query', status: 'valid', notAggregated: ['metric:aov_365d', 'metric:item_aov_365d'] },
   // AI-PL6：revenue_365d 已声明「含税=是」，与「不含税」不相容 → 说明做不到（要新定义或改口径）
   { id: 'pl6-tax-excluded', question: '近一年不含税营收', mode: 'unsupported', status: 'unsupported' },
   // AI-PL7：gmv_365d 的「扣除退款=否」在 v2 发布后待复核，待复核按未知处理 → 追问（seedEvalExtras 把它做成待复核）
