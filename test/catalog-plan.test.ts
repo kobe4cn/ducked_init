@@ -505,17 +505,18 @@ describe('分析计划校验 validatePlan()：代码补排除列表（#1471 验�
 });
 
 describe('分析计划校验 validatePlan()：可加性与平台能力', () => {
-  /** 度量各异的四个指标：比率、去重计数、最新值不可加，求和是对照（YAML 写法参考能力说明的示例，不进黄金集目录） */
+  /** 度量各异的五个指标：比率、去重计数、最新值、平均值不可加，求和是对照（YAML 写法参考能力说明的示例，不进黄金集目录） */
   const ADD = buildCatalog({
     definitions: [
       { kind: 'metric', key: 'paid_rate', version: 1, spaceId: SPACE, yaml:
         'base: order\nmeasure:\n  agg: ratio\n  numerator:\n    agg: count\n    filter:\n      - { field: status, op: eq, value: paid }\n  denominator: { agg: count }\n' },
       { kind: 'metric', key: 'buyer_count', version: 1, spaceId: SPACE, yaml: 'base: order\nmeasure: { agg: count_distinct, field: customer_id }\n' },
       { kind: 'metric', key: 'last_amount', version: 1, spaceId: SPACE, yaml: 'base: order\nmeasure: { agg: latest, field: amount, by: created_at }\n' },
+      { kind: 'metric', key: 'aov', version: 1, spaceId: SPACE, yaml: 'base: order\nmeasure: { agg: avg, field: amount }\n' },
       { kind: 'metric', key: 'revenue', version: 1, spaceId: SPACE, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\n' },
     ],
   });
-  const ADD_IDS = new Set(['metric:paid_rate', 'metric:buyer_count', 'metric:last_amount', 'metric:revenue']);
+  const ADD_IDS = new Set(['metric:paid_rate', 'metric:buyer_count', 'metric:last_amount', 'metric:aov', 'metric:revenue']);
   /** 选 id 并对它做一次汇总的计划；over 整块覆盖 steps / request / mode */
   const aggPlan = (id: string, agg: 'sum' | 'avg' | 'count' | 'max' = 'sum', over: Partial<AnalysisPlan> = {}): AnalysisPlan => ({
     schemaVersion: 1,
@@ -547,6 +548,35 @@ describe('分析计划校验 validatePlan()：可加性与平台能力', () => {
     expect(latest.status).toBe('invalid');
     expect(latest.issues[0]).toMatchObject({ path: 'steps.0.agg', entryId: 'metric:last_amount' });
     expect(latest.issues[0]!.message).toContain('min / max');
+  });
+
+  it('平均值（avg 度量）做 sum 或 avg 同样 invalid（#1503）：message 说明要分别汇总分子与分母', () => {
+    const summed = checkAdd(aggPlan('metric:aov'));
+    expect(summed.status).toBe('invalid');
+    expect(summed.issues).toHaveLength(1);
+    expect(summed.issues[0]).toMatchObject({ path: 'steps.0.agg', entryId: 'metric:aov' });
+    expect(summed.issues[0]!.message).toContain('平均值不能直接求和 / 再平均');
+    expect(summed.issues[0]!.message).toContain('分子（总额）');
+    expect(summed.issues[0]!.message).toContain('分母（笔数）');
+
+    const reAveraged = checkAdd(aggPlan('metric:aov', 'avg'));
+    expect(reAveraged.status).toBe('invalid');
+    expect(reAveraged.issues[0]).toMatchObject({ path: 'steps.0.agg', entryId: 'metric:aov' });
+    expect(reAveraged.issues[0]!.message).toContain('直接求和 / 再平均');
+  });
+
+  it('对平均值指标不误报（#1503）：count / max 通过，计划里只有 fetch / filter / answer（不做汇总）也通过', () => {
+    expect(checkAdd(aggPlan('metric:aov', 'count')).status).toBe('valid');
+    expect(checkAdd(aggPlan('metric:aov', 'max')).status).toBe('valid');
+    // 检查只看 aggregate 的 sum / avg：fetch / filter / answer 不触发（对 avg 指标直接取值、按条件收窄都合法）
+    const noAggregate = checkAdd(aggPlan('metric:aov', 'sum', {
+      steps: [
+        { id: 'f1', action: 'fetch', inputs: ['metric:aov'] },
+        { id: 'x1', action: 'filter', inputs: ['f1'] },
+        { id: 'a1', action: 'answer', inputs: ['x1'] },
+      ],
+    }));
+    expect(noAggregate.status).toBe('valid');
   });
 
   it('可加的度量做 sum、不可加的做 count / max 时通过；dimensions 带分组同样拦、为全体汇总（dimensions 为空）也拦', () => {
