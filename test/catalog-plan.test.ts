@@ -774,6 +774,77 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
     expect(clarify.clarifyNeeded).toBe(true);
   });
 
+  describe('字段组豁免（#1499，ADR-0047 修订）：四个条件缺一不可', () => {
+    /** 「渠道」挂在三个只差粒度的字段上的歧义组（评测租户：order / consent 名称「渠道」，touch 挂了别名「渠道」） */
+    const CHANNELS = ['field:order.channel', 'field:consent.channel', 'field:touch.channel'];
+    const channelGroup: AmbiguityGroup = {
+      term: '渠道',
+      candidates: CHANNELS,
+      diffs: [{ dimension: 'grain', label: '粒度', values: { 'field:order.channel': 'order', 'field:consent.channel': 'consent', 'field:touch.channel': 'touch' } }],
+      questions: ['渠道指订单、授权还是触达的渠道？'],
+    };
+    const channelAmbiguity: Ambiguity = { ambiguous: true, groups: [channelGroup], defaults: [] };
+    const ref = (id: string) => {
+      const e = entryOf(RETRIEVAL_CATALOG, id);
+      return { id, ...(e.kind === 'metric' || e.kind === 'tag' ? { version: e.version } : {}), semanticHash: semanticHash(e) };
+    };
+    /** 按字段起草新定义的计划：selected 选这几个 id，excluded 排除那几个 */
+    const fieldPlan = (selected: string[], excluded: string[], mode: AnalysisPlan['mode'] = 'draft_definition'): AnalysisPlan => ({
+      schemaVersion: 1,
+      mode,
+      selected: selected.map(ref),
+      request: { dimensions: [] },
+      steps: [],
+      assumptions: [],
+      questions: [],
+      excluded: excluded.map(id => ({ id, reason: '口径不吻合' })),
+    });
+    const run = (plan: AnalysisPlan, ambiguity: Ambiguity, retrieved: string[]) =>
+      validatePlan(plan, { catalog: RETRIEVAL_CATALOG, retrieved: new Set(retrieved), ambiguity });
+    const understood = (r: ReturnType<typeof run>) => r.plan!.assumptions.filter(a => a.text.includes('理解『'));
+
+    it('① 正例：draft_definition 选组内一个字段、其余全排除时不追问，补「按 <字段名> 理解『渠道』」的未确认假设', () => {
+      const r = run(fieldPlan(['field:order.channel'], ['field:consent.channel', 'field:touch.channel']), channelAmbiguity, CHANNELS);
+      expect(r.status).not.toBe('needs_clarification');
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      const name = entryOf(RETRIEVAL_CATALOG, 'field:order.channel').name;
+      expect(r.plan!.assumptions).toContainEqual({ text: `按 ${name} 理解『渠道』`, confirmed: false });
+    });
+
+    it('② 组内有候选没进 excluded 时仍追问', () => {
+      const r = run(fieldPlan(['field:order.channel'], ['field:consent.channel']), channelAmbiguity, CHANNELS);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+
+    it('③ 同样的计划 mode 改成 draft_query 时仍追问', () => {
+      const r = run(fieldPlan(['field:order.channel'], ['field:consent.channel', 'field:touch.channel'], 'draft_query'), channelAmbiguity, CHANNELS);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+
+    it('选中组内不止一个字段（其余排除）时仍追问', () => {
+      const r = run(fieldPlan(['field:order.channel', 'field:consent.channel'], ['field:touch.channel']), channelAmbiguity, CHANNELS);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+
+    it('④ 指标组：draft_definition 选一个、其余全排除仍追问，不补「理解『…』」的假设（决议否掉的选项 B）', () => {
+      const r = run(
+        fieldPlan(['metric:revenue_30d'], ['metric:revenue_paid_30d']),
+        { ambiguous: true, groups: [revenueGroup()], defaults: [] },
+        ['metric:revenue_30d', 'metric:revenue_paid_30d'],
+      );
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+  });
+
   it('模型自己写的假设一律改成未确认；不传 ambiguity 的调用（存草稿、填工作台、评测）行为不变', () => {
     const plan = planOf(undefined, { assumptions: [{ text: '按统一消费者计人数', confirmed: true }] });
     expect(checkAmbiguous(plan, { ambiguous: false, groups: [], defaults: [] }).plan!.assumptions)
