@@ -315,8 +315,10 @@ export async function assistantTurn(
     const fixLimit = maxFixes();
     // 本轮的上下文：retrieved 是本轮检索到的候选条目（catalog_search / catalog_expand 记进来，validate_plan 只认这些，每轮新建），
     // 一开始预先填入对话里最近一份计划引用过的条目（#1179，沿用计划不必重新检索；版本、哈希与可见性仍由 validatePlan 对当前目录检查），
-    // priorPlan 是对话里最近一份计划，plan 由本轮 validate_plan 写进（不带 priorPlan 初始化，免得每轮把旧计划再存一遍）
-    const ctx: ToolCtx = { retrieved: new Set(priorPlan ? planRetrievedIds(priorPlan) : []), priorPlan };
+    // priorPlan 是对话里最近一份计划，plan 由本轮 validate_plan 写进（不带 priorPlan 初始化，免得每轮把旧计划再存一遍）；
+    // memberText 是本轮最后一条成员消息的原文（#1476）：checkHistory 保证最后一条是成员的问题，validate_plan / 存草稿 / 填工作台
+    // 拿它判「点了名的口径」（interpretation 的结果解读在历史里是 assistant 消息，不是最后一条，组 messages 时才包 wrapInterpretation）
+    const ctx: ToolCtx = { retrieved: new Set(priorPlan ? planRetrievedIds(priorPlan) : []), priorPlan, memberText: history.at(-1)!.content };
     // 「本轮检索过」的判断（#1441）：开局从 priorPlan 预填的不算，只看这轮新加的（catalog_search / catalog_expand 会写）
     const preloaded = ctx.retrieved.size;
     // 经助手的操作在审计里注明（只加在这里传给工具的 actor 上）

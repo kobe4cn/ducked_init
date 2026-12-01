@@ -205,8 +205,9 @@ const modeStatus = (mode: PlanMode): PlanStatus => {
  * ctx.ambiguity 是本轮 catalog_search 判好的歧义分组（judgeAmbiguity 的完整结果）：纯函数不读库，歧义只能从参数传进来；
  * 传了（validate_plan 工具一律传，本轮没搜索时传空的判定）就补待复核与默认指向的假设、模型假设改为未确认；
  * 不传（存草稿、填工作台的重新校验）时问题与假设原样返回，行为与 #1438 之前一致。
- * ctx.memberText 是成员本轮的原话（#1475）：「点了名的口径」用它判（namedClaimTypes），不传（计划卡、存草稿等拿不到
- * 原话的调用方）沿用 request 字段判。有原话时点名不看 request 字段：原话点了、request 没填，待复核 / 未知声明照样追问；
+ * ctx.memberText 是成员本轮的原话（#1475）：「点了名的口径」用它判（namedClaimTypes）。助手对话轮经 ToolCtx.memberText
+ * 把原话带给 validate_plan 与存草稿、填工作台的重新校验（#1476）；不传的只剩计划卡（plan-card.ts 读时重算，拿不到原话）与
+ * 外部 MCP 调用，沿用 request 字段判。有原话时点名不看 request 字段：原话点了、request 没填，待复核 / 未知声明照样追问；
  * 原话没点、request 却填了，待复核声明补未确认假设。两处都只改「必须追问」的判定，口径相容性照旧只在 request 字段写了具体值时比较
  */
 export function validatePlan(input: unknown, ctx: {
