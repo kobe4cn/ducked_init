@@ -1,6 +1,8 @@
 // test/catalog-plan.test.ts —— 分析计划校验 validatePlan()（ADR-0050，#409 / #410）：纯函数，不起库。
 // 结构校验（JSON Schema 与步骤业务检查、动作受控枚举）、硬性检查（本次检索、可见目录、版本、语义哈希；excluded 只查本次检索与不与 selected 重复，#539）、
 // 口径检查（单位 / 时间含义 / 含税 / 扣退款 / 币种对 reuse_result 与 draft_query 选中的指标，窗口只对 reuse_result，#1184）、可加性与平台能力检查（#410）。
+// 复用口径完全吻合（#1471）：reuse_result 选标签比档位（子集）与经依赖指标的窗口、选指标比度量与过滤；校验通过的计划由代码把检索到、
+// 口径不吻合的同类条目补进 excluded（#1471 验收 2）。
 // 口径用例的固定目录是检索黄金集的 RETRIEVAL_CATALOG（「营收」别名挂在 revenue_30d 等指标上），
 // 成员声明与可加性的用例手工构造 CatalogInput（不动黄金集的目录）
 import { describe, expect, it } from 'vitest';
@@ -45,8 +47,13 @@ const claimedPlan = (c: Catalog, request: AnalysisPlan['request']): AnalysisPlan
   assumptions: [],
   questions: [],
 });
-const checkClaimed = (c: Catalog, plan: AnalysisPlan, ambiguity?: Ambiguity) =>
-  validatePlan(plan, { catalog: c, retrieved: new Set(['metric:rev']), ...(ambiguity && { ambiguity }) });
+const checkClaimed = (c: Catalog, plan: AnalysisPlan, ambiguity?: Ambiguity, memberText?: string) =>
+  validatePlan(plan, {
+    catalog: c,
+    retrieved: new Set(['metric:rev']),
+    ...(ambiguity && { ambiguity }),
+    ...(memberText && { memberText }),
+  });
 
 describe('分析计划校验 validatePlan()：结构', () => {
   it('缺字段、未知 mode、unit / timeMeaning 不在登记值里都返回 invalid，问题带 JSON 路径，plan 为 null', () => {
@@ -237,14 +244,27 @@ describe('分析计划校验 validatePlan()：口径检查', () => {
     expect(r.plan).not.toBeNull();
   });
 
-  it('要求了单位而指标的 unit 是 unknown（未声明）时返回 needs_clarification', () => {
+  it('要求了单位而指标的 unit 是派生的 unknown（knowledge 没声明）时不追问：派生的 unknown 不算「未声明」（#1475）', () => {
     const r = check(planOf(undefined, { request: { dimensions: [], unit: 'currency_major' } }));
+    expect(r.status).toBe('valid');
+    expect(r.issues).toEqual([]);
+    expect(r.clarifyNeeded).toBe(false);
+    // 有原话也一样：原话点了单位、knowledge 没声明仍不追问（追问也补不出声明）
+    const withText = validatePlan(planOf(undefined, { request: { dimensions: [], unit: 'currency_major' } }),
+      { catalog: RETRIEVAL_CATALOG, retrieved: new Set(['metric:revenue_30d']), memberText: '金额单位要元' });
+    expect(withText.status).toBe('valid');
+    expect(withText.clarifyNeeded).toBe(false);
+  });
+
+  it('knowledge 声明 unit unknown、request 要求单位时仍追问（成员声明为未知，#1475 保持现有行为）', () => {
+    const c = claimedCatalog([{ type: 'unit', value: 'unknown' }]);
+    const r = checkClaimed(c, claimedPlan(c, { dimensions: [], unit: 'currency_major' }));
     expect(r.status).toBe('needs_clarification');
     expect(r.issues).toHaveLength(1);
     expect(r.issues[0]!.path).toBe('request.unit');
-    expect(r.issues[0]!.message).toContain('单位');
-    expect(r.issues[0]!.message).toContain('未声明');
+    expect(r.issues[0]!.message).toContain('成员声明为未知');
     expect(r.issues[0]!.next).toContain('追问');
+    expect(r.clarifyNeeded).toBe(true);
   });
 
   it('口径声明需复核（原值在 previous）时返回 needs_clarification，message 带原值', () => {
@@ -341,6 +361,145 @@ describe('分析计划校验 validatePlan()：口径检查', () => {
     const unsupported = check(planOf(undefined, { mode: 'unsupported', reason: 'DSL 只能算到统一消费者粒度', selected: [], steps: [] }));
     expect(unsupported.status).toBe('unsupported');
     expect(unsupported.issues).toEqual([]);
+  });
+});
+
+describe('分析计划校验 validatePlan()：复用口径完全吻合（#1471）', () => {
+  it('reuse_result 选标签：要求的档位是标签已有档位的子集时 valid；缺档返回 invalid、path 是 request.tiers、message 写差在哪', () => {
+    const hit = check(planOf('tag:high_spender', { request: { dimensions: [], tiers: ['high'] } }), new Set(['tag:high_spender']));
+    expect(hit.status).toBe('valid');
+    expect(hit.issues).toEqual([]);
+    const miss = check(planOf('tag:high_spender', { request: { dimensions: [], tiers: ['high', 'mid', 'low'] } }), new Set(['tag:high_spender']));
+    expect(miss.status).toBe('invalid');
+    expect(miss.issues[0]).toMatchObject({ path: 'request.tiers', entryId: 'tag:high_spender', next: '改选口径匹配的定义，或改为 draft_definition 起草新定义' });
+    expect(miss.issues[0]!.message).toContain('3 档');
+    expect(miss.issues[0]!.message).toContain('mid');
+    expect(miss.issues[0]!.message).toContain('low');
+  });
+
+  it('reuse_result 选标签：窗口天数经标签依赖的指标去比，不同 invalid、相同或没提无事', () => {
+    const mismatch = check(planOf('tag:high_spender', { request: { dimensions: [], windowDays: 90 } }), new Set(['tag:high_spender']));
+    expect(mismatch.status).toBe('invalid');
+    expect(mismatch.issues[0]).toMatchObject({ path: 'request.windowDays', entryId: 'tag:high_spender' });
+    expect(mismatch.issues[0]!.message).toContain('90');
+    expect(mismatch.issues[0]!.message).toContain('30');
+    expect(check(planOf('tag:high_spender', { request: { dimensions: [], windowDays: 30 } }), new Set(['tag:high_spender'])).status).toBe('valid');
+    expect(check(planOf('tag:high_spender'), new Set(['tag:high_spender'])).status).toBe('valid');
+  });
+
+  it('reuse_result 选指标：度量与定义不同返回 invalid（path request.measure），相同或没提无事', () => {
+    expect(check(planOf(undefined, { request: { dimensions: [], measure: 'sum(amount)' } })).status).toBe('valid');
+    const miss = check(planOf(undefined, { request: { dimensions: [], measure: 'count()' } }));
+    expect(miss.status).toBe('invalid');
+    expect(miss.issues[0]).toMatchObject({ path: 'request.measure', entryId: 'metric:revenue_30d' });
+    expect(miss.issues[0]!.message).toContain('count()');
+    expect(miss.issues[0]!.message).toContain('sum(amount)');
+  });
+
+  it('reuse_result 选指标：过滤与定义不同（含定义没有过滤）返回 invalid（path request.filter），相同无事', () => {
+    // revenue_30d 的过滤：status in [paid, shipped, completed]
+    const same = check(planOf(undefined, { request: { dimensions: [], filter: [{ field: 'status', op: 'in', value: ['paid', 'shipped', 'completed'] }] } }));
+    expect(same.status).toBe('valid');
+    const diff = check(planOf(undefined, { request: { dimensions: [], filter: [{ field: 'status', op: 'in', value: ['paid'] }] } }));
+    expect(diff.status).toBe('invalid');
+    expect(diff.issues[0]).toMatchObject({ path: 'request.filter', entryId: 'metric:revenue_30d' });
+    // item_revenue_30d 没有过滤，要求了过滤就是不吻合
+    const none = check(planOf('metric:item_revenue_30d', { request: { dimensions: [], measure: 'sum(amount)', filter: [{ field: 'status', op: 'in', value: ['paid'] }] } }), new Set(['metric:item_revenue_30d']));
+    expect(none.status).toBe('invalid');
+    expect(none.issues[0]).toMatchObject({ path: 'request.filter', entryId: 'metric:item_revenue_30d' });
+  });
+
+  it('draft_query 只查五类声明，不比档位、度量、过滤与窗口（自己写 SQL，#1184 口径）', () => {
+    const r = check(planOf(undefined, {
+      mode: 'draft_query',
+      request: { dimensions: [], tiers: ['high', 'mid', 'low'], measure: 'count()', filter: [{ field: 'status', op: 'in', value: ['paid'] }], windowDays: 7 },
+    }));
+    expect(r.status).toBe('valid');
+    expect(r.issues).toEqual([]);
+  });
+});
+
+describe('分析计划校验 validatePlan()：代码补排除列表（#1471 验收 2）', () => {
+  /** 一份手工拼的目录：m1 与需求完全吻合（选中），m2 / m3 / m4 / m6 各有口径不吻合处，m5 完全吻合；
+   *  t1 档位含 high（吻合）、t2 不含（不吻合），标签依赖的指标窗口分别 30 / 365 天 */
+  const fitCatalog = (): Catalog => buildCatalog({
+    definitions: [
+      { kind: 'metric', key: 'm1', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm2', version: 1, yaml: 'base: order\nmeasure: { agg: count }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm3', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 365 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm4', version: 1, yaml: 'base: order\nmeasure: { agg: avg, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm5', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+      { kind: 'metric', key: 'm6', version: 1, yaml: 'base: order\nmeasure: { agg: count }\nwindow: { field: created_at, days: 365 }\n', spaceId: SPACE },
+      { kind: 'tag', key: 't1', version: 1, yaml: 'metric: m1\nrules:\n  - value: high\n    when: { gte: 1000 }\ndefault: normal\n', spaceId: SPACE },
+      { kind: 'tag', key: 't2', version: 1, yaml: 'metric: m3\nrules:\n  - value: vip\n    when: { gte: 5000 }\ndefault: normal\n', spaceId: SPACE },
+    ],
+  });
+  const fitPlan = (c: Catalog, id: string, request: AnalysisPlan['request'], excluded?: AnalysisPlan['excluded']): AnalysisPlan => {
+    const e = entryOf(c, id) as MetricEntry;
+    return {
+      schemaVersion: 1,
+      mode: 'reuse_result',
+      selected: [{ id, version: e.version, semanticHash: semanticHash(e) }],
+      request,
+      steps: [{ id: 's1', action: 'answer', inputs: [id] }],
+      assumptions: [],
+      questions: [],
+      ...(excluded && { excluded }),
+    };
+  };
+  /** 检索排名：m2、m5、m3、t1、m4、m6、t2（m1 选中不在候选里） */
+  const RANKED = ['metric:m2', 'metric:m5', 'metric:m3', 'tag:t1', 'metric:m4', 'metric:m6', 'tag:t2'];
+  const NO_GROUPS: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
+  const FIT_REQUEST = { dimensions: [] as string[], windowDays: 30, measure: 'sum(amount)' };
+
+  it('校验通过的 reuse_result 计划：检索到、口径不吻合的同类条目按检索排名补进 excluded，最多 3 条，吻合的与不同种类的不补', () => {
+    const c = fitCatalog();
+    const plan = fitPlan(c, 'metric:m1', FIT_REQUEST);
+    const r = validatePlan(plan, { catalog: c, retrieved: new Set(['metric:m1', ...RANKED]), ambiguity: NO_GROUPS });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4']);
+    expect(r.plan!.excluded![0]!.reason).toContain('count()');
+    // 补在拷贝上，传入的 plan 对象不动
+    expect(plan.excluded).toBeUndefined();
+  });
+
+  it('校验没通过（口径不吻合）不补；已在 excluded 的条目不重复补、保留模型写的 reason', () => {
+    const c = fitCatalog();
+    // 选中的 m2 度量是 count，与要求的 sum(amount) 不吻合 → invalid，不补排除列表
+    const bad = validatePlan(fitPlan(c, 'metric:m2', FIT_REQUEST), { catalog: c, retrieved: new Set(['metric:m2', ...RANKED]), ambiguity: NO_GROUPS });
+    expect(bad.status).toBe('invalid');
+    expect(bad.plan!.excluded).toBeUndefined();
+    // 模型已排除 m2：不重复补（新补的仍是最多 3 条），reason 保留模型写的
+    const plan = fitPlan(c, 'metric:m1', FIT_REQUEST, [{ id: 'metric:m2', reason: '模型自己排除的' }]);
+    const r = validatePlan(plan, { catalog: c, retrieved: new Set(['metric:m1', ...RANKED]), ambiguity: NO_GROUPS });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4', 'metric:m6']);
+    expect(r.plan!.excluded![0]).toMatchObject({ id: 'metric:m2', reason: '模型自己排除的' });
+  });
+
+  it('不传 ambiguity 的重校验（存草稿、填工作台、计划卡）不补，带 excluded 的计划原样返回也照样合法', () => {
+    const c = fitCatalog();
+    const plan = fitPlan(c, 'metric:m1', FIT_REQUEST);
+    const once = validatePlan(plan, { catalog: c, retrieved: new Set(['metric:m1', ...RANKED]), ambiguity: NO_GROUPS });
+    const again = validatePlan(once.plan!, { catalog: c, retrieved: planRetrievedIds(once.plan!) });
+    expect(again.status).toBe('valid');
+    expect(again.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4']);
+  });
+
+  it('draft_definition：填了 tiers 或原话含「标签」按标签补排除，口径吻合的标签与不同种类的条目不补', () => {
+    const c = fitCatalog();
+    const plan: AnalysisPlan = {
+      schemaVersion: 1, mode: 'draft_definition', selected: [],
+      request: { dimensions: [], tiers: ['high'] }, steps: [], assumptions: [], questions: [],
+    };
+    const r = validatePlan(plan, { catalog: c, retrieved: new Set(RANKED), ambiguity: NO_GROUPS, memberText: '帮我做一个分层标签' });
+    expect(r.status).toBe('valid');
+    expect(r.plan!.excluded?.map(x => x.id)).toEqual(['tag:t2']);
+    expect(r.plan!.excluded![0]!.reason).toContain('vip');
+    // 原话没说标签、request 没填 tiers 时按指标补
+    const metricPlan = { ...plan, request: { dimensions: [] as string[], windowDays: 30, measure: 'sum(amount)' } };
+    const m = validatePlan(metricPlan, { catalog: c, retrieved: new Set(RANKED), ambiguity: NO_GROUPS });
+    expect(m.plan!.excluded?.map(x => x.id)).toEqual(['metric:m2', 'metric:m3', 'metric:m4']);
   });
 });
 
@@ -566,6 +725,124 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
 
     const ordinary = claimedCatalog([{ type: 'refund_deducted', value: 'no' }]);
     expect(checkClaimed(ordinary, claimedPlan(ordinary, { dimensions: [] }), plain).plan!.assumptions).toEqual([]);
+  });
+
+  it('有原话时按原话点名判追问（#1475）：原话点了的待复核口径仍追问，原话没点名、request 却填了的不追问', () => {
+    const c = claimedCatalog([{ type: 'refund_deducted', value: 'unknown', previous: 'yes', needsReview: true }]);
+    // 原话说「不扣退款」→ 点了 refund_deducted：待复核仍判追问
+    const named = checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain, '要看不扣退款的 GMV');
+    expect(named.status).toBe('needs_clarification');
+    expect(named.issues[0]!.path).toBe('request.refundDeducted');
+    expect(named.clarifyNeeded).toBe(true);
+
+    // 原话没点（说的是单位的事）、request 却填了 refundDeducted：不追问，照常复用
+    const unnamed = checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain, '金额单位要元');
+    expect(unnamed.status).toBe('valid');
+    expect(unnamed.issues).toEqual([]);
+    expect(unnamed.clarifyNeeded).toBe(false);
+    // 拿不到原话的调用方（计划卡、存草稿）沿用 request 字段判点名：仍追问（现有行为）
+    expect(checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain).status).toBe('needs_clarification');
+  });
+
+  it('有原话时点名不看 request 字段（#1475）：原话点了、request 没填仍追问；原话没点、request 填了的待复核声明补未确认假设', () => {
+    const c = claimedCatalog([{ type: 'refund_deducted', value: 'unknown', previous: 'yes', needsReview: true }]);
+    // 原话说「不扣退款」、模型没填 refundDeducted：按原话判点名，仍追问
+    const named = checkClaimed(c, claimedPlan(c, { dimensions: [] }), plain, '要看不扣退款的 GMV');
+    expect(named.status).toBe('needs_clarification');
+    expect(named.clarifyNeeded).toBe(true);
+    expect(named.issues[0]!.path).toBe('request.refundDeducted');
+    expect(named.plan!.assumptions).toEqual([]);
+
+    // 原话没点、request 却填了 refundDeducted：不追问，走 #1438 的补假设
+    const unnamed = checkClaimed(c, claimedPlan(c, { dimensions: [], refundDeducted: 'no' }), plain, '金额单位要元');
+    expect(unnamed.status).toBe('valid');
+    expect(unnamed.clarifyNeeded).toBe(false);
+    expect(unnamed.plan!.assumptions).toEqual([{ text: '是否扣除退款待复核，原为『是』', confirmed: false }]);
+  });
+
+  it('unsupported 计划选中歧义组条目也不判追问（#1475）：clarifyNeeded 保持 false，status 仍是 unsupported；clarify 模式照旧', () => {
+    const unsupported = planOf(undefined, { mode: 'unsupported', reason: '目录里的口径都含税，给不了不含税的' });
+    const r = checkAmbiguous(unsupported, { ambiguous: true, groups: [revenueGroup()], defaults: [] });
+    expect(r.status).toBe('unsupported');
+    expect(r.clarifyNeeded).toBe(false);
+
+    const clarify = checkAmbiguous(
+      planOf(undefined, { mode: 'clarify', questions: ['模型自己写的问题'] }),
+      { ambiguous: true, groups: [revenueGroup()], defaults: [] },
+    );
+    expect(clarify.status).toBe('needs_clarification');
+    expect(clarify.clarifyNeeded).toBe(true);
+  });
+
+  describe('字段组豁免（#1499，ADR-0047 修订）：四个条件缺一不可', () => {
+    /** 「渠道」挂在三个只差粒度的字段上的歧义组（评测租户：order / consent 名称「渠道」，touch 挂了别名「渠道」） */
+    const CHANNELS = ['field:order.channel', 'field:consent.channel', 'field:touch.channel'];
+    const channelGroup: AmbiguityGroup = {
+      term: '渠道',
+      candidates: CHANNELS,
+      diffs: [{ dimension: 'grain', label: '粒度', values: { 'field:order.channel': 'order', 'field:consent.channel': 'consent', 'field:touch.channel': 'touch' } }],
+      questions: ['渠道指订单、授权还是触达的渠道？'],
+    };
+    const channelAmbiguity: Ambiguity = { ambiguous: true, groups: [channelGroup], defaults: [] };
+    const ref = (id: string) => {
+      const e = entryOf(RETRIEVAL_CATALOG, id);
+      return { id, ...(e.kind === 'metric' || e.kind === 'tag' ? { version: e.version } : {}), semanticHash: semanticHash(e) };
+    };
+    /** 按字段起草新定义的计划：selected 选这几个 id，excluded 排除那几个 */
+    const fieldPlan = (selected: string[], excluded: string[], mode: AnalysisPlan['mode'] = 'draft_definition'): AnalysisPlan => ({
+      schemaVersion: 1,
+      mode,
+      selected: selected.map(ref),
+      request: { dimensions: [] },
+      steps: [],
+      assumptions: [],
+      questions: [],
+      excluded: excluded.map(id => ({ id, reason: '口径不吻合' })),
+    });
+    const run = (plan: AnalysisPlan, ambiguity: Ambiguity, retrieved: string[]) =>
+      validatePlan(plan, { catalog: RETRIEVAL_CATALOG, retrieved: new Set(retrieved), ambiguity });
+    const understood = (r: ReturnType<typeof run>) => r.plan!.assumptions.filter(a => a.text.includes('理解『'));
+
+    it('① 正例：draft_definition 选组内一个字段、其余全排除时不追问，补「按 <字段名> 理解『渠道』」的未确认假设', () => {
+      const r = run(fieldPlan(['field:order.channel'], ['field:consent.channel', 'field:touch.channel']), channelAmbiguity, CHANNELS);
+      expect(r.status).not.toBe('needs_clarification');
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      const name = entryOf(RETRIEVAL_CATALOG, 'field:order.channel').name;
+      expect(r.plan!.assumptions).toContainEqual({ text: `按 ${name} 理解『渠道』`, confirmed: false });
+    });
+
+    it('② 组内有候选没进 excluded 时仍追问', () => {
+      const r = run(fieldPlan(['field:order.channel'], ['field:consent.channel']), channelAmbiguity, CHANNELS);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+
+    it('③ 同样的计划 mode 改成 draft_query 时仍追问', () => {
+      const r = run(fieldPlan(['field:order.channel'], ['field:consent.channel', 'field:touch.channel'], 'draft_query'), channelAmbiguity, CHANNELS);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+
+    it('选中组内不止一个字段（其余排除）时仍追问', () => {
+      const r = run(fieldPlan(['field:order.channel', 'field:consent.channel'], ['field:touch.channel']), channelAmbiguity, CHANNELS);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+
+    it('④ 指标组：draft_definition 选一个、其余全排除仍追问，不补「理解『…』」的假设（决议否掉的选项 B）', () => {
+      const r = run(
+        fieldPlan(['metric:revenue_30d'], ['metric:revenue_paid_30d']),
+        { ambiguous: true, groups: [revenueGroup()], defaults: [] },
+        ['metric:revenue_30d', 'metric:revenue_paid_30d'],
+      );
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
   });
 
   it('模型自己写的假设一律改成未确认；不传 ambiguity 的调用（存草稿、填工作台、评测）行为不变', () => {

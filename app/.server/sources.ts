@@ -189,21 +189,37 @@ export async function registerSource(actor: CurrentMember, input: SourceInput, u
   return { id, tables, unreadable };
 }
 
+/**
+ * 这张表是否在等成员确认水位线：有更新时间 / 自增主键候选还没确认。
+ * 只有创建时间候选（appendOnly，只追加的表）不算——确认前照常全量比对（#1404）
+ */
+export function awaitsWatermark(table: TableProfile, watermark: string | null): boolean {
+  return !watermark && table.watermarkCandidates.some(c => !c.appendOnly);
+}
+
 /** 没有水位线、行数达到大表阈值的表：全量比对默认每天一次 */
-const isLarge = (table: TableProfile, watermark: string | null) => !watermark && !table.watermarkCandidates.length && table.rows >= largeTableRows();
+const isLarge = (table: TableProfile, watermark: string | null) => !watermark && !awaitsWatermark(table, watermark) && table.rows >= largeTableRows();
 
 /** 同步频率的说法：每小时、每天、每 N 分钟 / 小时 */
 const every = (minutes: number) =>
   (minutes === 60 ? '每小时' : minutes === 1440 ? '每天' : minutes % 60 ? `每 ${minutes} 分钟` : `每 ${minutes / 60} 小时`);
 
 /**
- * 表的同步方式：成员确认了水位线字段 → 水位线增量；有候选未确认 → 待确认；
- * 没有候选的表 → 全量比对（大表默认每天一次，其余随数据源每小时一次，见 ADR-0010）
+ * 表的同步方式：成员确认了水位线字段 → 水位线增量；有更新时间 / 自增主键候选未确认 → 待确认；
+ * 只有创建时间候选（appendOnly）或没有候选的表 → 全量比对（大表默认每天一次，其余随数据源每小时一次，见 ADR-0010）
  */
 function syncModeOf(table: TableProfile, watermark: string | null): { syncMode: SyncMode; syncModeNote: string } {
   const interval = every(syncIntervalMinutes());
   if (watermark) return { syncMode: 'watermark', syncModeNote: `按 ${watermark} ${interval}增量同步` };
-  if (table.watermarkCandidates.length) return { syncMode: 'needs_confirmation', syncModeNote: '平台找到了可用的水位线字段，请确认' };
+  if (awaitsWatermark(table, watermark)) return { syncMode: 'needs_confirmation', syncModeNote: '平台找到了可用的水位线字段，请确认' };
+  if (table.watermarkCandidates.some(c => c.appendOnly)) {
+    // 只追加的表：确认创建时间作水位线前照常全量比对（确认后只能发现新增，源端修改的行不会同步）
+    if (!isLarge(table, watermark)) return { syncMode: 'full_compare', syncModeNote: `确认前${interval}全量比对一次；可确认创建时间作水位线（只能发现新增）` };
+    return {
+      syncMode: 'full_compare',
+      syncModeNote: `只有创建时间候选，行数达到 ${largeTableRows().toLocaleString('zh-CN')}（大表）：确认前${every(largeTableSyncHours() * 60)}全量比对一次；可确认创建时间作水位线（只能发现新增）`,
+    };
+  }
   if (!isLarge(table, watermark)) return { syncMode: 'full_compare', syncModeNote: `没有更新时间或自增主键：${interval}全量比对一次` };
   return {
     syncMode: 'full_compare',
@@ -248,7 +264,7 @@ export async function listSources(actor: CurrentMember) {
  * 表清单（按表名），以及同步范围内、源端仍在且可读、已经采集过的各表的列统计，带成员确认且仍然有效的水位线字段（没有时为 null）
  * 及其种类、业务主键与软删除字段。
  * 采集后水位线字段不再是候选（被删除、改名、出现空值），业务主键的列不在了或源表有了主键，软删除字段不在了或表没有了主键时，
- * 之前的确认不再生效
+ * 之前的确认不再生效。只追加的表的创建时间候选只在有主键时保留（#1404）
  */
 export async function confirmedTables(tenantId: string, sourceId: string) {
   const listing = await getDb().select().from(sourceTables).where(eq(sourceTables.sourceId, sourceId)).orderBy(sourceTables.tableName);
@@ -257,13 +273,16 @@ export async function confirmedTables(tenantId: string, sourceId: string) {
   const tables = syncable.flatMap(c => {
     const t = profiles.get(c.tableName);
     if (!t) return [];
-    const candidate = c.watermarkColumn ? t.watermarkCandidates.find(w => w.column === c.watermarkColumn) : undefined;
     const has = (column: string, type: (t: string) => boolean) => t.columns.some(col => col.name === column && type(col.type));
     // 旧的采集结果里没有主键信息
     const key = c.keyColumns?.length && !t.primaryKey?.length && c.keyColumns.every(k => has(k, isKeyType)) ? c.keyColumns : null;
+    // 只追加的表的创建时间候选（appendOnly）只在有主键（源端主键或已确认的业务主键）时保留：
+    // 没有主键时增量记不出更新与删除，成员后来才确认业务主键也不用重新采集
+    const table = t.primaryKey?.length || key ? t : { ...t, watermarkCandidates: t.watermarkCandidates.filter(w => !w.appendOnly) };
+    const candidate = c.watermarkColumn ? table.watermarkCandidates.find(w => w.column === c.watermarkColumn) : undefined;
     const softDelete = c.softDeleteColumn && (t.primaryKey?.length || key) && has(c.softDeleteColumn, isSoftDeleteType) ? c.softDeleteColumn : null;
     return [{
-      table: t,
+      table,
       watermark: candidate ?? null,
       confirmedBy: candidate ? c.confirmedByEmail : null,
       key,
@@ -277,13 +296,14 @@ export async function confirmedTables(tenantId: string, sourceId: string) {
 
 /**
  * 要同步的表：同步范围内、已经采集过的表中，成员确认了水位线字段（且该字段在最近一次采集中仍是候选）的按水位线增量同步，
- * 没有水位线候选的全量比对；有候选、待确认的表不同步。源端已不存在、账号读不了的表不同步。
+ * 没有水位线候选、以及只有创建时间候选（只追加的表，确认前照常全量比对，#1404）的全量比对；
+ * 有更新时间 / 自增主键候选、待确认的表不同步。源端已不存在、账号读不了的表不同步。
  * 带成员声明的业务主键与软删除字段，以及是否是全量比对的大表（默认每天同步一次）
  */
 export async function syncTables(tenantId: string, sourceId: string): Promise<{ param: SyncTableParam; large: boolean }[]> {
   const { tables } = await confirmedTables(tenantId, sourceId);
   return tables.flatMap(({ table, watermark, key, softDelete }) => {
-    if (!watermark && table.watermarkCandidates.length) return [];
+    if (awaitsWatermark(table, watermark?.column ?? null)) return [];
     const param: SyncTableParam = {
       name: table.name,
       ...(watermark && { column: watermark.column, kind: watermark.kind }),

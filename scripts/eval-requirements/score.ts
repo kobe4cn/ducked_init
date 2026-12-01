@@ -2,15 +2,17 @@
 // 输出 Schema 与转 YAML，记下转出的定义能否过校验（checkMetric / checkTag），再与期望逐项比较结构。不读库、不写调用日志（用 callModel 而不是 chatJson）。
 // 另有计划模式的评测（#423，ADR-0050）：runPlanCase 让模型对一条需求在五种模式里选一个并给出计划 JSON，validatePlan 解析出 mode，
 // 与 plan-modes.ts 的期望比对。提示里带与助手共用的 validate_plan 说明（含 PLAN_EXAMPLE）与完整 PLAN_SCHEMA，不合格时把同样的校验文本回给模型修正（#1226）；
-// system 末尾带与助手同源的 memberLimits(role)（#1405），评测测的才是线上的真实输入
+// system 末尾带与助手同源的 memberLimits(role)（#1405），评测测的才是线上的真实输入。#1464 起与线上同源：选模式文字取产品的 PLAN_MODE_RULE（经
+// 助手 systemPrompt 同一个 planModeLines(role)）与 validate_plan 的说明，validatePlan 带本条检索的歧义判定（retrieve 里 judgeAmbiguity 的完整结果）
 import { stringify } from 'yaml';
 import { buildCatalog, expand, layeredContext, OVERVIEW_TOKENS, toMarkdown, type Catalog, type CatalogEntry } from '../../app/.server/catalog';
 import { deriveProjection } from '../../app/.server/catalog/projection';
 import { rank } from '../../app/.server/catalog/rank';
-import { AGGREGATE_FNS, PLAN_MODES, PLAN_SCHEMA, semanticHash, validatePlan, type PlanCheck, type PlanMode } from '../../app/.server/catalog/plan';
+import { AGGREGATE_FNS, PLAN_MODES, PLAN_SCHEMA, semanticHash, validatePlan, type PlanCheck, type PlanMode, type PlanStatus } from '../../app/.server/catalog/plan';
 import { CLAIM_TYPES } from '../../app/lib/semantic-claims';
+import type { Role } from '../../app/.server/db/schema';
 import { callModel, LlmError, schemaErrors, schemaForModel, validatorFor, type LlmMessage, type LlmProvider } from '../../app/.server/llm';
-import { MAX_FIXES, memberLimits } from '../../app/.server/assistant/loop';
+import { MAX_FIXES, memberLimits, planModeLines } from '../../app/.server/assistant/loop';
 import { planCheckText, VALIDATE_PLAN_DESCRIPTION } from '../../app/.server/assistant/tools';
 import { DSL_KINDS, type DslKind } from '../../app/.server/pipeline/dsl';
 import type { MetricSpec, RatioPart } from '../../app/.server/pipeline/dsl/metric-spec';
@@ -217,24 +219,17 @@ export function summarize(results: CaseResult[]): Summary {
   return { cases: results.length, valid, validRate: results.length ? valid / results.length : 1, hits, items, hitRate: items ? hits / items : 1 };
 }
 
-/** 五种模式各自的含义（ADR-0050），写进 system 提示词 */
-const MODE_HELP: Record<PlanMode, string> = {
-  reuse_result: '目录里已有发布的指标或标签能直接回答（口径也对得上），用已有结果回答，不新增定义',
-  draft_definition: '要新起草一个 DSL 指标或标签定义才能回答',
-  draft_query: 'DSL 表达不了（如按消费者以外的粒度汇总、查源表或血缘、逐小时趋势），起草工作台 SQL',
-  clarify: '需求有歧义或口径不明，先追问（questions 至少写一条）',
-  unsupported: '平台做不到（如预测、推荐、跨窗口同比），说明原因（reason 必填）并给可行的下一步',
-};
-
 /** request.unit / timeMeaning 的可选值：取自 semantic-claims 登记表（PLAN_SCHEMA 的 claimEnum 同源） */
 const claimValues = (t: 'unit' | 'time_meaning') => CLAIM_TYPES[t].values.map(v => v.value).join(' / ');
 
-/** system 提示词：五种模式与计划 JSON 的字段（对齐 PLAN_SCHEMA 的约束） */
-const PLAN_SYSTEM = [
+/** system 提示词：选模式规则取产品同一来源（planModeLines(role) 与 validate_plan 的说明，#1464），计划 JSON 的字段对齐 PLAN_SCHEMA 的约束，
+ *  末尾带与助手同源的 memberLimits(role)（#1405），评测测的才是线上的真实输入 */
+export const planSystem = (role: Role): string => [
   '你是 CRM 数据平台的分析助手：成员提一条数据分析需求，你先判断怎么回答，输出一份分析计划。只输出一个符合给定 JSON Schema 的 JSON 对象，不要输出别的文字。',
   '成员的消息里依次是语义目录的第一层分组与相关分组的组内列表、按需求搜出的目录条目、可选中条目的版本与语义哈希、需求原文。',
-  '五种模式（mode 只能取这五个值之一）：',
-  ...PLAN_MODES.map(m => `- ${m}：${MODE_HELP[m]}。`),
+  `mode 只能取 ${PLAN_MODES.join(' / ')} 之一，怎么选按下面的规则与 validate_plan 的说明`,
+  // 与助手 systemPrompt 同一个判断：能起草定义的角色带 PLAN_MODE_RULE（tools.ts）
+  ...planModeLines(role),
   '计划 JSON 的字段（schemaVersion 恒为 1）：',
   '- selected：计划要用到的目录条目，每项 { id, version, semanticHash }——id 只能取「与需求相关的条目」里出现的，version 与 semanticHash 照抄「可选中条目」清单（实体、字段条目没有版本，不写 version）；用不上条目时给空数组。',
   `- request：成员的要求。dimensions 必填（按什么分组、汇总到什么粒度）；unit、timeMeaning、windowDays、grain 只在成员明确说了才写。unit 只能取 ${claimValues('unit')}，timeMeaning 只能取 ${claimValues('time_meaning')}；拿不准就不写 unit / timeMeaning。`,
@@ -245,6 +240,7 @@ const PLAN_SYSTEM = [
   // 与助手共用：validate_plan 的工具说明（含 PLAN_EXAMPLE）与发给模型的计划结构（产品里是该工具的 inputSchema）
   `计划会交给 validate_plan 校验。${VALIDATE_PLAN_DESCRIPTION}`,
   `计划 JSON 的完整结构（JSON Schema）：${JSON.stringify(schemaForModel(PLAN_SCHEMA))}`,
+  ...memberLimits(role),
 ].join('\n');
 
 /** 该条目写进计划 selected 时的依据：指标 / 标签 / 模板带版本，语义哈希按当前目录现算（validatePlan 会比对） */
@@ -259,7 +255,10 @@ export interface PlanCaseResult {
   mode: PlanMode | null;
   /** 期望模式（plan-modes.ts 的标注） */
   expected: PlanMode;
-  /** 模式一致为 true；不一致或解析失败为 false */
+  /** 最后一次校验的 status（#1464，validatePlan 的 check.status）；模型调用失败为 null，计划结构不合法时是 invalid */
+  status: PlanStatus | null;
+  /** #1464：期望 clarify 时判出要追问（status 是 needs_clarification）记对（与对话评测 conversation.ts 的 passed 同一判法）；
+   *  否则 mode 与期望一致且没判出追问记对；解析失败为 false */
   correct: boolean;
   /** 第 1 份计划就合格（validatePlan 的 status 不是 invalid） */
   firstPass: boolean;
@@ -278,6 +277,9 @@ const planOk = (check: PlanCheck) => check.status !== 'invalid';
  * 对齐产品的 validate_plan：callModel 只要求输出是对象（对应工具的 inputCheck），结构错误交给 validatePlan 逐条报告；
  * 不合格时把 planCheckText 回给模型要一份完整计划，最多 MAX_FIXES 次、合格即停。产品里 validate_plan 不计修正次数，限次数是评测的约定。
  * 修正回合里模型调用失败就停下，按最后一份计划计。mode 取最后一份计划，计划里的问题（版本 / 口径 / 可加性）只影响合格率、不影响模式这一列。
+ * #1464 起与线上同源：validatePlan 带本条检索的歧义判定（retrieve 用 judgeAmbiguity 算好的完整 Ambiguity，与线上 catalog_search 同一函数），
+ * 选中没有默认指向的歧义组条目时判 needs_clarification；#1475 起把成员原话（g.request）传给 validatePlan，「点了名的口径」按原话判；
+ * system 用 planSystem(role)，选模式文字与产品同一来源。
  * system 末尾带与助手同源的 memberLimits(role)（#1405）：查看者用例因此和线上一样知道「看不到数据源和源表」，不再把问源表 / 血缘的需求答成 draft_query
  */
 export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promise<PlanCaseResult> {
@@ -292,7 +294,7 @@ export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promis
     `# 需求\n\n${g.request}`,
   ].join('\n\n');
   const messages: LlmMessage[] = [
-    { role: 'system', content: [PLAN_SYSTEM, ...memberLimits(g.role)].join('\n') },
+    { role: 'system', content: planSystem(g.role) },
     { role: 'user', content: user },
   ];
   const retrieved = new Set(r.top);
@@ -302,9 +304,9 @@ export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promis
     out = await callModel<object>(provider, messages, { type: 'object' });
   } catch (e) {
     if (!(e instanceof LlmError)) throw e;
-    return { id: g.id, mode: null, expected, correct: false, firstPass: false, passed: false, fixes: 0, failed: { stage: 'model', message: e.message } };
+    return { id: g.id, mode: null, expected, status: null, correct: false, firstPass: false, passed: false, fixes: 0, failed: { stage: 'model', message: e.message } };
   }
-  let check = validatePlan(out, { catalog, retrieved });
+  let check = validatePlan(out, { catalog, retrieved, ambiguity: r.ambiguity, memberText: g.request });
   const firstPass = planOk(check);
   let fixes = 0;
   while (!planOk(check) && fixes < MAX_FIXES) {
@@ -319,11 +321,13 @@ export async function runPlanCase(provider: LlmProvider, g: GoldenEntry): Promis
       if (!(e instanceof LlmError)) throw e;
       break;
     }
-    check = validatePlan(out, { catalog, retrieved });
+    check = validatePlan(out, { catalog, retrieved, ambiguity: r.ambiguity, memberText: g.request });
   }
   const passed = planOk(check);
   const mode = check.plan?.mode ?? null;
+  // 期望 clarify 的按 status 记对（判出要追问就对，mode 不查）；其余模式要 mode 一致且没判出追问——与对话评测 conversation.ts 的 passed 同一判法
+  const correct = expected === 'clarify' ? check.status === 'needs_clarification' : mode === expected && check.status !== 'needs_clarification';
   return mode === null
-    ? { id: g.id, mode: null, expected, correct: false, firstPass, passed, fixes, failed: { stage: 'plan', message: `计划结构不合法（${check.issues.length} 个问题）：${check.issues[0]?.message ?? ''}` } }
-    : { id: g.id, mode, expected, correct: mode === expected, firstPass, passed, fixes };
+    ? { id: g.id, mode: null, expected, status: check.status, correct: false, firstPass, passed, fixes, failed: { stage: 'plan', message: `计划结构不合法（${check.issues.length} 个问题）：${check.issues[0]?.message ?? ''}` } }
+    : { id: g.id, mode, expected, status: check.status, correct, firstPass, passed, fixes };
 }

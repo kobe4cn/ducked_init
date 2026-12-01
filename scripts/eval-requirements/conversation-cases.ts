@@ -1,6 +1,7 @@
 // scripts/eval-requirements/conversation-cases.ts —— 按整条对话评测的 14 道题与期望（#1439 立骨架，#1452 补齐）：
 // 纯数据，不连库、不走模型。表 1 是新增 8 道——题面把黄金集里引用 fmcg 条目的改写成黄金目录里的同类情形，
-// 原题见 docs/test-plans/acceptance-plan.md 的 AI-PL1–7 与 AI-A2（917 行、940-946 行）；表 2 是旧题 6 道，题面与期望直接取黄金集与
+// 原题见 docs/test-plans/acceptance-plan.md 的 AI-PL1–7 与 AI-A2（各行的对应关系见该文件行尾的 `<!-- case:… -->` 标记，
+// test/eval-requirements-metrics.test.ts 会比对标记与这里的 mode / status 一致）；表 2 是旧题 6 道，题面与期望直接取黄金集与
 // PLAN_MODE_BY_ID。评测租户里 PL1、PL6、PL7 要用的口径声明与 gmv_365d 条目由 conversation.ts 的 seedEvalExtras 灌（决议 #1443 第 4 条）
 import type { PlanMode, PlanStatus } from '../../app/.server/catalog/plan';
 import { GOLDEN_ALL } from './golden';
@@ -25,7 +26,7 @@ const NEW_CASES: ConversationCase[] = [
   // 而且评测租户的订单映射（test/pipeline/identity-fixtures.ts 的三个 CRM / loyalty 订单映射）没映射 channel，silver 里这一列是空的。
   // 渠道是按业务说明猜的：期望计划里带一条未确认的假设（validate_plan 会把模型填的 confirmed 一律改成 false，#1438）
   { id: 'pl2-draft-def', question: '每个消费者近 180 天在天猫渠道的消费金额', mode: 'draft_definition', status: 'valid', unconfirmedAssumption: true },
-  // AI-PL3：DSL 只能算到统一消费者粒度，按城市汇总走工作台 SQL
+  // AI-PL3：每个城市一行的汇总，按 #1469 走工作台 SQL；与黄金集 paid-revenue-by-city 同为 draft_query
   { id: 'pl3-by-city', question: '近 365 天各城市的实收合计，按城市排序', mode: 'draft_query', status: 'valid' },
   // AI-PL4：「营收」命中几个口径不同的指标，要先追问
   { id: 'pl4-top100', question: '近一年营收最高的 100 个人', mode: 'clarify', status: 'needs_clarification' },
@@ -41,8 +42,8 @@ const NEW_CASES: ConversationCase[] = [
 
 /** 表 2：旧题 6 道。避开依赖 order_item 的题、viewer 题与 aov-ambiguous（它的候选在评测租户里被跳过），决议 #1443 第 4 条 */
 const OLD_IDS = [
-  'revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', // clarify 类
-  'churn-forecast', 'hourly-orders', 'revenue-yoy', // unsupported 类
+  'revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', 'revenue-yoy', // clarify 类（revenue-yoy 是 d 类的例外：同比工作台算得出，「营收」组没有默认指向，#1477）
+  'churn-forecast', 'hourly-orders', // unsupported 类
 ];
 
 /** 表 2 的期望 status：clarify 类要追问出 needs_clarification，unsupported 类要说明做不到 */

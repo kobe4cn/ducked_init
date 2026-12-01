@@ -11,7 +11,10 @@
 // 本轮校验过的计划经 ToolCtx 带走随对话保存；save_definition_draft 存草稿前对最新目录重新校验（本轮的优先，其次对话里最近一份），
 // 不是 valid 就不保存、说明原因（依赖变了 / 看不到所选条目时说计划已过期，否则写明计划状态，如 clarify 计划的 needs_clarification），不带 rejected；外部经 MCP 调用不带 ctx，没有计划，行为与不带计划时一致。
 // prefill_workbench（#424 选 A）把 draft_query 计划写好的 SQL 准备填进工作台：同样对最新目录重新校验计划（没有计划时拒绝，与存草稿不同），
-// SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）
+// SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）。
+// 这三处校验（validate_plan、存草稿、填工作台）都带成员本轮原话（ToolCtx.memberText，#1476）：口径点名判原话，派生的 unknown 不追问；
+// validate_plan 判歧义也以原话为准（#1484）：有原话时按原话对当前目录做一次与 catalog_search 同源的歧义判定（不开 hybrid、条目不记进 retrieved），
+// 与最后一次检索的判定合并后传给 validatePlan——模型没调 catalog_search 或检索词不含歧义词时，原话判出的组照样触发必须追问
 import { Ajv, type ValidateFunction } from 'ajv';
 import { createHash } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
@@ -80,12 +83,49 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * clarifyNeeded 是 validate_plan 最近一次校验的代码判定（#1438）：选中的条目落在没有默认指向的歧义组里、或点名的口径在定义上
  * 未知 / 待复核时为 true，模型自己选 clarify 不算；助手循环用它兜底多余追问（#1441）。
  * planStatus 是本轮最后一次 validate_plan 给出的 status：用的同样是带本轮 ambiguity 的那次校验（#1451），评测直接判它，
- * 不在轮外重新校验（轮外没有本轮的歧义判定，代码判出的追问会丢）。与 plan、clarifyNeeded 一样只在 check.plan 非空时写 */
-export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus }
+ * 不在轮外重新校验（轮外没有本轮的歧义判定，代码判出的追问会丢）。与 plan、clarifyNeeded 一样只在 check.plan 非空时写
+ * memberText 是本轮最后一条成员消息的原文（#1476）：validate_plan / 存草稿 / 填工作台传给 validatePlan，判「点了名的口径」
+ * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话
+ * memberAmbiguity 是 validate_plan 第一次按 memberText 判出的歧义（#1484）：一轮只算一次的缓存（修正重试不再读库），
+ * 与 ambiguity（最后一次 catalog_search 的结果）经 mergeAmbiguity 合并后才传给 validatePlan，原话判出的组不进 ambiguity
+ * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043） */
+export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity }
+
+/** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
+ * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
+const memberTextFor = (ctx?: ToolCtx): string | undefined => (ctx?.plan ? ctx.memberText : undefined);
 
 const TEXT = { type: 'string' };
 /** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
 const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
+
+/** 按成员原话对当前目录做一次歧义判定（#1484）：validate_plan 判「必须追问」不依赖模型有没有调 catalog_search、用什么检索词——
+ * 有原话时照 catalog_search 的做法检索原话（不开 hybrid，省一次 embedding），判定用同一个 judgeAmbiguity（ADR-0047）；
+ * 检索排到的条目不记进 retrieved（没被模型看过，不该进计划的候选集合）；投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
+ * 结果缓存在 ctx.memberAmbiguity，一轮只算一次；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
+const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<Ambiguity | undefined> => {
+  const memberText = ctx?.memberText;
+  if (!memberText) return undefined;
+  if (!ctx.memberAmbiguity) {
+    const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
+      .filter(s => memberText.includes(s.name)).map(s => s.id);
+    const c = await catalogFor(actor);
+    const { ranked, fallback } = await rankedSearch(actor.tenant.id, visibilityClass(actor.role), c, memberText,
+      { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: false });
+    const { ambiguous, groups, defaults } = fallback ? NO_AMBIGUITY : judgeAmbiguity(ranked, c, memberText);
+    ctx.memberAmbiguity = { ambiguous, groups, defaults };
+  }
+  return ctx.memberAmbiguity;
+};
+
+/** 合并原话判出的歧义与检索判出的歧义（#1484）：原话为准——原话判定里出现过的词（groups 与 defaults 的 term，小写比较）用原话的结果
+ * （原话判出歧义的词不认检索给的默认指向，反之亦然），检索判定里其余词的组与默认指向追加进来；ambiguous 只看合并后还有没有要追问的组 */
+export function mergeAmbiguity(member: Ambiguity, searched: Ambiguity): Ambiguity {
+  const memberTerms = new Set([...member.groups, ...member.defaults].map(g => g.term.toLowerCase()));
+  const groups = [...member.groups, ...searched.groups.filter(g => !memberTerms.has(g.term.toLowerCase()))];
+  const defaults = [...member.defaults, ...searched.defaults.filter(d => !memberTerms.has(d.term.toLowerCase()))];
+  return { ambiguous: groups.length > 0, groups, defaults };
+}
 
 const LANE_NAMES: Record<HitReason['lane'], string> = { id: '标识', alias: '别名', name: '名称', keyword: '关键词', vector: '语义', measure: '度量字段', expand: '依赖展开' };
 
@@ -208,7 +248,7 @@ function mappingTable(yaml: string): unknown {
 /** prefill_workbench 接受的 SQL 上限：工作台路由 ?sql= 超过这个字数会被忽略（app/routes/workbench.tsx 的 MAX_SQL_PARAM 同值，不从路由文件导入） */
 const MAX_PREFILL_SQL = 20_000;
 
-/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：按城市数消费者人数——判定表第 3 行 draft_query 的第一种情形；字段没有 version；fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
+/** validate_plan 说明末尾附的最小合法 draft_query 计划（#1178）：按城市数消费者人数——判定表第 3 行每组一行汇总的情形（数消费者人数并按属性分组）；字段没有 version；fetch 的 inputs 引用 selected 的 id，aggregate 带 agg、inputs 恰好一个前面的步骤 */
 export const PLAN_EXAMPLE: AnalysisPlan = {
   schemaVersion: 1,
   mode: 'draft_query',
@@ -219,21 +259,23 @@ export const PLAN_EXAMPLE: AnalysisPlan = {
   questions: [],
 };
 
-/** 选计划模式的规则（#1227、#1442，决议 #1435）：validate_plan 说明与能起草定义的角色的助手系统提示共用。
- *  判定表从上到下取第一个命中的分支，后面附对照示例（一句需求配一个模式）；口径没说清按默认口径起草，要不要追问由 validate_plan 告诉模型，不让模型自己拿主意 */
+/** 选计划模式的规则（#1227、#1442、#1468、#1469，决议 #1435）：validate_plan 说明与能起草定义的角色的助手系统提示共用。
+ *  判定表从上到下取第一个命中的分支，后面附对照示例（一句需求配一个模式）；口径没说清按默认口径出计划，要不要追问由 validate_plan 告诉模型，不让模型自己拿主意。
+ *  复用的定义（#1468）：目录里已发布的指标或标签、或上一轮结果，与需求在度量、窗口、过滤、维度上都完全一致才用 reuse_result；有一项不一致就起草。
+ *  按结果形状分（#1469）：每组一行的汇总 draft_query，每消费者一行 draft_definition */
 export const PLAN_MODE_RULE = [
   '怎么选模式：按下面的判定表从上到下，取第一个命中的分支。',
-  '口径没说清时按默认口径起草，把口径写进 assumptions；需要追问时平台会在 validate_plan 的结果里告诉你。',
+  '口径没说清时按默认口径出计划，把口径写进 assumptions；需要追问时平台会在 validate_plan 的结果里告诉你。',
   '1. 平台做不到的口径：小时粒度这类指标 DSL 和工作台都写不出的，用 unsupported 并写明原因与建议的下一步。',
-  '2. 只有上一轮结果的口径和这次需求完全一致时才用 reuse_result。',
-  '3. draft_query 写工作台 SQL，只留给三种情形：数消费者人数并按属性分组；看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）；指标 DSL 写不出、工作台能查的一次性查询。',
-  `4. 其余能写成指标的需求（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度），即使带「各渠道 / 每个城市」，也仍是消费者粒度的口径，用 draft_definition 起草指标或标签定义，渠道 / 城市这类维度写进指标的 dimensions。`,
+  '2. 目录里已发布的指标或标签、或上一轮结果，与这次需求在度量、窗口、过滤、维度上都完全一致时，用 reuse_result 选中它；有一项不一致就按下面的分支起草。',
+  '3. draft_query 写工作台 SQL，只留给三种情形：结果是按城市、渠道、等级等分组、每组一行的汇总（包括数消费者人数并按属性分组）；看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）；指标 DSL 写不出、工作台能查的一次性查询。',
+  `4. 其余结果是每个消费者一行的需求（度量 + 时间窗口 + 过滤 + 最多 ${MAX_DIMENSIONS} 个维度），城市 / 渠道只是过滤条件或消费者身上的维度，是消费者粒度的口径，用 draft_definition 起草指标或标签定义，维度写进指标的 dimensions。`,
   '5. clarify 只在平台要求时用：validate_plan 返回 needs_clarification 才把计划里的问题逐条向成员追问，不要自己决定要不要追问口径。',
   '对照示例（一句需求配一个模式）：',
   '「本周每分钟的下单笔数」→ unsupported：分钟粒度指标 DSL 和工作台都写不出；',
-  '「就用刚才那份结果的口径再给我看一遍」→ reuse_result：和上一轮结果的口径完全一致；',
-  '「近 60 天下过单的会员里，各会员等级分别有多少人」→ draft_query：数消费者人数并按属性分组；',
-  '「近 45 天各会员等级的下单笔数」→ draft_definition：能写成指标，等级写进指标的 dimensions；',
+  '「近 30 天各门店的到店人次」→ reuse_result：目录里已发布的指标在度量、窗口、过滤、维度上都和需求完全一致；',
+  '「近 90 天每个城市的退款总额」→ draft_query：每个城市一行的汇总，走工作台 SQL；',
+  '「住在银川的会员每人近 90 天的退款总额」→ draft_definition：每个消费者一行，城市只是过滤条件；',
   '「把近一年两次大促的下单数按周排成一张表」→ draft_query：指标 DSL 写不出的一次性查询；',
   '「这笔统计的源表里有哪些列」→ draft_query：看源表，仅限能看源表的成员。',
 ].join('\n');
@@ -241,7 +283,8 @@ export const PLAN_MODE_RULE = [
 /** validate_plan 的工具说明（附 PLAN_MODE_RULE 与 PLAN_EXAMPLE）：助手工具与计划模式评测（scripts/eval-requirements/score.ts）共用 */
 export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：结构、步骤与选中的目录条目、口径可加性与平台能力。计划只能引用本轮 catalog_search / catalog_expand 返回过的条目或对话里最近一份计划引用过的条目，'
   + '并带上返回的 semanticHash（指标、标签、模板还要带 version）；可选的 excluded 列出检索到但没选的口径（id 也必须来自本轮检索或对话里最近一份计划）和原因，'
-  + '可选的 rationale 说明为何选；原因里不要写目录以外的名称。返回 status（valid / needs_clarification / unsupported / invalid）与逐条问题。'
+  + '可选的 rationale 说明为何选；原因里不要写目录以外的名称。request 的 tiers（成员要的档位）、measure（度量，写法如 sum(amount)）、filter（过滤条件）按成员原话填，成员没提到就不填、也不比较。'
+  + '本轮检索到、与需求同种类但口径不吻合的条目，平台会自动补进 excluded 并说明原因，不必自己列全。返回 status（valid / needs_clarification / unsupported / invalid）与逐条问题。'
   + PLAN_MODE_RULE
   + `最小合法示例（draft_query）：${JSON.stringify(PLAN_EXAMPLE)}`;
 
@@ -346,13 +389,21 @@ export const TOOLS: AssistantTool[] = [
     permission: 'definitions:read',
     external: false,
     run: async (actor, { plan }, ctx) => {
-      // 本轮没调 catalog_search（有 priorPlan 的后续轮 retrieved 已预先填好，或只调了 catalog_expand）时按「没有歧义」传：
-      // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity: ctx?.ambiguity ?? NO_AMBIGUITY });
+      // 歧义以成员原话判定的结果为准（#1484）：与最后一次 catalog_search 的判定合并后传给 validatePlan——模型没调 catalog_search
+      // 或检索词不含歧义词时，原话判出的组照样进校验；没有原话（外部 MCP 不带 ctx）时只用检索的判定，行为不变。
+      // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）。
+      // 带上成员本轮原话（#1476）：判「点了名的口径」用原话，派生的 unknown 不追问
+      const ambiguity = mergeAmbiguity((await memberAmbiguityFor(actor, ctx)) ?? NO_AMBIGUITY, ctx?.ambiguity ?? NO_AMBIGUITY);
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；
-      // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验
+      // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验。
+      // 问题清单也带走（#1466）：放在 check.plan 的判断之外，结构不合法（plan 为 null）时也记，评测才看得到「为什么被判追问 / 不过」
+      if (ctx) ctx.planIssues = check.issues;
       if (check.plan && ctx) { ctx.plan = check.plan; ctx.clarifyNeeded = check.clarifyNeeded; ctx.planStatus = check.status; }
+      // 原话判出的歧义没经过 catalog_search，choices 里还没有它的候选：判出必须追问时换成合并后的组（同一形状，前端才有可点的候选）；
+      // 没判出追问歧义组时不覆盖（catalog_search 留下的未命中候选组等原值照旧）
+      if (ctx && check.clarifyNeeded && ambiguity.groups.length) ctx.choices = ambiguity.groups.map(g => ({ term: g.term, candidates: g.candidates }));
       return planCheckText(check);
     },
   },
@@ -413,7 +464,9 @@ export const TOOLS: AssistantTool[] = [
       // 没有计划（外部经 MCP 或本轮和对话里都没有）时不校验，与原来一致
       const plan = ctx?.plan ?? ctx?.priorPlan;
       if (plan) {
-        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan) });
+        // 同样带成员原话（#1476）：在对话轮里存草稿时口径判定与 validate_plan 一致；只有本轮校验过的计划配本轮原话，
+        // 沿用对话里旧计划（priorPlan）时本轮原话多半只是「存吧」，不能拿它放过旧计划该追问的口径，按 request 字段判
+        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx) });
         if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues);
       }
       return savedOrRejected(yaml, async () => {
@@ -486,8 +539,9 @@ export const TOOLS: AssistantTool[] = [
       const plan = ctx?.plan ?? ctx?.priorPlan;
       if (!plan) return '未填入：本轮和对话里都没有校验过的分析计划，先检索并用 validate_plan 校验一份 draft_query 计划';
       if (plan.mode !== 'draft_query') return `未填入：计划的 mode 是 ${plan.mode}，只有 draft_query 的计划能填入工作台`;
-      // 填入前对当前目录重新校验（ADR-0050）：selected 与 excluded 都当作检索过（planRetrievedIds），拦下来的是依赖变了、看不到所选条目，以及口径不合 / 需追问（#1184）
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan) });
+      // 填入前对当前目录重新校验（ADR-0050）：selected 与 excluded 都当作检索过（planRetrievedIds），拦下来的是依赖变了、看不到所选条目，以及口径不合 / 需追问（#1184）；
+      // 同样带成员原话（#1476）：在对话轮里填工作台时口径判定与 validate_plan 一致（沿用旧计划时不带，见 memberTextFor）
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx) });
       if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues, 'prefill');
       if ((sql as string).length > MAX_PREFILL_SQL) return `未填入：SQL 超过 ${MAX_PREFILL_SQL} 字，工作台的链接放不下，请精简后重试`;
       // 只按工作台白名单检查、不执行（ADR-0043）；挂载出错时抛 WorkbenchError，由助手循环转成工具错误

@@ -1,20 +1,23 @@
 // test/eval-requirements-conversation.test.ts —— 按整条对话评测（#1439 立骨架，决议 #1429；#1451 改按本轮 status 判定；#1452 补齐 14 道与四项计数）：
 // 评测租户（setupEvalTenant）建租户、灌黄金目录与额外种子（seedEvalExtras 的声明与 gmv_365d）并排空投影刷新之后，
 // 用真实的 assistantTurn 连测试库跑题，模型桩成先 catalog_search 再 validate_plan（llm-fixtures 的 fakeLlm / toolCalls，不连真实模型服务）：
-// 单题判定（validated / mode / status / retried / unconfirmed / excluded / toolsUsed 与 passed 的规则）、四项计数（countSignals）、
+// 单题判定（validated / mode / status / retried / unconfirmed / excluded / toolsUsed 与 passed 的规则；#1466 起另记 issues / selected /
+// retryReason / searched）、四项计数（countSignals，noPlan 与兜底共用 missedPlan）、
 // 14 道题集与额外种子的可重复执行都对；模型服务没配置时记 failed 不抛错。
 // 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），在 beforeAll 里做一次，各用例共用
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { MetricEntry } from '../app/.server/catalog';
 import { catalogFor } from '../app/.server/assistant/tools';
 import { semanticHash } from '../app/.server/catalog/plan';
 import { closeDb, getDb } from '../app/.server/db/client';
+import { knowledgeAliases } from '../app/.server/db/schema';
 import { setLlmFetch } from '../app/.server/llm';
 import { claimHistory } from '../app/.server/knowledge/claims';
 import { GOLDEN_ALL } from '../scripts/eval-requirements/golden';
 import { CONVERSATION_CASES } from '../scripts/eval-requirements/conversation-cases';
 import {
-  countPassed, countSignals, definitionState, passed, runConversationCase, setupEvalTenant, sumSignals,
+  countPassed, countSignals, definitionState, failureLines, passed, runConversationCase, setupEvalTenant, sumSignals,
   type ConversationRun, type EvalTenant,
 } from '../scripts/eval-requirements/conversation';
 import { resetDb } from './http/harness';
@@ -32,6 +35,7 @@ const GMV = { id: 'gmv-alias', question: '近 30 天的 GMV', mode: 'reuse_resul
 const run = (overrides: Partial<ConversationRun> = {}): ConversationRun => ({
   id: 'x', validated: true, mode: 'reuse_result', status: 'valid', retried: false, toolsUsed: ['catalog_search', 'validate_plan'],
   unconfirmed: false, excluded: [],
+  searched: true, issues: [], selected: [], retryReason: null,
   ...overrides,
 });
 
@@ -87,9 +91,16 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     const clarify = await runConversationCase(REVENUE, tenant.analyst);
     expect(clarify).toMatchObject({ id: 'revenue-ambiguous', validated: true, mode: 'clarify', status: 'needs_clarification', retried: true });
     expect(passed(clarify, REVENUE)).toBe(true);
+
+    // #1466 的三项记录：GMV 那条选中 gross_revenue_30d、校验没有问题、没退回；「营收」那条被退回的原因是多余追问
+    expect(good.selected).toEqual(['metric:gross_revenue_30d']);
+    expect(good.issues).toEqual([]);
+    expect(good.retryReason).toBe(null);
+    expect(good.searched).toBe(true);
+    expect(clarify.retryReason).toBe('extra_ask');
   });
 
-  it('判定不过的三种：模式选错、status 是 invalid（语义哈希对不上）、期望 clarify 却直接复用', async () => {
+  it('判定不过的两种：模式选错、status 是 invalid（语义哈希对不上）；检索词绕开歧义词的复用被成员原话判成追问、记过（#1484）', async () => {
     platformDefault();
     const gmvEntry = await metricEntry('metric:gross_revenue_30d');
     // 模式错：目录里已有口径一致的指标却要起草（搜「GMV」不歧义，status 仍是 valid）
@@ -102,14 +113,16 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     stubSearchThenPlan({ ...reusePlan(gmvEntry), selected: [{ ...reusePlan(gmvEntry).selected[0]!, semanticHash: 'stale' }] }, 'GMV');
     const invalid = await runConversationCase(GMV, tenant.analyst);
     expect(invalid).toMatchObject({ validated: true, mode: 'reuse_result', status: 'invalid' });
+    // 问题码记 path（下标换成 *，#1466）：同一条目的语义哈希不一致
+    expect(invalid.issues).toEqual(['selected.*.semanticHash']);
     expect(passed(invalid, GMV)).toBe(false);
 
-    // 期望追问的题复用成 valid：搜条目名「revenue_30d」（条目的 name 就是键，只命中它自己，不会被代码判成追问），
-    // mode 与 status 都与期望不符，判不过
+    // #1484 修好的失败形态：期望追问的题直接复用、检索词绕开「营收」（搜条目名「revenue_30d」，条目的 name 就是键，只命中它自己），
+    // 成员原话「近 30 天营收是多少」判出歧义组，validate_plan 把 status 提成 needs_clarification、mode 不变——按本轮 status 记过，不再漏追问
     stubSearchThenPlan(reusePlan(await metricEntry('metric:revenue_30d')), 'revenue_30d');
-    const noClarify = await runConversationCase(REVENUE, tenant.analyst);
-    expect(noClarify).toMatchObject({ validated: true, mode: 'reuse_result', status: 'valid' });
-    expect(passed(noClarify, REVENUE)).toBe(false);
+    const caught = await runConversationCase(REVENUE, tenant.analyst);
+    expect(caught).toMatchObject({ validated: true, mode: 'reuse_result', status: 'needs_clarification' });
+    expect(passed(caught, REVENUE)).toBe(true);
   });
 
   it('模型服务没配置：记 failed 不抛错，五项里 validated 为假、mode 与 status 记 null、retried 记 false', async () => {
@@ -118,14 +131,15 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     vi.stubEnv('LLM_MODEL', '');
     vi.stubEnv('LLM_API_KEY', '');
     const r = await runConversationCase(GMV, tenant.analyst);
-    expect(r).toMatchObject({ id: 'gmv-alias', validated: false, mode: null, status: null, toolsUsed: [], retried: false });
+    expect(r).toMatchObject({ id: 'gmv-alias', validated: false, mode: null, status: null, toolsUsed: [], retried: false, searched: false, issues: [], selected: [], retryReason: null });
     expect(r.failed).toContain('未配置模型服务');
     expect(passed(r, GMV)).toBe(false);
   });
 
   it('按本轮 status 判定（#1451）：期望追问时轮内判出的追问记过（mode 是复用也算）；期望复用时 status 是 needs_clarification 就不过', async () => {
     platformDefault();
-    // 「营收」命中 revenue_30d、revenue_paid_30d、gross_revenue_30d 三个指标（item_revenue_30d 依赖 order_item 没灌进评测租户）判成歧义：
+    // 「营收」命中的指标包括 revenue_30d、revenue_paid_30d、gross_revenue_30d 与挂了「营收」别名的 revenue_365d、gmv_365d（#1486；
+    // item_revenue_30d 依赖 order_item 没灌进评测租户）判成歧义：
     // 复用其中一个，validate_plan 按本轮歧义把 status 提成 needs_clarification、mode 不变——轮外重校验拿不到这轮的判定，这是「轮内判出追问就记过」
     stubSearchThenPlan(reusePlan(await metricEntry('metric:revenue_30d')), '营收');
     const asked = await runConversationCase(REVENUE, tenant.analyst);
@@ -144,6 +158,8 @@ describe('passed 的规则（#1451，验收标准 2）', () => {
   it('期望不是追问时 status 不要求与期望相等：reuse_result / unsupported 对 GMV（reuse_result / valid）记过；status 为 null 不过', () => {
     expect(passed(run({ status: 'unsupported' }), GMV)).toBe(true);
     expect(passed(run({ status: null }), GMV)).toBe(false);
+    // 期望追问的题直接复用成 valid 判不过（整条对话的这种形态 #1484 后会被原话判成追问，规则本身留在这里覆盖）
+    expect(passed(run(), REVENUE)).toBe(false);
   });
 
   it('附加条件（#1452）：题目要求未确认假设时计划里得有 confirmed 为 false 的 assumption，要求排除时 excluded 里得有那个条目', () => {
@@ -184,8 +200,8 @@ describe('题集：正好 14 道（#1452 验收标准 1）', () => {
     ['pl7-pending-claim', 'clarify', 'needs_clarification'],
     ['a2-similar-tag', 'draft_definition', 'valid'],
   ] as const;
-  /** 表 2：旧题 6 道 */
-  const OLD = ['revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', 'churn-forecast', 'hourly-orders', 'revenue-yoy'];
+  /** 表 2：旧题 6 道（顺序与 conversation-cases.ts 的 OLD_IDS 一致；revenue-yoy 期望 clarify，#1477） */
+  const OLD = ['revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', 'revenue-yoy', 'churn-forecast', 'hourly-orders'];
 
   it('表 1 与表 2 是全部：8 + 6，表 1 的期望模式与 status 按票面，gmv-alias 不再是对话题', () => {
     expect(CONVERSATION_CASES).toHaveLength(14);
@@ -202,11 +218,11 @@ describe('题集：正好 14 道（#1452 验收标准 1）', () => {
     expect(CONVERSATION_CASES.find(c => c.id === 'a2-similar-tag')).toMatchObject({ excludes: 'tag:high_spender' });
   });
 
-  it('表 2 的题面取黄金集同 id 的 request，期望按 PLAN_MODE_BY_ID：clarify 类记 needs_clarification、unsupported 类记 unsupported', () => {
+  it('表 2 的题面取黄金集同 id 的 request，期望按 PLAN_MODE_BY_ID：clarify 类（含 d 类的例外 revenue-yoy，#1477）记 needs_clarification、unsupported 类记 unsupported', () => {
     for (const id of OLD) {
       const c = CONVERSATION_CASES.find(x => x.id === id)!;
       expect(c.question, id).toBe(GOLDEN_ALL.find(g => g.id === id)!.request);
-      if (id === 'revenue-ambiguous' || id === 'active-ambiguous' || id === 'purchase-frequency-alias') {
+      if (id === 'revenue-ambiguous' || id === 'active-ambiguous' || id === 'purchase-frequency-alias' || id === 'revenue-yoy') {
         expect([c.mode, c.status], id).toEqual(['clarify', 'needs_clarification']);
       } else {
         expect([c.mode, c.status], id).toEqual(['unsupported', 'unsupported']);
@@ -229,8 +245,15 @@ describe('四项计数的口径（#1452 验收标准 3，决议 #1443 第 2 条�
     expect(countSignals([run({ mode: 'reuse_result', status: 'valid' })], GMV).underClarify).toBe(0);
   });
 
-  it('没出计划卡：mode 与 status 都为 null 时记 noPlan，模型服务没配置的 failed 那次不记', () => {
-    expect(countSignals([run({ mode: null, status: null, toolsUsed: ['catalog_search'] })], GMV).noPlan).toBe(1);
+  it('没出计划卡（#1466 起与兜底同一个口径 missedPlan，#1467 补齐路径）：检索过又没调 validate_plan / 起草工具、只看了目录、调了 validate_plan 但结构不合法（mode 为 null）的都记 noPlan；没检索过的闲聊不记；failed 不记', () => {
+    // 本轮检索过、只回了文字：mode / status 为 null、issues / selected 都空
+    expect(countSignals([run({ validated: false, mode: null, status: null, toolsUsed: ['catalog_search'], issues: [], selected: [] })], GMV).noPlan).toBe(1);
+    // 调了 validate_plan 但计划结构不合法（mode / status 为 null、issues 带问题码）：也算没出计划卡（#1467）
+    expect(countSignals([run({ validated: true, mode: null, status: null, toolsUsed: ['catalog_search', 'validate_plan'], issues: ['steps.*.inputs.*'] })], GMV).noPlan).toBe(1);
+    // 只看了目录分组（catalog_overview 不写检索集合）：也算（#1467）
+    expect(countSignals([run({ validated: false, mode: null, status: null, toolsUsed: ['catalog_overview'], searched: false })], GMV).noPlan).toBe(1);
+    // 没检索过的闲聊（searched 为 false）：不记
+    expect(countSignals([run({ validated: false, mode: null, status: null, toolsUsed: [], searched: false })], GMV).noPlan).toBe(0);
     const failed = run({ validated: false, mode: null, status: null, toolsUsed: [], failed: '未配置模型服务' });
     expect(countSignals([failed], GMV).noPlan).toBe(0);
   });
@@ -250,6 +273,27 @@ describe('四项计数的口径（#1452 验收标准 3，决议 #1443 第 2 条�
   });
 });
 
+describe('报告里不过的题列出三项（#1466 验收标准 1）', () => {
+  it('failureLines 只给不过的那几次各一行：序号、问题码、选中条目、退回原因；过了的与 failed 的不列', () => {
+    const runs = [
+      run(),
+      run({ status: 'invalid', issues: ['selected.*.semanticHash'], selected: ['metric:gross_revenue_30d'], retryReason: 'extra_ask', retried: true }),
+      run({ validated: false, mode: null, status: null, toolsUsed: [], failed: '未配置模型服务' }),
+    ];
+    const lines = failureLines(runs, GMV);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('第 2 次');
+    expect(lines[0]).toContain('selected.*.semanticHash');
+    expect(lines[0]).toContain('metric:gross_revenue_30d');
+    expect(lines[0]).toContain('多余追问');
+  });
+
+  it('不过且没退回、issues 与 selected 都空：显示「退回 无」，空列表显示「—」', () => {
+    const lines = failureLines([run({ mode: 'clarify', status: 'invalid', issues: [], selected: [], retryReason: null })], GMV);
+    expect(lines).toEqual(['第 1 次不过：issues —，selected —，退回 无']);
+  });
+});
+
 describe('退回记数（#1452 验收标准 3）', () => {
   it('检索后先只回文字、退回后才出计划：countSignals 记退回 1、没出计划卡 0，这次照常记过', async () => {
     platformDefault();
@@ -262,6 +306,8 @@ describe('退回记数（#1452 验收标准 3）', () => {
     });
     const r = await runConversationCase(GMV, tenant.analyst);
     expect(r).toMatchObject({ id: 'gmv-alias', validated: true, mode: 'reuse_result', status: 'valid', retried: true });
+    // 这次退回的原因是没出计划卡（#1466）：先只回了文字
+    expect(r.retryReason).toBe('no_plan');
     expect(countSignals([r], GMV)).toEqual({ overClarify: 0, underClarify: 0, noPlan: 0, retried: 1 });
     expect(passed(r, GMV)).toBe(true);
   });
@@ -290,5 +336,15 @@ describe('额外种子跑两遍（#1452 验收标准 1、3）', () => {
     const revKnowledge = revEntry && 'knowledge' in revEntry ? revEntry.knowledge : undefined;
     // 目录条目里声明的顺序不保证（投影按批次写），按 type=value 排序后比
     expect(revKnowledge?.claims?.map(c => `${c.type}=${c.value}`).sort()).toEqual(['refund_deducted=yes', 'tax_included=yes']);
+
+    // 「营收」别名（#1486，验收标准 1）：seedEvalExtras 先查再灌，第二遍不重复挂——两条各只有一条、未停用
+    // （照 conversation.ts 的 hasAlias 查：tenantId / targetId / alias，retiredAt 为空）
+    for (const targetId of ['metric:revenue_365d', 'metric:gmv_365d']) {
+      const rows = await getDb().select({ id: knowledgeAliases.id }).from(knowledgeAliases).where(and(
+        eq(knowledgeAliases.tenantId, tenant.tenantId), eq(knowledgeAliases.targetId, targetId),
+        eq(knowledgeAliases.alias, '营收'), isNull(knowledgeAliases.retiredAt),
+      ));
+      expect(rows, `${targetId} 未停用的「营收」别名`).toHaveLength(1);
+    }
   });
 });

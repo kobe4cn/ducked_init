@@ -2,7 +2,7 @@
 // 每条算 Recall@20 与追问判定，再按失败类型 a–d 与合计分组。test/retrieval-golden.test.ts 的逐条断言与 pnpm eval:requirements 共用这里，
 // 两边的 Recall@20 是同一算法。追问按服务端的歧义判定算（ADR-0047：歧义由服务端发现，不交给模型），「该追问」= 标注了 clarify。
 // 行里另带计划模式的期望（plan-modes.ts）与模型结果（跑过 runPlanCase 的 planned 为 true、解析出的模式填进 mode，失败时 mode 为 null 但仍算跑过，#423、ADR-0050），
-// 分组多算一个模式正确率。
+// 分组多算一个模式正确率——#1464 起按行里的 correct（runPlanCase 的判法：期望 clarify 的判出追问就算对）数，不再比 mode 与期望。
 // 纯函数，不读库、不走模型
 import type { Catalog } from '../../app/.server/catalog';
 import { deriveProjection, visibleCatalog, type ProjectionClass } from '../../app/.server/catalog/projection';
@@ -61,6 +61,8 @@ export interface RetrievalRow {
   mode: PlanMode | null;
   /** 期望的计划模式（plan-modes.ts 的标注） */
   expectedMode: PlanMode;
+  /** 按期望计分记对（runPlanCase 的 correct，#1464：期望 clarify 的判出追问就算对，其余要 mode 一致且没判出追问）；没跑模型为 false */
+  correct: boolean;
   /** 第 1 份计划合格（runPlanCase 的 firstPass，#1226）；没跑模型为 false */
   firstPass: boolean;
   /** 最后一份计划合格（含修正后合格，runPlanCase 的 passed）；没跑模型为 false */
@@ -72,7 +74,7 @@ export const retrievalRows = (gs: GoldenEntry[], vectors?: RetrievalVectors): Re
   const mode = expectedMode(g);
   return {
     id: g.id, type: g.failure_type, holdout: g.holdout, recall: recallAt(g, r), top1: r.top[0] ?? null,
-    asked: r.ambiguous, shouldAsk: g.clarify !== null && mode !== 'unsupported', planned: false, mode: null, expectedMode: mode, firstPass: false, passed: false,
+    asked: r.ambiguous, shouldAsk: g.clarify !== null && mode !== 'unsupported', planned: false, mode: null, expectedMode: mode, firstPass: false, passed: false, correct: false,
   };
 });
 
@@ -84,7 +86,7 @@ export interface GroupStats {
   clarifyAccuracy: number;
   /** 应追问的条目里追问了的比例；期望模式为 unsupported 的条目不算应追问（d 类全部如此，d 组因此为 null）；组里没有应追问的条目时为 null */
   clarifyRecall: number | null;
-  /** 计划模式与期望一致的条数 / 跑过模型的条数（planned，#423，ADR-0050；跑了但失败的 mode 为 null，算错、进分母）；组里一条都没跑模型时为 null */
+  /** 按期望计分记对的条数 / 跑过模型的条数（planned，#423，ADR-0050；#1464 起按 correct 数，不再比 mode 与期望；跑了但失败的 mode 为 null，算错、进分母）；组里一条都没跑模型时为 null */
   modeAccuracy: number | null;
   /** 第 1 份计划就合格的条数 / 跑过模型的条数（#1226，分母同 modeAccuracy）；组里一条都没跑模型时为 null */
   firstPassRate: number | null;
@@ -105,7 +107,7 @@ function stats(rows: RetrievalRow[]): GroupStats {
     recall: mean(rows.flatMap(r => (r.recall === null ? [] : [r.recall]))),
     clarifyAccuracy: rows.length ? rows.filter(r => r.asked === r.shouldAsk).length / rows.length : 1,
     clarifyRecall: should.length ? should.filter(r => r.asked).length / should.length : null,
-    modeAccuracy: planned.length ? planned.filter(r => r.mode === r.expectedMode).length / planned.length : null,
+    modeAccuracy: planned.length ? planned.filter(r => r.correct).length / planned.length : null,
     firstPassRate: planned.length ? planned.filter(r => r.firstPass).length / planned.length : null,
     fixedPassRate: planned.length ? planned.filter(r => r.passed).length / planned.length : null,
   };

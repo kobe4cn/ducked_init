@@ -46,6 +46,21 @@ async function freshSource() {
   return { tenantId, sourceId: id };
 }
 
+/** 登记、采集带只追加表 scan_log（有主键、created_at、无更新时间列）的数据源：created_at 是 appendOnly 候选（#1404） */
+async function appendOnlySource() {
+  const tenantId = await newTenant('acme');
+  const engineer = await memberOf(tenantId, 'de@acme.com', 'data_engineer');
+  const input = await pgSourceInput(READER, 'shop-db');
+  await grantOnSource(`
+    CREATE TABLE shop.scan_log (id VARCHAR PRIMARY KEY, store text, created_at TIMESTAMP NOT NULL);
+    INSERT INTO shop.scan_log VALUES ('S1', '门店', TIMESTAMP '2024-06-01');
+    GRANT SELECT ON shop.scan_log TO ${READER.user};`);
+  const { id } = await registerSource(engineer, input);
+  await selectAllTables(engineer, id);
+  await drain();
+  return { tenantId, sourceId: id };
+}
+
 /** 水合数据里的 script 会带中文词典键（键就是中文原文），语言切换选项的「中文」按母语名显示（ADR-0060），断言前都去掉 */
 const stripScripts = (html: string) => html.replace(/<script[\s\S]*?<\/script>/g, '').replace(/<form[^>]*action="\/locale"[\s\S]*?<\/form>/g, '');
 
@@ -226,6 +241,21 @@ describe('英文界面：数据源详情页（二）', () => {
     expect(html).toContain('Check on the whole source table and confirm');
   });
 
+  it('只追加表的创建时间候选类型标签是 Created（#1404），reason 是采集原文照常保留', async () => {
+    vi.stubEnv('CRM_ENABLE_EN_LOCALE', '1');
+    const { sourceId } = await appendOnlySource();
+    const engineer = await loginAs(app, 'de@acme.com');
+    engineer.store('crm_locale=en; Path=/');
+    const html = stripScripts(await (await engineer.get(`/sources/${sourceId}`)).text());
+    // 只截取 created_at 候选这一行：类型标签换成创建时间（复用「创建时间」的已有译文），reason 是采集数据不翻
+    const candidate = html.slice(html.indexOf('data-candidate="created_at"'), html.indexOf('</li>', html.indexOf('data-candidate="created_at"')));
+    expect(candidate).toContain('<span class="font-mono">created_at</span>');
+    expect(candidate).toContain('Created: ');
+    expect(candidate).toContain('只能发现新增，源端修改的行不会同步');
+    expect(candidate).toContain('Confirm as watermark');
+    expect(candidate).not.toContain('Updated At');
+  });
+
   it('湖中数据标签页：核对摘要、核对明细、覆盖原因与表头是英文', async () => {
     vi.stubEnv('CRM_ENABLE_EN_LOCALE', '1');
     const { sourceId } = await syncedSource();
@@ -308,5 +338,22 @@ describe('中文界面输出与改造前一致', () => {
     expect(html).toContain('主键：customer_id');
     // events 没有主键：整行比对的中文说明还在
     expect(html).toContain('没有主键：按整行比对，完全相同的重复行按出现次数计，修改记为一删一增');
+  });
+
+  it('只追加表的创建时间候选标为「创建时间」；确认后显示已确认（#1404 之二）', async () => {
+    const { sourceId } = await appendOnlySource();
+    const engineer = await loginAs(app, 'de@acme.com');
+    const html = await (await engineer.get(`/sources/${sourceId}`)).text();
+    const candidate = html.slice(html.indexOf('data-candidate="created_at"'), html.indexOf('</li>', html.indexOf('data-candidate="created_at"')));
+    expect(candidate).toContain('创建时间：');
+    expect(candidate).toContain('只能发现新增，源端修改的行不会同步');
+    expect(candidate).toContain('确认为水位线');
+
+    const confirmed = await engineer.post(`/sources/${sourceId}`, { intent: 'confirm-watermark', table: 'scan_log', column: 'created_at' });
+    expect(confirmed.status).toBe(302);
+    const after = await (await engineer.get(`/sources/${sourceId}`)).text();
+    const confirmedRow = after.slice(after.indexOf('data-candidate="created_at"'), after.indexOf('</li>', after.indexOf('data-candidate="created_at"')));
+    expect(confirmedRow).toContain('已确认（de@acme.com）');
+    expect(confirmedRow).not.toContain('确认为水位线');
   });
 });

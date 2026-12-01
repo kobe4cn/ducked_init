@@ -8,6 +8,7 @@ import { lakeRow, lakeSpecOf } from '../../app/.server/lake';
 import { openTenantLake } from '../../app/.server/pipeline/lake-engine';
 import { bronzeSchema } from '../../app/.server/pipeline/sync-engine';
 import { enqueueDueSyncs, getSyncStatus, syncSource } from '../../app/.server/source-sync';
+import { verifySource } from '../../app/.server/source-verify';
 import { getKeyChecks } from '../../app/.server/source-key-check';
 import { confirmKey, confirmSoftDelete, confirmWatermark, getSource, registerSource, SourceError } from '../../app/.server/sources';
 import { listAuditLogs } from '../../app/.server/audit';
@@ -684,6 +685,106 @@ describe('按周期同步', () => {
 
     expect(await enqueueDueSyncs(new Date(Date.now() + 25 * hour))).toEqual([id]);
     expect(await tablesOf()).toEqual(['customers', 'events', 'orders', 'regions']);
+  });
+
+  it('只有创建时间候选、未确认的表照常全量比对（不带水位线列），大表仍默认每天一次；进湖核对不算待确认水位线（#1404）', async () => {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const input = await pgSourceInput(READER);
+    await grantOnSource(`
+      CREATE TABLE shop.scan_log (id VARCHAR PRIMARY KEY, store text, created_at TIMESTAMP NOT NULL);
+      INSERT INTO shop.scan_log SELECT 'S' || i, '门店' || (i % 3), TIMESTAMP '2024-06-01' + i * INTERVAL '1 minute' FROM generate_series(1, 20) i;
+      CREATE TABLE shop.scan_big (id VARCHAR PRIMARY KEY, created_at TIMESTAMP NOT NULL);
+      INSERT INTO shop.scan_big SELECT 'B' || i, TIMESTAMP '2024-06-01' + i * INTERVAL '1 minute' FROM generate_series(1, 1200) i;
+      GRANT SELECT ON shop.scan_log, shop.scan_big TO ${READER.user};`);
+    const { id } = await registerSource(engineer, input);
+    await selectAllTables(engineer, id);
+    await drain();
+
+    const byName = Object.fromEntries((await getSource(engineer, id)).tables.map(t => [t.name, t]));
+    expect(byName.scan_log.syncMode).toBe('full_compare');
+    expect(byName.scan_log.syncModeNote).toBe('确认前每小时全量比对一次；可确认创建时间作水位线（只能发现新增）');
+    // 行数达到大表阈值：仍是全量比对的大表，默认每天一次
+    expect(byName.scan_big.syncModeNote).toBe(
+      '只有创建时间候选，行数达到 1,000（大表）：确认前每天全量比对一次；可确认创建时间作水位线（只能发现新增）');
+
+    // 进湖核对不把它算作待确认水位线；只有更新时间 / 自增主键候选、未确认的表仍算
+    const verifyTask = await verifySource(engineer, id);
+    const verifyBy = Object.fromEntries((verifyTask.params.tables as { name: string; reason: string }[]).map(t => [t.name, t]));
+    expect(verifyBy.scan_log.reason).toBe('pending_sync');
+    expect(verifyBy.scan_big.reason).toBe('pending_sync');
+    expect(verifyBy.customers.reason).toBe('needs_watermark');
+    expect(verifyBy.orders.reason).toBe('needs_watermark');
+    await drain();
+
+    // 手动同步照常带上它：不带 column，全量比对；待确认水位线的 customers / orders 仍不同步
+    const task = await syncSource(engineer, id);
+    expect(task.params).toMatchObject({
+      sourceId: id,
+      tables: [
+        { name: 'events' }, { name: 'regions' },
+        { name: 'scan_big' }, { name: 'scan_log' },
+      ],
+    });
+    expect(JSON.stringify(task.params.tables)).not.toContain('column');
+    await drain();
+    expect((await historyOf(engineer, id, 'scan_log'))[0]).toMatchObject({ batch: 1, rows: 20, inserted: 20, updated: 0, deleted: 0 });
+
+    const hour = 3_600_000;
+    /** 最近一次入队的同步带了哪些表 */
+    const tablesOf = async () => {
+      const [latest] = (await listTasks(acme)).filter(t => t.kind === 'source.sync');
+      return (latest.params.tables as { name: string }[]).map(t => t.name).sort();
+    };
+    expect(await enqueueDueSyncs(new Date(Date.now() + 1.1 * hour))).toEqual([id]);
+    expect(await tablesOf()).toEqual(['regions', 'scan_log']);
+    await drain();
+    // 大表（scan_big、events）到 24 小时才再次带上
+    expect(await enqueueDueSyncs(new Date(Date.now() + 25 * hour))).toEqual([id]);
+    expect(await tablesOf()).toEqual(['events', 'regions', 'scan_big', 'scan_log']);
+  });
+
+  it('确认创建时间水位线后增量同步：第一次整表读，第二次起空批次、只读回看窗口，比对周期记删除（#1404）', async () => {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const input = await pgSourceInput(READER);
+    await grantOnSource(`
+      CREATE TABLE shop.scan_log (id VARCHAR PRIMARY KEY, store text, created_at TIMESTAMP NOT NULL);
+      INSERT INTO shop.scan_log SELECT 'S' || i, '门店' || (i % 3), TIMESTAMP '2024-06-01' + i * INTERVAL '1 minute' FROM generate_series(1, 20) i;
+      GRANT SELECT ON shop.scan_log TO ${READER.user};`);
+    const { id } = await registerSource(engineer, input);
+    await selectAllTables(engineer, id);
+    await drain();
+    await confirmWatermark(engineer, id, 'scan_log', 'created_at');
+    expect((await getSource(engineer, id)).tables.find(t => t.name === 'scan_log')!.syncModeNote).toBe('按 created_at 每小时增量同步');
+
+    // 确认后的第一次同步：水位线字段变了（上一批没有），整表读一次
+    await sync(engineer, id);
+    expect((await historyOf(engineer, id, 'scan_log'))[0]).toMatchObject({
+      batch: 1, mode: 'full', rows: 20, inserted: 20, watermarkColumn: 'created_at', watermarkFrom: null, watermarkTo: '2024-06-01 00:20:00',
+    });
+
+    // 第二次起按水位线增量：数据没变时产出空批次、只读回看窗口，水位线不变
+    await sync(engineer, id);
+    expect((await historyOf(engineer, id, 'scan_log'))[0]).toMatchObject({
+      batch: 2, mode: 'incremental', rows: 0, watermarkFrom: '2024-06-01 00:20:00', readFrom: '2024-06-01 00:05:00', watermarkTo: '2024-06-01 00:20:00',
+    });
+
+    // 插一行后增量只多一行
+    await grantOnSource(`INSERT INTO shop.scan_log VALUES ('S21', '门店1', TIMESTAMP '2024-07-01 09:00:00')`);
+    await sync(engineer, id);
+    expect((await historyOf(engineer, id, 'scan_log'))[0]).toMatchObject({ batch: 3, mode: 'incremental', rows: 1, inserted: 1 });
+    expect((await bronze(acme, id, 'scan_log', 'id')).filter(r => r._batch === 3).map(r => [r.id, r._op, r.store])).toEqual([['S21', 'insert', '门店1']]);
+
+    // 删一行后到了比对周期：比对主键全集（不再整表比对），源端删除的主键记为删除
+    await withEnv({ SOURCE_RECONCILE_HOURS: '0' }, async () => {
+      await grantOnSource(`DELETE FROM shop.scan_log WHERE id = 'S3'`);
+      await sync(engineer, id);
+    });
+    const history = await historyOf(engineer, id, 'scan_log');
+    expect(history.map(h => 'batch' in h && [h.batch, h.mode, h.rows])).toEqual([[5, 'reconcile', 1], [4, 'incremental', 0], [3, 'incremental', 1], [2, 'incremental', 0], [1, 'full', 20]]);
+    expect(history[0]).toMatchObject({ deleted: 1, watermarkTo: '2024-07-01 09:00:00' });
+    expect((await bronze(acme, id, 'scan_log', 'id')).filter(r => r._batch === 5).map(r => [r.id, r._op])).toEqual([['S3', 'delete']]);
   });
 });
 

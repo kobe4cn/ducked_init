@@ -10,10 +10,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { and, eq, isNull } from 'drizzle-orm';
 import type { CurrentMember } from '../../app/.server/auth';
+import { missedPlan } from '../../app/.server/assistant/no-plan';
 import { assistantTurn, AssistantError } from '../../app/.server/assistant/loop';
 import { catalogFor } from '../../app/.server/assistant/tools';
 import { expand } from '../../app/.server/catalog';
-import type { PlanMode, PlanStatus } from '../../app/.server/catalog/plan';
+import type { PlanIssue, PlanMode, PlanStatus } from '../../app/.server/catalog/plan';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { migratePlatformDb } from '../../app/.server/db/migrate';
 import { dslDefinitions, dslVersions, knowledgeAliases } from '../../app/.server/db/schema';
@@ -134,7 +135,8 @@ export async function seedGoldenCatalog(author: CurrentMember, reviewer: Current
 }
 
 /** gmv_365d 的 YAML：照 EXTRA_DEFINITIONS 里 revenue_365d 的形状去掉 status 过滤（GMV 含退款单）。v2 只把窗口改按支付时间；
- *  说明写明不扣退款，不挂 GMV / 营收的别名（决议 #1443 第 4 条：别名动了会改检索黄金集的基线） */
+ *  说明写明不扣退款，不挂 GMV 别名；「营收」别名只在评测租户挂（#1486，seedEvalExtras），不进 retrieval-catalog 的 ALIASES，
+ *  所以不改检索黄金集的基线（决议 #1443 第 4 条） */
 const gmv365dYaml = (windowField: 'created_at' | 'paid_at') => `base: order
 measure: { agg: sum, field: amount }
 description: 近一年 GMV（不扣退款）
@@ -148,6 +150,8 @@ window: { field: ${windowField}, days: 365 }
  * - gmv_365d（新建）：发布 v1 → 存「扣除退款=否」→ 存 v2 草稿（窗口改按支付时间）→ 发布 v2。
  *   声明必须赶在 v2 发布之前存：依据记的是当时的 v1，v2 发布后哈希对不上、读取时才判待复核（PL7 的前提）；
  *   第二遍 v2 已发布、声明已存，两步都跳过——声明不会重存（重存会把依据刷成 v2、变回已确认），也不会再发布。
+ * - revenue_365d、gmv_365d 挂「营收」别名，与 fmcg 种子一致（#1486，PL4）：只灌评测租户、不进 EXTRA_DEFINITIONS 的 ALIASES，
+ *   检索黄金集读纯函数构造的目录、不读库，所以基线不变（决议 #1443 第 4 条）；先查再灌，第二遍跳过。
  */
 export async function seedEvalExtras(author: CurrentMember, reviewer: CurrentMember): Promise<void> {
   const tenantId = author.tenant.id;
@@ -170,6 +174,11 @@ export async function seedEvalExtras(author: CurrentMember, reviewer: CurrentMem
   if (gmv.publishedVersion === null || gmv.publishedVersion < 2) {
     await saveDslDraft(author, 'metric', 'gmv_365d', gmv365dYaml('paid_at'));
     await publishDefinition(reviewer, 'metric', 'gmv_365d', 2);
+  }
+  // 「营收」别名（#1486，PL4）：照 seedGoldenCatalog 的写法先查再灌。别名要在定义发布后挂（assertTarget 要求指标有已发布版本）：
+  // revenue_365d 由 seedGoldenCatalog 发布、gmv_365d 上面刚发完 v2，所以放在函数末尾；不挂 GMV 别名（PL7 要的就是没有）
+  for (const targetId of ['metric:revenue_365d', 'metric:gmv_365d']) {
+    if (!(await hasAlias(tenantId, targetId, '营收'))) await addAlias(author, { targetId, alias: '营收' });
   }
 }
 
@@ -202,7 +211,9 @@ export async function setupEvalTenant(): Promise<EvalTenant> {
 }
 
 /** 一道题跑完一轮后记下的判定项（AC）：调用了 validate_plan、本轮计划的 mode、status（本轮 validate_plan 给出的）、toolsUsed、有没有退回，
- *  另加 #1452 的两项——计划里有没有未确认的假设、排除的口径都有哪些 id；模型服务没配置等错误记 failed */
+ *  另加 #1452 的两项——计划里有没有未确认的假设、排除的口径都有哪些 id；#1466 的四项——本轮有没有新检索过（searched，与兜底共用
+ *  missedPlan 的入参）、最后一次 validate_plan 的问题码（issues，结构不合法时也记）、计划选中的条目 id（selected）、退回原因
+ *  （retryReason，报告里 null 显示「无」）；模型服务没配置等错误记 failed */
 export interface ConversationRun {
   id: string;
   validated: boolean;
@@ -214,8 +225,27 @@ export interface ConversationRun {
   unconfirmed: boolean;
   /** 计划 excluded 里的条目 id（检索到但没选的口径） */
   excluded: string[];
+  /** 本轮新检索过条目（#1466）：开局从 priorPlan 预填的不算，noPlan 计数与兜底（missedPlan）用同一个判断 */
+  searched: boolean;
+  /** 本轮最后一次 validate_plan 的问题码（#1466）：path 的数字下标换成 *、带 kind 时加 #hidden 后缀，去重保序；结构不合法时也记 */
+  issues: string[];
+  /** 本轮计划的 selected[].id（#1466） */
+  selected: string[];
+  /** 本轮的退回原因（#1466）：no_plan 是没出计划卡、extra_ask 是多余追问，没退回过为 null */
+  retryReason: 'no_plan' | 'extra_ask' | null;
   failed?: string;
 }
+
+/** 问题清单压成问题码（#1466）：PlanIssue 没有 code 字段，用 path 把数字下标段换成 *（selected.0.version → selected.*.version），
+ *  带 kind 时加 #hidden 后缀，去重保序。不用 message：它会随界面语言翻译（ADR-0060），也是对话原文之外的内容、不进日志 */
+const issueCodes = (issues: PlanIssue[]): string[] => {
+  const codes: string[] = [];
+  for (const { path, kind } of issues) {
+    const code = `${path.split('.').map(seg => /^\d+$/.test(seg) ? '*' : seg).join('.')}${kind ? `#${kind}` : ''}`;
+    if (!codes.includes(code)) codes.push(code);
+  }
+  return codes;
+};
 
 /**
  * 对一道题用真实的 assistantTurn 跑一轮（不传 priorPlan，从零开始），返回判定用的各项。
@@ -227,22 +257,30 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
   try {
     const turn = await assistantTurn(actor, [{ role: 'user', content: c.question }], PAGE);
     const validated = turn.toolsUsed.includes('validate_plan');
-    if (!turn.plan) {
-      return { id: c.id, validated, mode: null, status: null, toolsUsed: turn.toolsUsed, retried: turn.retried ?? false, unconfirmed: false, excluded: [] };
-    }
-    return {
+    // searched / issues / selected / retryReason 照 turn 带回的记（#1466）：没出的键按 false / 空 / 无记
+    const base = {
       id: c.id,
       validated,
-      mode: turn.plan.mode,
-      status: turn.planStatus ?? null,
       toolsUsed: turn.toolsUsed,
       retried: turn.retried ?? false,
+      searched: turn.searched ?? false,
+      issues: issueCodes(turn.planIssues ?? []),
+      retryReason: turn.retryReason ?? null,
+    };
+    if (!turn.plan) {
+      return { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [] };
+    }
+    return {
+      ...base,
+      mode: turn.plan.mode,
+      status: turn.planStatus ?? null,
       unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
       excluded: (turn.plan.excluded ?? []).map(x => x.id),
+      selected: turn.plan.selected.map(s => s.id),
     };
   } catch (e) {
     if (e instanceof AssistantError) {
-      return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], failed: e.message };
+      return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], retryReason: null, failed: e.message };
     }
     throw e;
   }
@@ -271,13 +309,15 @@ export interface CaseSignals { overClarify: number; underClarify: number; noPlan
 /**
  * 四项计数（纯函数，AC，口径照决议 #1443 第 2 条）：多余追问是期望不追问、实际却是 mode 为 clarify 或 status 判成
  *  needs_clarification（同一轮的两种表现，一次只记 1）；漏追问是期望 needs_clarification 而实际 status 不是；
- *  没出计划卡是没报错而 mode 为 null（模型服务没配置这类 failed 的不算——那是评测环境的问题，不是模型的）；
+ *  没出计划卡用 missedPlan 判（#1466，#1467 补齐路径）：与助手循环的兜底（loop.ts）同一个函数——本轮没拿到结构合格的计划
+ *  （mode 为 null 时 planned 传 false，结构不合法也计入）、又没走起草 / 保存 / 填工作台，并且检索过新条目或看过目录 / 试过校验；
+ *  一个工具都没调的闲聊不计入（failed 的也不算——那是评测环境的问题，不是模型的）；
  *  退回是 retried 为真，#1441 的两种退回都算：没出计划卡被退回的与多余追问被退回的。
  */
 export const countSignals = (runs: ConversationRun[], expected: Pick<ConversationCase, 'mode' | 'status'>): CaseSignals => ({
   overClarify: runs.filter(r => expected.status !== 'needs_clarification' && (r.mode === 'clarify' || r.status === 'needs_clarification')).length,
   underClarify: runs.filter(r => expected.status === 'needs_clarification' && r.status !== 'needs_clarification').length,
-  noPlan: runs.filter(r => !r.failed && r.mode === null).length,
+  noPlan: runs.filter(r => !r.failed && missedPlan({ ...r, planned: r.mode !== null })).length,
   retried: runs.filter(r => r.retried).length,
 });
 
@@ -289,6 +329,16 @@ export const sumSignals = (parts: CaseSignals[]): CaseSignals => ({
   retried: parts.reduce((n, p) => n + p.retried, 0),
 });
 
+/** 退回原因在报告里的叫法（#1466）；retryReason 为 null 显示「无」 */
+const RETRY_LABEL = { no_plan: '没出计划卡', extra_ask: '多余追问' } as const;
+
+/** 报告里不过的每次各一行（#1466 验收标准 1）：「第 i 次不过：issues …，selected …，退回 …」——校验问题码、选中的条目、退回原因，
+ *  出错时能直接查到为什么；过了的与 failed 的不列，空列表显示「—」。不带「[模型] 题号」前缀，由调用处加 */
+export const failureLines = (runs: ConversationRun[], c: ConversationCase): string[] =>
+  runs.flatMap((r, i) => r.failed || passed(r, c) ? [] : [
+    `第 ${i + 1} 次不过：issues ${r.issues.join('、') || '—'}，selected ${r.selected.join('、') || '—'}，退回 ${r.retryReason ? RETRY_LABEL[r.retryReason] : '无'}`,
+  ]);
+
 /** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用） */
 export interface ModelSummary {
   model: string;
@@ -298,7 +348,7 @@ export interface ModelSummary {
 
 /** --conversation 的驱动：建租户灌目录 → 每个模型每道题跑 RUNS_PER_MODEL 次 → 按模型打印「过了 x / N」与 pass^3、四项计数，
  *  结果文件按模型分组（out/ 已在 .gitignore），返回按模型汇总（跳过时返回 null，#1452 验收标准 2）。结束时关掉连接池 */
-export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[] | null> {
+export async function runConversationEval(modelsArg = '', casesArg = ''): Promise<ModelSummary[] | null> {
   const startedAt = new Date();
   const started = Date.now();
   try {
@@ -312,13 +362,18 @@ export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[
       console.log(`\n对话评测：跳过（${configured ? '没有可用模型名' : '缺少环境变量 LLM_BASE_URL、LLM_MODEL、LLM_API_KEY'}），评测租户已就绪`);
       return null;
     }
-    console.log(`\n对话评测：模型 ${models.join('、')}，${CONVERSATION_CASES.length} 题 × 每模型 ${RUNS_PER_MODEL} 次`);
+    // --cases=a,b 只跑这几题（控制模型费用：验证单个修复时只跑受影响的题；不能和基线参数同用，见 eval-requirements.ts）
+    const wanted = casesArg.split(',').map(c => c.trim()).filter(Boolean);
+    const unknown = wanted.filter(id => !CONVERSATION_CASES.some(c => c.id === id));
+    if (unknown.length) throw new Error(`没有这些对话题：${unknown.join('、')}`);
+    const picked = wanted.length ? CONVERSATION_CASES.filter(c => wanted.includes(c.id)) : CONVERSATION_CASES;
+    console.log(`\n对话评测：模型 ${models.join('、')}，${picked.length} 题 × 每模型 ${RUNS_PER_MODEL} 次`);
     const summaries: ModelSummary[] = [];
     for (const model of models) {
       // assistant 用途走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
       process.env.LLM_REASONING_MODEL = model;
       const byCase = new Map<string, ConversationRun[]>();
-      for (const c of CONVERSATION_CASES) {
+      for (const c of picked) {
         const runs: ConversationRun[] = [];
         for (let i = 1; i <= RUNS_PER_MODEL; i++) {
           const r = await runConversationCase(c, analyst);
@@ -327,14 +382,15 @@ export async function runConversationEval(modelsArg = ''): Promise<ModelSummary[
         }
         byCase.set(c.id, runs);
       }
-      const cases = CONVERSATION_CASES.map(c => {
+      const cases = picked.map(c => {
         const runs = byCase.get(c.id) ?? [];
         const passes = countPassed(runs, c);
         const pass3 = runs.length > 0 && passes === runs.length;
         console.log(`[${model}] ${c.id}（期望 ${c.mode}/${c.status}）：过了 ${passes} / ${runs.length}${pass3 ? '，pass^3' : ''}`);
+        for (const line of failureLines(runs, c)) console.log(`[${model}] ${c.id} ${line}`);
         return { id: c.id, passes, pass3, runs };
       });
-      const counts = sumSignals(CONVERSATION_CASES.map(c => countSignals(byCase.get(c.id) ?? [], c)));
+      const counts = sumSignals(picked.map(c => countSignals(byCase.get(c.id) ?? [], c)));
       console.log(`[${model}] 四项计数：多余追问 ${counts.overClarify}，漏追问 ${counts.underClarify}，没出计划卡 ${counts.noPlan}，退回 ${counts.retried}`);
       summaries.push({ model, cases, counts });
     }

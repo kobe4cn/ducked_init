@@ -105,6 +105,28 @@ const refNames = (item: unknown): string[] => {
   return out;
 };
 
+/** select 项里的结构体整体展开引用（#1420）：s.* / COLUMNS(s.*) / unnest(s) 的输出列是结构体字段名，展开出哪些列静态算不出，
+ *  只收两类——class === 'STAR' 且 relation_name 非空（s.* 与 COLUMNS(s.*) 同形，收表名；不看 STAR 自己推的 ANY 标记，
+ *  否则不带别名的 COLUMNS(*) 会被误判成整份敏感）；class === 'FUNCTION' 且 function_name 是 unnest（收 refNames，
+ *  运行时别名被忽略，有无别名都收）。展开引用命中敏感名或派生敏感输出时整份结果都剔 */
+const expandRefs = (item: unknown): string[] => {
+  const out: string[] = [];
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (!node || typeof node !== 'object') return;
+    const o = node as Record<string, unknown>;
+    if (o.class === 'STAR') {
+      const rel = o.relation_name;
+      if (typeof rel === 'string' && rel) out.push(rel.toLowerCase());
+    } else if (o.class === 'FUNCTION' && String(o.function_name ?? '').toLowerCase() === 'unnest') {
+      out.push(...refNames(o));
+    }
+    for (const v of Object.values(o)) walk(v);
+  };
+  walk(item);
+  return out;
+};
+
 /** 查询的 select_list 里有没有星号（count(*) 序列化成 count_star 函数，不是 STAR，不会误报）：星号穿过列别名表时展开成哪些源列说不准。
  *  星号 select 项本身（*、t.*、顶层的 columns(...)）看 class；COLUMNS(...) 包在表达式里（columns(*)::varchar）时 select 项不是 STAR，
  *  用 refNames 的 ANY 标记递归找（普通 * 与 t.* 进不了表达式，不用递归找）；递归 CTE 没有 select_list，看锚点与递归两边 */
@@ -122,11 +144,15 @@ const hasStar = (node: unknown): boolean => {
  * 一个输出列只要引用了名字命中 isSensitive 的列、或引用了已在集合里的输出名就算敏感，算到不动点，CTE、FROM 子查询与多层别名链都能追上；
  * 列别名表（CTE 的 aliases、子查询表引用的 column_name_alias）里的查询有一个输出敏感时整张表的名字都算敏感（宁可多剔）；
  * 集合运算（递归 CTE 的 RECURSIVE_CTE_NODE 也算）的输出名取左边，右边第 i 项敏感时把左边第 i 项也算敏感——右边那一项
- * 没起别名、算不出输出名时（SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM …）回到解析树按位置看它的引用（#1403）。
+ * 没起别名、算不出输出名时（SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM …）回到解析树按位置看它的引用（#1403）；
+ * 任一项带裸星号时（含项本身是 SELECT * FROM (…)、递归 CTE 的锚点 / 递归项）星号展开后按位置对不上，整份按敏感（#1410）。
  * 列引用按 column_names 的每一段算（#1393）：结构体字段访问 s.x 的前缀 s 是派生敏感输出时，取字段的输出列也算敏感；
  * t.col 的表别名、表名段照名字规则判，本身命中敏感名或与派生敏感输出同名时会多剔（宁可多剔）。
  * UNPIVOT 把 ON 子句各列转成 VALUE 列里的行（#1393）：ON 引用的列敏感（名字命中、已在集合里，或是 COLUMNS 的星号）时 VALUE 列算敏感；
  * NAME 列的取值是列名、不是数据，不标敏感。
+ * 结构体整体展开（s.* / unnest(s) / COLUMNS(s.*)，#1420）展开出哪些字段静态算不出：被展开的表达式（STAR 的 relation_name、
+ * unnest 的实参）引用敏感列或派生敏感输出时，整份结果都剔（'*'）；t.* 的表别名段照名字规则判，恰好命中敏感名或与派生敏感输出
+ * 同名时也整份剔（宁可多剔）。
  * 不分作用域；星号展开后就是原列名、由列名规则覆盖，但基表列别名表（FROM t AS x(a, …)）、* RENAME / * REPLACE 的目标名与
  * 带别名的 COLUMNS(...)（正则或 lambda 选列）的输出名静态算不出由哪些源列算出，一律算敏感（宁可多剔）。
  * 还有两种写法连输出名本身都算不出来：COLUMNS(...) 的别名带正则反向引用（columns('birth(day)') as 'x\1' 的输出名是 xday）、
@@ -139,6 +165,7 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
   const unpivots: { names: string[]; refs: string[] }[] = [];
   const setops: { left: unknown; right: unknown }[] = [];
   const always: string[] = [];
+  const expanders: string[][] = [];
   let all = false;
   const visit = (node: unknown): void => {
     if (Array.isArray(node)) { node.forEach(visit); return; }
@@ -151,12 +178,15 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
       for (const r of (o.replace_list as { key?: unknown }[] | undefined) ?? []) if (r?.key) always.push(String(r.key));
     }
     if (o.type === 'SELECT_NODE' && Array.isArray(o.select_list)) {
-      const items = (o.select_list as unknown[]).map(item => ({ alias: (item as { alias?: unknown } | null)?.alias, output: outputName(item), refs: refNames(item) }));
+      const items = (o.select_list as unknown[]).map(item => ({ alias: (item as { alias?: unknown } | null)?.alias, output: outputName(item), refs: refNames(item), expand: expandRefs(item) }));
       // COLUMNS(...) 的别名带正则反向引用（'\1'）：输出名是反向引用替换后的名字，静态算不出（#1360）。
       // 别名可能挂在 STAR 上，也可能挂在包住它的外层表达式上（columns('birth(day)')::varchar AS 'x\1'），所以看 select 项本身
       if (items.some(it => String(it.alias ?? '').includes('\\') && it.refs.includes(ANY))) all = true;
       selects.push({ items: items.map(({ output, refs }) => ({ output, refs })) });
+      for (const it of items) if (it.expand.length) expanders.push(it.expand);
     } else if (o.type === 'SET_OPERATION_NODE' || o.type === 'RECURSIVE_CTE_NODE') {
+      // 任一项带裸星号（hasStar 递归看两边、只看各项自己的 select_list）时按位置对不上输出名，整份按敏感（#1410）
+      if (hasStar(o)) all = true;
       setops.push({ left: o.left, right: o.right });
     } else if (o.type === 'PIVOT' && Array.isArray(o.unpivot_names) && o.unpivot_names.length) {
       // UNPIVOT 的表引用（#1393）：顶层 unpivot_names 是 VALUE 列名；ON 子句的列在 pivots[i].entries 里序列化成字面量（ON x → values:[{value:"x"}]），
@@ -222,5 +252,8 @@ export function sensitiveOutputs(statements: unknown, isSensitive: (name: string
     }
     if (sensitive.size === before) break;
   }
+  // 结构体整体展开（#1420）：展开引用命中敏感名（isSensitive）、派生敏感输出（不动点循环之后的集合）或 COLUMNS 的星号时，
+  // 展开出哪些字段静态算不出，整份结果都剔
+  if (expanders.some(exp => exp.some(r => r === ANY || isSensitive(r) || sensitive.has(r)))) all = true;
   return all ? [ALL_SENSITIVE, ...sensitive] : [...sensitive];
 }

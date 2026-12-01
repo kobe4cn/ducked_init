@@ -374,6 +374,12 @@ describe('AI 解读结果', () => {
     ['COLUMNS(*) 包在表达式里穿过 CTE 列别名表', `${C}, t(b) AS (SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)) SELECT b FROM t`],
     ['COLUMNS(*) 包在表达式里穿过子查询列别名表', `SELECT b FROM (SELECT columns(*)::varchar FROM (${C} SELECT birthday AS x FROM c)) AS y(b)`],
     ['递归 CTE 的星号穿过列别名表', `WITH RECURSIVE c AS (SELECT DATE '1990-05-17' AS birthday), t(b) AS (SELECT * FROM (SELECT birthday::varchar AS x FROM c) UNION ALL SELECT b FROM t WHERE false) SELECT b FROM t`],
+    // #1410：集合运算任一项带裸星号时按位置对不上输出名，整份按敏感处理（::varchar 避开 VARCHAR 与 DATE UNION 的类型问题）
+    ['集合运算右边是裸星号（#1410）', `${C} SELECT 'a' AS v UNION ALL SELECT * FROM (SELECT birthday::varchar FROM c)`],
+    // #1420：结构体整体展开（s.* / unnest(s) / COLUMNS(s.*)）的输出列是结构体字段名，展开出哪些列静态算不出，整份按敏感处理
+    ['结构体整体展开 s.*', `${C} SELECT s.* FROM (SELECT struct_pack(x := birthday) AS s FROM c)`],
+    ['结构体整体展开 unnest(s)', `${C} SELECT unnest(s) FROM (SELECT struct_pack(x := birthday) AS s FROM c)`],
+    ['结构体整体展开 COLUMNS(s.*)', `${C} SELECT columns(s.*) FROM (SELECT struct_pack(x := birthday) AS s FROM c)`],
   ])('算不出输出名的写法（%s）：预览没有可发的列、全部列进 dropped，确认解读 400 不请求模型（#1360）', async (_, sql) => {
     await setSamples(true);
     const { f } = modelSays('x');
@@ -679,5 +685,37 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     await just("SELECT 'a' AS v UNION ALL (SELECT 'b' AS w UNION ALL SELECT birthday FROM silver.customer)", ['birthday', 'v', 'w']);
     // 回归：两边都不敏感的集合运算不误剔
     await just('SELECT a FROM x UNION ALL SELECT b FROM y', []);
+  });
+
+  it('集合运算任一项带星号整份敏感（#1410）', async () => {
+    // 星号展开后右边第 i 项是哪一列静态算不出，按位置对不上：任一项带星号就整份按敏感处理（宁可多剔，维护者拍板）
+    expect(await outputs("SELECT 'a' AS v UNION ALL SELECT * FROM (SELECT birthday FROM silver.customer)")).toContain('*');
+    // 左边带星号的对称写法同样算不出（左边输出名取不到，右边的敏感带不过去）
+    expect(await outputs("SELECT * FROM (SELECT 'a' AS v) UNION ALL SELECT birthday::varchar FROM silver.customer")).toContain('*');
+    // 两边都是 SELECT * 且无敏感列的查询也被整份剔掉（无敏感列的 SELECT * UNION SELECT * 一起挡是接受的代价）
+    expect(await outputs('SELECT * FROM (SELECT 1 AS a) UNION ALL SELECT * FROM (SELECT 2 AS a)')).toContain('*');
+    // 回归：不含星号的集合运算仍按位置精确剔除，不退化成整份敏感
+    expect(await outputs("SELECT name AS n FROM silver.customer UNION ALL SELECT birthday FROM silver.customer")).not.toContain('*');
+    await just("SELECT 'a' AS v UNION ALL SELECT birthday::varchar FROM silver.customer", ['v']);
+    await just('SELECT a FROM x UNION ALL SELECT b FROM y', []);
+  });
+
+  it('结构体整体展开（s.* / unnest(s) / COLUMNS(s.*)）带出敏感列时带全部敏感标记 *（#1420）；不含敏感列的不误报', async () => {
+    // 展开出哪些字段静态算不出，宁可整份剔：展开引用是 STAR 的 relation_name（s.* 与 COLUMNS(s.*) 同形）
+    // 与 unnest 的实参（运行时别名被忽略，有无别名都收）；s 是派生敏感输出（struct_pack(x := birthday)），由它接上
+    expect(await outputs("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT s.* FROM (SELECT struct_pack(x := birthday) AS s FROM c)")).toContain('*');
+    expect(await outputs("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT unnest(s) FROM (SELECT struct_pack(x := birthday) AS s FROM c)")).toContain('*');
+    expect(await outputs("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT columns(s.*) FROM (SELECT struct_pack(x := birthday) AS s FROM c)")).toContain('*');
+    // 实参直接就是敏感列的 unnest 也追得上
+    expect(await outputs('SELECT unnest(struct_pack(x := birthday)) FROM silver.customer')).toContain('*');
+    // 回归（不误报）：不含敏感列的结构体展开、普通星号、count(*)、对列表的 unnest（refs 为空）
+    await just("WITH c AS (SELECT 'sh' AS city) SELECT s.* FROM (SELECT struct_pack(c := city) AS s FROM c)", []);
+    await just("WITH c AS (SELECT 'sh' AS city) SELECT unnest(s) AS u FROM (SELECT struct_pack(c := city) AS s FROM c)", []);
+    await just('SELECT * FROM silver.customer', []);
+    await just('SELECT count(*) FROM silver.customer', []);
+    await just('SELECT unnest([1, 2]) AS n', []);
+    // 回归：COLUMNS 的星号不在展开引用里（relation_name 为空），不带反向引用的 COLUMNS 展开后就是原列名，照旧由列名规则覆盖
+    await just("SELECT columns('birth.*') FROM silver.customer", []);
+    await just("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)", ['x']);
   });
 });

@@ -187,6 +187,36 @@ export const flakyTickets = (
   });
 };
 
+/**
+ * 选模式评测门槛的触发条件（#1444，决议 #1429 第 6 条）：改到助手工具、对话循环、计划校验，
+ * 或评测脚本本身（含基线目录）时，合并门槛在原有测试后面再跑一遍对话评测。test/ 下的文件不命中：
+ * 三个精确路径都在 app/ 下、前缀是 scripts/eval-requirements，只改测试本来就沾不上。
+ */
+const PLAN_EVAL_PATHS = new Set([
+  "app/.server/assistant/tools.ts",
+  "app/.server/assistant/loop.ts",
+  "app/.server/catalog/plan.ts",
+]);
+export const needsPlanEval = (changed: string[]): boolean =>
+  changed.some((p) => PLAN_EVAL_PATHS.has(p) || p.startsWith("scripts/eval-requirements"));
+
+/**
+ * 门槛评测那一次 exec 要带进沙箱的宿主机变量（ADR-0035 端点三项、ADR-0055 按用途分档）：有值的才带。
+ * 不取 LLM_EMBEDDING_*（计划模式评测会因此多跑一轮向量对比）与 LLM_FAST_* 等其他变量。
+ * LLM_API_KEY 是密钥：只在评测这一次 exec 的 envPrefix 里出现，不进日志、PR 与 fix 提示词；
+ * testEnv 不变，没命中评测的票根本不调 gateEvalEnv，也就不带这些变量。
+ */
+export const gateEvalEnv = (host: Record<string, string | undefined>): Record<string, string> => {
+  const keys = [
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "LLM_API_KEY",
+    "LLM_TIMEOUT_SECONDS",
+    ...Object.keys(host).filter((k) => k.startsWith("LLM_REASONING_")).sort(),
+  ];
+  return Object.fromEntries(keys.flatMap((k) => (host[k] ? [[k, host[k]!]] : [])));
+};
+
 /** 偶发失败的一次出现，记在 .sandcastle/logs/flaky.json，flakyTriage 按它判断「同一文件 7 天内第二次」。 */
 export type FlakySighting = { file: string; signature: string; at: string; issue: string };
 export const FLAKY_WINDOW_DAYS = 7;

@@ -1,7 +1,8 @@
 // scripts/eval-requirements.ts —— 用法：pnpm eval:requirements（调模型的部分要 .env 或环境变量里有 LLM_BASE_URL、LLM_MODEL、LLM_API_KEY）
 // 指标与标签起草的评测（ADR-0041，与 pnpm eval:mapping 并列）。先对全部黄金集跑检索（不调模型，总是输出）：按失败类型 a–d 与合计
 // 打印 Recall@20、追问正确率、应追问召回（追问 = 服务端的歧义判定，ADR-0047）与计划模式的首次合格率、修正后合格率、模式正确率（ADR-0050：runPlanCase 让真实模型对每条
-// 需求选五种模式之一，带与助手共用的 validate_plan 说明，不合格（status invalid）时最多修正 MAX_FIXES 次（#1226）；最后一份计划的 mode 与 plan-modes.ts 的期望比对，
+// 需求选五种模式之一，选模式文字与本条检索的歧义判定、validate_plan 的说明都与线上同源（#1464），不合格（status invalid）时最多修正 MAX_FIXES 次（#1226）；
+// 期望 clarify 的按最后一次校验的 status 是 needs_clarification 记对，其余按最后一份计划的 mode 与 plan-modes.ts 的期望比对、判出追问记错，
 // 调用或解析失败也算跑过、记错；没配 LLM_* 时这三列是「未运行」）；调参集与验收集
 // （golden.ts 的 HOLDOUT，不参与调参）各一张 Markdown 表，可直接贴进 docs/test-plans/requirements-eval-baseline.md。
 // 有 LLM_* 时先用真实模型对全部条目跑计划模式（runPlanCase）再打这两张表，再按期望模式（调参集 + 验收集）打一张计划模式表（#1227）。
@@ -65,8 +66,14 @@ if (ARGS.includes('--conversation')) {
     console.log('--write-baseline 和 --compare-baseline 不能同时用');
     process.exit(1);
   }
+  const casesArg = ARGS.find(a => a.startsWith('--cases='))?.slice('--cases='.length) ?? '';
+  // 只跑部分题时没法写基线、也没法和整份基线比（缺的题会被当成退步）
+  if (casesArg && (writeBaselineArg || compareBaselineArg)) {
+    console.log('--cases 不能和 --write-baseline / --compare-baseline 同时用');
+    process.exit(1);
+  }
   const { runConversationEval } = await import('./eval-requirements/conversation');
-  const summaries = await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '');
+  const summaries = await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '', casesArg);
   if (writeBaselineArg || compareBaselineArg) {
     // 评测被跳过（缺模型配置或没有模型名）时既没有基线可写、也没法和基线比
     if (!summaries) {
@@ -120,11 +127,12 @@ if (!provider) {
     rows[i]!.mode = p.mode;
     rows[i]!.firstPass = p.firstPass;
     rows[i]!.passed = p.passed;
+    rows[i]!.correct = p.correct;
     const failed = p.failed ? `  失败于${p.failed.stage === 'model' ? '模型调用' : '计划解析'}：${p.failed.message}` : '';
     let pass = '不合格';
     if (p.firstPass) pass = '首次合格';
     else if (p.passed) pass = `修正 ${p.fixes} 次后合格`;
-    console.log(`${p.id.padEnd(24)} 期望 ${p.expected.padEnd(16)} 模型 ${(p.mode ?? '—').padEnd(16)} ${p.correct ? '对' : '错'}  ${pass}${failed}`);
+    console.log(`${p.id.padEnd(24)} 期望 ${p.expected.padEnd(16)} 模型 ${(p.mode ?? '—').padEnd(16)} 状态 ${(p.status ?? '—').padEnd(20)} ${p.correct ? '对' : '错'}  ${pass}${failed}`);
   }
 }
 const retrieval = split(rows);
@@ -214,8 +222,8 @@ const report = {
   retrievalHybrid,
   drafts: draftTotals,
   // rows 与 GOLDEN_ALL 按下标一一对应
-  cases: rows.map(({ id, type, holdout, recall, top1, asked, shouldAsk, planned, mode, expectedMode, firstPass, passed }, i) =>
-    ({ id, type, holdout, recall, top1, ambiguous: asked, shouldAsk, planned, mode, expectedMode, firstPass, passed, clarify: GOLDEN_ALL[i].clarify, draft: byId.get(id) ?? null })),
+  cases: rows.map(({ id, type, holdout, recall, top1, asked, shouldAsk, planned, mode, expectedMode, firstPass, passed, correct }, i) =>
+    ({ id, type, holdout, recall, top1, ambiguous: asked, shouldAsk, planned, mode, expectedMode, firstPass, passed, correct, clarify: GOLDEN_ALL[i].clarify, draft: byId.get(id) ?? null })),
 };
 const outDir = join(import.meta.dirname, 'eval-requirements', 'out');
 mkdirSync(outDir, { recursive: true });

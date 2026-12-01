@@ -55,7 +55,8 @@ export interface ColumnProfile {
 }
 
 export type WatermarkKind = 'updated_at' | 'increment';
-export interface WatermarkCandidate { column: string; kind: WatermarkKind; reason: string }
+/** appendOnly：按命名是创建时间的候选，只能发现新增，源端修改的行不会同步（只追加的表，#1404） */
+export interface WatermarkCandidate { column: string; kind: WatermarkKind; reason: string; appendOnly?: true }
 
 export interface TableProfile {
   name: string;
@@ -90,6 +91,8 @@ const TOP_VALUE_MAX_LENGTH = 64;
 
 /** 更新时间字段的常见命名 */
 const UPDATED_AT_NAME = /upd|modif|mtime|chang|last_?edit/i;
+/** 创建时间字段的常见命名（只追加的表用它作水位线候选，只能发现新增） */
+const CREATED_AT_NAME = /creat|insert|ctime/i;
 
 /** SQL 字符串字面量（DuckDB 与 PostgreSQL、MySQL 的写法相同） */
 export const lit = (s: string) => `'${s.replace(/'/g, "''")}'`;
@@ -600,6 +603,7 @@ const KEY_DISTINCT_SHARE = 0.98;
 
 /**
  * 在会话里采集一张表：总行数，以及基于前 sampleRows 行样本的列统计、水位线候选与业务主键候选。
+ * 没有更新时间 / 自增主键候选时，创建时间列作为只追加表的水位线候选（appendOnly，#1404）。
  * noWatermark：不算水位线候选（上传的文件每次都是整份，ADR-0037）
  */
 async function profileTable(
@@ -656,6 +660,16 @@ async function profileTable(
     const id = objectIdKey ? columns.find(c => c.name === '_id') : undefined;
     if (id && id.nullRate === 0 && id.formats?.some(f => f.format === 'objectid' && f.share === 1)) {
       candidates.push({ column: '_id', kind: 'increment', reason: 'ObjectId 主键：前 4 字节是创建时间，大体按插入顺序递增' });
+    }
+    // 没有别的候选时，把创建时间列列为候选（只追加的表）：只能发现新增，源端修改的行不会同步。
+    // 这里不按主键过滤（采集时看不到已确认的业务主键），过滤在 sources.ts 的 confirmedTables 做
+    if (!noWatermark && !candidates.length) {
+      candidates.push(...columns
+        .filter(c => c.type.startsWith('TIMESTAMP') && CREATED_AT_NAME.test(c.name) && !UPDATED_AT_NAME.test(c.name) && c.nullRate === 0)
+        .map((c): WatermarkCandidate => ({
+          column: c.name, kind: 'updated_at', appendOnly: true,
+          reason: '时间类型、按命名是创建时间，样本中无空值：只能发现新增，源端修改的行不会同步，适合只追加的表',
+        })));
     }
     const sampled = Math.min(Number(n), sampleRows);
     const keyCandidates = primary.length || !sampled ? [] : columns

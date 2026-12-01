@@ -170,6 +170,9 @@ PostgreSQL 源库 `shop` schema 的内容（确定性造数）：
 - 约定：现有 `search()` 做不到的条目记在测试的 `KNOWN_GAPS`（`it.fails`），汇总用例断言总 Recall@20 ≥ `BASELINE`（实测值向下取两位小数）。改好一条后它会变红：从 `KNOWN_GAPS` 删掉，并按汇总用例打出的新值抬高 `BASELINE`（`--silent=false` 才看得到 `console.table`）。新增条目时守住分布：a、b、c、d 每类 ≥ 4 条，`covers` 每种 ≥ 5 条。
 - 约定（i18n 棘轮，#929）：`test/i18n-ratchet.test.ts` 保证未接入翻译的中文只减不增（ADR-0060），计数与 `/ops` 分组见 `test/CATALOG.md`。接入翻译后它会因「少于基线」变红：跑 `pnpm i18n:ratchet --update` 把 `test/i18n-ratchet-baseline.json` 改小并和代码一起提交；新增未接入翻译的中文时它会列出 `file:line`，要么接入翻译，要么（确有理由时）`pnpm i18n:ratchet --update --allow-increase` 并在 PR 里说明。
 - 约定（词典排序，2026-11-23）：`app/i18n/en.client.json`、`en.server.json` 按键排序（码点序）、没有重复键，`test/i18n-catalog.test.ts` 会检查。加词条时随便写在哪里，提交前跑 `pnpm i18n:sort` 排好；同一个键两种译文时它会拒绝并列出来，删掉一条再跑。
+- 约定（代码判定回归表，#1465）：改 `validatePlan` 的追问、口径或复用判定时，在 `test/eval-requirements-plan-regression.test.ts` 的表里加一行——每行是一道对话评测题的固定计划与期望的 status / `issues[].path` / `clarifyNeeded`，用评测租户的目录（`setupEvalTenant()` 建租户、灌黄金目录与额外种子）跑 `rankedSearch` + `judgeAmbiguity` + `validatePlan`，不调模型。现在判对的题变红就是改出了回归；判错的行写 `it.todo` 并注明要修它的票号，修好以后挪进正常表。
+- 约定（期望只在一处定义，#1472）：对话评测题的期望模式以 `conversation-cases.ts` / `plan-modes.ts` 为准，改期望只改这两个文件，`docs/test-plans/acceptance-plan.md` 的 AI-PL1–7、AI-A2 行跟着改（行尾的 `<!-- case:… mode:… status:… -->` 标记照抄，期望文字同步），`eval-requirements-metrics.test.ts` 会提示不一致；同类需求的期望由 `plan-modes.ts` 的 `SIMILAR_GROUPS` 锁住一致，同组要不同必须写 `reason`。
+- 约定（真实模型评测控费）：`pnpm eval:requirements`、`pnpm eval:mapping` 调真实模型要花钱。默认只用 `--models=qwen4-max`；qwen-plus 只在记基线或对比时跑。验证单个修复只跑受影响的题：`pnpm eval:requirements --conversation --cases=<题号,…> --models=qwen4-max`（不能和 `--write-baseline`、`--compare-baseline` 同用）。整份对话评测（14 题 × 3 次）在一批修复合完后跑一次，不要每个 PR 跑一次。Sandcastle 门槛已经只跑 qwen4-max 对话评测比基线，agent 不用另跑。
 
 ### `test/http/harness.ts`
 
@@ -316,6 +319,7 @@ MAILER=console pnpm dev --port 5180 --strictPort > /tmp/crm-dev-5180.log 2>&1
 
 - 文件第一行注释写清这条接缝：从哪个入口进、经过什么、在哪里看结果。
 - `beforeEach` 里 `resetDb()`，`afterAll` 里 `closeDb()`；每个用例从空库开始，不依赖其他用例。
+- 断言页面上「当前时间」格式化出的日期时，月、日、时都按 1～2 位数写（`\d{1,2}`）：`toLocaleString` 在 zh-CN、en-US 下都不补零，写成 `\d{2}` 的断言只在 10～12 月的 10 号以后能过。
 - 用例名用中文写一句可观察的行为，不写实现细节。
 - 断言看结果（任务结果、数据湖里的行、响应状态与页面内容），不 mock 模块。需要时间流逝用 `vi.useFakeTimers({ toFake: ['Date'] })`，需要改配置用 `vi.stubEnv`（`TEMPLATE_TEST_VERSIONS=1` 打开只给测试用的模板新版本，见 `app/.server/pipeline/templates/test-versions.ts`：`latestTemplate('rfm')` 变成分群带 `v2:` 前缀的第 2 版，`latestTemplate('churn')` 变成 `at_risk` 取反、`minOrders` 不超过 10 的第 2 版，工作进程也继承这个开关）；发信用 `app.outbox` 或 `app.setMailer` 替换；模型服务用 `app.setLlmFetch` 注入假 fetch（默认替身直接报错，HTTP 测试不会真的请求填写的端点；`afterEach` 里传 `undefined` 恢复），假 fetch、答复与平台默认配置用 `llm-fixtures`（见上）。
 

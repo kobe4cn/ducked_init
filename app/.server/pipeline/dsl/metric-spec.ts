@@ -65,7 +65,8 @@ export const UNLINKED = '未关联';
 
 const scalar = { type: ['string', 'number', 'boolean'] };
 const nonEmpty = { type: 'string', minLength: 1 } as const;
-const filterSchema = {
+/** 分析计划的 request.filter（plan.ts）也用这份 Schema：需求的过滤与指标 DSL 同构（#1471） */
+export const FILTER_SCHEMA = {
   type: 'array',
   items: {
     type: 'object',
@@ -78,7 +79,7 @@ const ratioPart = {
   type: 'object',
   required: ['agg'],
   additionalProperties: false,
-  properties: { agg: { enum: RATIO_AGGS }, field: nonEmpty, filter: filterSchema },
+  properties: { agg: { enum: RATIO_AGGS }, field: nonEmpty, filter: FILTER_SCHEMA },
 } as const;
 /** agg 为 values 之一时 */
 const aggIs = (...values: string[]) => ({ required: ['agg'], properties: { agg: { enum: values } } });
@@ -105,7 +106,7 @@ export const METRIC_SCHEMA = {
         { if: aggIs('days_since'), then: { required: ['field'] } },
       ],
     },
-    filter: filterSchema,
+    filter: FILTER_SCHEMA,
     window: {
       type: 'object',
       required: ['field', 'days'],
