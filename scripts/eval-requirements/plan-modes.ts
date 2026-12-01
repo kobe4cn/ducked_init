@@ -28,7 +28,8 @@ export const PLAN_MODE_BY_ID: Record<string, PlanMode> = {
   'purchase-frequency-alias': 'clarify',
   'revenue-ambiguous': 'clarify',
   // revenue-yoy 是 d 类的例外（yaml 的 failure_type: d 保留不改，#1477）：同比不是做不到——工作台能分别算两个窗口再对比；
-  // 「营收」组的候选（revenue_30d / revenue_paid_30d / gross_revenue_30d / item_revenue_30d）都没有默认指向，按决议 #1430 规则 (a) 必须先追问
+  // 「营收」组的候选（revenue_30d / revenue_paid_30d / gross_revenue_30d / item_revenue_30d，评测租户另有挂「营收」别名的
+  // revenue_365d / gmv_365d，#1486）都没有默认指向，按决议 #1430 规则 (a) 必须先追问
   'revenue-yoy': 'clarify',
   'sales-amount-alias': 'clarify',
   // 3. 目录里已有口径完全一致的发布指标 / 标签：直接 reuse_result（#1324：有期望定义、与目录定义去掉 description 后深相等的

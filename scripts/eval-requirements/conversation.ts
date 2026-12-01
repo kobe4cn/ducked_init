@@ -135,7 +135,8 @@ export async function seedGoldenCatalog(author: CurrentMember, reviewer: Current
 }
 
 /** gmv_365d 的 YAML：照 EXTRA_DEFINITIONS 里 revenue_365d 的形状去掉 status 过滤（GMV 含退款单）。v2 只把窗口改按支付时间；
- *  说明写明不扣退款，不挂 GMV / 营收的别名（决议 #1443 第 4 条：别名动了会改检索黄金集的基线） */
+ *  说明写明不扣退款，不挂 GMV 别名；「营收」别名只在评测租户挂（#1486，seedEvalExtras），不进 retrieval-catalog 的 ALIASES，
+ *  所以不改检索黄金集的基线（决议 #1443 第 4 条） */
 const gmv365dYaml = (windowField: 'created_at' | 'paid_at') => `base: order
 measure: { agg: sum, field: amount }
 description: 近一年 GMV（不扣退款）
@@ -149,6 +150,8 @@ window: { field: ${windowField}, days: 365 }
  * - gmv_365d（新建）：发布 v1 → 存「扣除退款=否」→ 存 v2 草稿（窗口改按支付时间）→ 发布 v2。
  *   声明必须赶在 v2 发布之前存：依据记的是当时的 v1，v2 发布后哈希对不上、读取时才判待复核（PL7 的前提）；
  *   第二遍 v2 已发布、声明已存，两步都跳过——声明不会重存（重存会把依据刷成 v2、变回已确认），也不会再发布。
+ * - revenue_365d、gmv_365d 挂「营收」别名，与 fmcg 种子一致（#1486，PL4）：只灌评测租户、不进 EXTRA_DEFINITIONS 的 ALIASES，
+ *   检索黄金集读纯函数构造的目录、不读库，所以基线不变（决议 #1443 第 4 条）；先查再灌，第二遍跳过。
  */
 export async function seedEvalExtras(author: CurrentMember, reviewer: CurrentMember): Promise<void> {
   const tenantId = author.tenant.id;
@@ -171,6 +174,11 @@ export async function seedEvalExtras(author: CurrentMember, reviewer: CurrentMem
   if (gmv.publishedVersion === null || gmv.publishedVersion < 2) {
     await saveDslDraft(author, 'metric', 'gmv_365d', gmv365dYaml('paid_at'));
     await publishDefinition(reviewer, 'metric', 'gmv_365d', 2);
+  }
+  // 「营收」别名（#1486，PL4）：照 seedGoldenCatalog 的写法先查再灌。别名要在定义发布后挂（assertTarget 要求指标有已发布版本）：
+  // revenue_365d 由 seedGoldenCatalog 发布、gmv_365d 上面刚发完 v2，所以放在函数末尾；不挂 GMV 别名（PL7 要的就是没有）
+  for (const targetId of ['metric:revenue_365d', 'metric:gmv_365d']) {
+    if (!(await hasAlias(tenantId, targetId, '营收'))) await addAlias(author, { targetId, alias: '营收' });
   }
 }
 

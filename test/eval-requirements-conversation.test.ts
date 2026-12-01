@@ -6,10 +6,12 @@
 // 14 道题集与额外种子的可重复执行都对；模型服务没配置时记 failed 不抛错。
 // 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），在 beforeAll 里做一次，各用例共用
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { MetricEntry } from '../app/.server/catalog';
 import { catalogFor } from '../app/.server/assistant/tools';
 import { semanticHash } from '../app/.server/catalog/plan';
 import { closeDb, getDb } from '../app/.server/db/client';
+import { knowledgeAliases } from '../app/.server/db/schema';
 import { setLlmFetch } from '../app/.server/llm';
 import { claimHistory } from '../app/.server/knowledge/claims';
 import { GOLDEN_ALL } from '../scripts/eval-requirements/golden';
@@ -136,7 +138,8 @@ describe('按整条对话评测的单题判定（#1439）', () => {
 
   it('按本轮 status 判定（#1451）：期望追问时轮内判出的追问记过（mode 是复用也算）；期望复用时 status 是 needs_clarification 就不过', async () => {
     platformDefault();
-    // 「营收」命中 revenue_30d、revenue_paid_30d、gross_revenue_30d 三个指标（item_revenue_30d 依赖 order_item 没灌进评测租户）判成歧义：
+    // 「营收」命中的指标包括 revenue_30d、revenue_paid_30d、gross_revenue_30d 与挂了「营收」别名的 revenue_365d、gmv_365d（#1486；
+    // item_revenue_30d 依赖 order_item 没灌进评测租户）判成歧义：
     // 复用其中一个，validate_plan 按本轮歧义把 status 提成 needs_clarification、mode 不变——轮外重校验拿不到这轮的判定，这是「轮内判出追问就记过」
     stubSearchThenPlan(reusePlan(await metricEntry('metric:revenue_30d')), '营收');
     const asked = await runConversationCase(REVENUE, tenant.analyst);
@@ -333,5 +336,15 @@ describe('额外种子跑两遍（#1452 验收标准 1、3）', () => {
     const revKnowledge = revEntry && 'knowledge' in revEntry ? revEntry.knowledge : undefined;
     // 目录条目里声明的顺序不保证（投影按批次写），按 type=value 排序后比
     expect(revKnowledge?.claims?.map(c => `${c.type}=${c.value}`).sort()).toEqual(['refund_deducted=yes', 'tax_included=yes']);
+
+    // 「营收」别名（#1486，验收标准 1）：seedEvalExtras 先查再灌，第二遍不重复挂——两条各只有一条、未停用
+    // （照 conversation.ts 的 hasAlias 查：tenantId / targetId / alias，retiredAt 为空）
+    for (const targetId of ['metric:revenue_365d', 'metric:gmv_365d']) {
+      const rows = await getDb().select({ id: knowledgeAliases.id }).from(knowledgeAliases).where(and(
+        eq(knowledgeAliases.tenantId, tenant.tenantId), eq(knowledgeAliases.targetId, targetId),
+        eq(knowledgeAliases.alias, '营收'), isNull(knowledgeAliases.retiredAt),
+      ));
+      expect(rows, `${targetId} 未停用的「营收」别名`).toHaveLength(1);
+    }
   });
 });
