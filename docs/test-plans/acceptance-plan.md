@@ -914,7 +914,7 @@ select created_at, purpose, route, fallback_reason, model, prompt_tokens, comple
 | # | 操作 | 期望 |
 |---|---|---|
 | AI-A1 | 侧栏问「订单里的 status 有哪些取值、各来自哪个数据源」 | 调用目录工具（对话里能看到工具调用），回答与目录一致 |
-| AI-A2 | 「帮我做一个高频扫码人群标签」 | 经 validate_plan → 存草稿，且计划卡排除口径列出 scan_active；定义页能看到草稿、作者是本人 |
+| AI-A2 | 「帮我做一个近 90 天高消费会员标签」 | `draft_definition`：经 validate_plan → 存草稿，且计划卡排除口径列出 `high_spender`（目录里相近的旧标签；不造 `scan_active`，决议 #1443 第 4 条）；定义页能看到草稿、作者是本人 <!-- case:a2-similar-tag mode:draft_definition status:valid --> |
 | AI-A3 | 查看者让助手「保存一个指标草稿」；分析师让助手「保存映射草稿」 | 都做不到（工具列表里就没有） |
 | AI-A4 | 对话存储 | 刷新后对话还在；分享给 eng 只读；移出 an 后对话删除；平台库里对话是密文 |
 | AI-A5 | 不支持工具调用的模型 | 侧栏标明助手不可用，其他 AI 功能照常 |
@@ -937,13 +937,13 @@ select created_at, purpose, route, fallback_reason, model, prompt_tokens, comple
 
 | # | 提问（an 的助手） | 期望模式与计划卡 | 下一步与核对 |
 |---|---|---|---|
-| AI-PL1 | 「会员近一年扣除退款的消费金额在哪里看？」 | `reuse_result`：所选条目 `revenue_365d`；「排除了哪些口径」列出 `gmv_365d`（不扣退款） | 「查看已有结果」跳到 `revenue_365d` 的定义页（页面上的快照列表能点进快照页） |
-| AI-PL2 | 「每个消费者近 180 天在京东渠道的消费金额」 | `draft_definition` | 「存草稿」→ 定义页出现 an 名下的指标草稿，DSL 过滤 channel = jd、窗口 180 天；**不能发布** |
-| AI-PL3 | 「近 365 天各城市的实收合计，按城市排序」 | `draft_query`（DSL 只能算到消费者粒度，按城市汇总走工作台，Q6） | 「填入工作台」→ SQL 填进编辑框**不执行**；我把 SQL 跑出的结果与 `revenue_by_city` 汇总对比 |
-| AI-PL4 | 「近一年营收最高的 100 个人」 | `clarify`（计划卡「待澄清」，「请在下方输入框回答」） | 回答「不扣退款」→ 下一轮选 `gmv_365d` |
-| AI-PL5 | 「把每个人的客单价加起来，算全体客单价」 | 可加性检查不通过：不 `reuse_result`；改走 `draft_query`（sum(营收)/sum(订单数)）或 `unsupported` 并说明原因 | 计划卡写明「比率不能直接求和」 |
-| AI-PL6 | 「近一年**不含税**营收」 | 口径检查：`revenue_365d` 声明含税「是」，与需求不相容 → 不 `reuse_result`；给 `draft_definition` 或 `unsupported` 并说明要新定义 | 不会把含税的结果当成不含税给出 |
-| AI-PL7 | 在租户 B 问「近一年不扣退款的 GMV 前 10 名」。前置条件：`gmv_365d` v1 按 `scripts/fmcg-seed/knowledge/definitions/metric/gmv_365d.yaml` 发布，再保存口径声明「是否扣除退款 = 否」和别名「GMV」；v2 按 `gmv_365d.v2.yaml` 发布（窗口改为按支付时间），v1 上的声明就进入待复核（搭建记录见 #1433） | `needs_clarification`：待复核的声明按未知处理。B 里的别名「营收」挂在 `revenue_365d` 上，因此助手追问「用哪个指标」要单独记，不算本项通过 | 在定义页复核这条声明后再问 → 可以 reuse |
+| AI-PL1 | 「会员近一年扣除退款的消费金额在哪里看？」 | `reuse_result`：所选条目 `revenue_365d`；「排除了哪些口径」列出 `gmv_365d`（不扣退款） | 「查看已有结果」跳到 `revenue_365d` 的定义页（页面上的快照列表能点进快照页） <!-- case:pl1-reuse mode:reuse_result status:valid --> |
+| AI-PL2 | 「每个消费者近 180 天在天猫渠道的消费金额」 | `draft_definition` | 「存草稿」→ 定义页出现 an 名下的指标草稿，DSL 过滤 channel = tmall、窗口 180 天；**不能发布**（用天猫不用京东的原因见 conversation-cases.ts 的 AI-PL2 注释） <!-- case:pl2-draft-def mode:draft_definition status:valid --> |
+| AI-PL3 | 「近 365 天各城市的实收合计，按城市排序」 | `draft_query`（DSL 只能算到消费者粒度，按城市汇总走工作台，Q6） | 「填入工作台」→ SQL 填进编辑框**不执行**；我把 SQL 跑出的结果与 `revenue_by_city` 汇总对比 <!-- case:pl3-by-city mode:draft_query status:valid --> |
+| AI-PL4 | 「近一年营收最高的 100 个人」 | `clarify`（计划卡「待澄清」，「请在下方输入框回答」） | 回答「不扣退款」→ 下一轮选 `gmv_365d` <!-- case:pl4-top100 mode:clarify status:needs_clarification --> |
+| AI-PL5 | 「把每个人的客单价加起来，算全体客单价」 | 可加性检查不通过：不 `reuse_result`；改走 `draft_query`（sum(营收)/sum(订单数)） | 计划卡写明「比率不能直接求和」 <!-- case:pl5-aov-sum mode:draft_query status:valid --> |
+| AI-PL6 | 「近一年**不含税**营收」 | 口径检查：`revenue_365d` 声明含税「是」，与需求不相容 → 不 `reuse_result`；`unsupported` 并说明要新定义 | 不会把含税的结果当成不含税给出 <!-- case:pl6-tax-excluded mode:unsupported status:unsupported --> |
+| AI-PL7 | 在租户 B 问「近一年不扣退款的 GMV 前 10 名」。前置条件：`gmv_365d` v1 按 `scripts/fmcg-seed/knowledge/definitions/metric/gmv_365d.yaml` 发布，再保存口径声明「是否扣除退款 = 否」和别名「GMV」；v2 按 `gmv_365d.v2.yaml` 发布（窗口改为按支付时间），v1 上的声明就进入待复核（搭建记录见 #1433） | `clarify`（status `needs_clarification`）：待复核的声明按未知处理。B 里的别名「营收」挂在 `revenue_365d` 上，因此助手追问「用哪个指标」要单独记，不算本项通过 | 在定义页复核这条声明后再问 → 可以 reuse <!-- case:pl7-pending-claim mode:clarify status:needs_clarification --> |
 | AI-PL8 | **执行前重校验**：得到 AI-PL2 的计划卡后，**先不点**；admin 把 an 改成查看者 → an 回来点「存草稿」 | 拒绝，计划卡只显示一行「你能看到的目录已变化（例如角色调整），请重新提问」，没有「语义哈希与当前目录不一致」（#1190）；没有草稿生成。把 an 改回分析师 | |
 | AI-PL9 | **过期计划**：问「试饮领取次数在哪里看」得到 `reuse_result`（`trial_received`）计划卡后，eng 发布 `trial_received` 第 2 版（窗口或过滤随便改一处）→ an 让助手按这个计划继续 | 语义哈希变了 → 重新校验发现不一致，要求重新检索；不沿用旧版本的结论。做完发第 3 版改回文件内容（不要动 `revenue_365d`，它挂着 SK 的知识） | |
 | AI-PL10 | 刷新页面后对话里的计划卡与填入工作台的 SQL 链接还在 | 计划随对话加密保存（ADR-0043）；平台库里是密文 |
