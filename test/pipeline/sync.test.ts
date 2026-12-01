@@ -743,6 +743,49 @@ describe('按周期同步', () => {
     expect(await enqueueDueSyncs(new Date(Date.now() + 25 * hour))).toEqual([id]);
     expect(await tablesOf()).toEqual(['events', 'regions', 'scan_big', 'scan_log']);
   });
+
+  it('确认创建时间水位线后增量同步：第一次整表读，第二次起空批次、只读回看窗口，比对周期记删除（#1404）', async () => {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const input = await pgSourceInput(READER);
+    await grantOnSource(`
+      CREATE TABLE shop.scan_log (id VARCHAR PRIMARY KEY, store text, created_at TIMESTAMP NOT NULL);
+      INSERT INTO shop.scan_log SELECT 'S' || i, '门店' || (i % 3), TIMESTAMP '2024-06-01' + i * INTERVAL '1 minute' FROM generate_series(1, 20) i;
+      GRANT SELECT ON shop.scan_log TO ${READER.user};`);
+    const { id } = await registerSource(engineer, input);
+    await selectAllTables(engineer, id);
+    await drain();
+    await confirmWatermark(engineer, id, 'scan_log', 'created_at');
+    expect((await getSource(engineer, id)).tables.find(t => t.name === 'scan_log')!.syncModeNote).toBe('按 created_at 每小时增量同步');
+
+    // 确认后的第一次同步：水位线字段变了（上一批没有），整表读一次
+    await sync(engineer, id);
+    expect((await historyOf(engineer, id, 'scan_log'))[0]).toMatchObject({
+      batch: 1, mode: 'full', rows: 20, inserted: 20, watermarkColumn: 'created_at', watermarkFrom: null, watermarkTo: '2024-06-01 00:20:00',
+    });
+
+    // 第二次起按水位线增量：数据没变时产出空批次、只读回看窗口，水位线不变
+    await sync(engineer, id);
+    expect((await historyOf(engineer, id, 'scan_log'))[0]).toMatchObject({
+      batch: 2, mode: 'incremental', rows: 0, watermarkFrom: '2024-06-01 00:20:00', readFrom: '2024-06-01 00:05:00', watermarkTo: '2024-06-01 00:20:00',
+    });
+
+    // 插一行后增量只多一行
+    await grantOnSource(`INSERT INTO shop.scan_log VALUES ('S21', '门店1', TIMESTAMP '2024-07-01 09:00:00')`);
+    await sync(engineer, id);
+    expect((await historyOf(engineer, id, 'scan_log'))[0]).toMatchObject({ batch: 3, mode: 'incremental', rows: 1, inserted: 1 });
+    expect((await bronze(acme, id, 'scan_log', 'id')).filter(r => r._batch === 3).map(r => [r.id, r._op, r.store])).toEqual([['S21', 'insert', '门店1']]);
+
+    // 删一行后到了比对周期：比对主键全集（不再整表比对），源端删除的主键记为删除
+    await withEnv({ SOURCE_RECONCILE_HOURS: '0' }, async () => {
+      await grantOnSource(`DELETE FROM shop.scan_log WHERE id = 'S3'`);
+      await sync(engineer, id);
+    });
+    const history = await historyOf(engineer, id, 'scan_log');
+    expect(history.map(h => 'batch' in h && [h.batch, h.mode, h.rows])).toEqual([[5, 'reconcile', 1], [4, 'incremental', 0], [3, 'incremental', 1], [2, 'incremental', 0], [1, 'full', 20]]);
+    expect(history[0]).toMatchObject({ deleted: 1, watermarkTo: '2024-07-01 09:00:00' });
+    expect((await bronze(acme, id, 'scan_log', 'id')).filter(r => r._batch === 5).map(r => [r.id, r._op])).toEqual([['S3', 'delete']]);
+  });
 });
 
 describe.skipIf(!process.env.TEST_MYSQL_URL)('MySQL 数据源同步', () => {
