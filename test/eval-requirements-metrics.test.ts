@@ -134,12 +134,14 @@ describe('eval:requirements 的检索与追问指标', () => {
     expect(groupByType(withVector).合计.recall!).toBeGreaterThan(0.9634);
   });
 
-  it('计划模式期望：PLAN_MODE_BY_ID 覆盖全部条目且没有多余 id，d 类除 revenue-yoy（#1477 改标 clarify）外是 unsupported、其余标注追问的是 clarify、有期望定义的是 draft_definition 或 reuse_result、查看者问血缘的 unsupported，五种模式至少出现四种', () => {
+  it('计划模式期望：PLAN_MODE_BY_ID 覆盖全部条目且没有多余 id，d 类除 revenue-yoy（#1477 改标 clarify）外是 unsupported、其余标注追问的是 clarify、有期望定义的是 draft_definition 或 reuse_result、带维度、每组一行的是 draft_query（#1469）、查看者问血缘的 unsupported，五种模式至少出现四种', () => {
     expect(new Set(Object.keys(PLAN_MODE_BY_ID))).toEqual(new Set(GOLDEN_ALL.map(g => g.id)));
     for (const g of GOLDEN_ALL) {
       expect(expectedMode(g), g.id).toBe(PLAN_MODE_BY_ID[g.id]);
       if (g.failure_type === 'd' && g.id !== 'revenue-yoy') expect(PLAN_MODE_BY_ID[g.id], g.id).toBe('unsupported');
       else if (g.clarify !== null) expect(PLAN_MODE_BY_ID[g.id], g.id).toBe('clarify');
+      // 期望定义带 dimensions：结果每组一行（如各城市总营收），只能走工作台 SQL（#1469，ADR-0050 平台能力检查）
+      else if (g.expected && 'dimensions' in g.expected && g.expected.dimensions?.length) expect(PLAN_MODE_BY_ID[g.id], g.id).toBe('draft_query');
       else if (g.kind) expect(['draft_definition', 'reuse_result'], g.id).toContain(PLAN_MODE_BY_ID[g.id]);
     }
     // reuse_result 不只是手工标的（GMV → gross_revenue_30d、按支付时间的营收 → revenue_paid_30d）：#1324 起有期望定义、
