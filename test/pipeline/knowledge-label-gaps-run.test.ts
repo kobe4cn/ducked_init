@@ -4,12 +4,14 @@
 // proposeMany + 审计 knowledge_proposal.label_gaps_generated（计数与批数）。
 // 已有待处理或被拒过 alias / note 提议的条目调模型前剔掉（被拒过的条目所在批剔光不发请求、其他批照发；二次运行剔光不发请求）；任何一批模型失败都不写提案
 // （422 并记 label_gaps_failed 审计，只记错误摘要）；未配置模型服务 409 不发请求；非管理员 403。
+// 映射写入的扩展字段能直接挂业务说明、敏感扩展字段不能（business-notes.ts 放开的口径）。
 // 采纳字段条目的 alias 与 note 提议后 haystack（检索投影文字）出现中文名称与说明（AC2，复用已有的采纳 → 投影刷新流程）
 import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { haystack } from '../../app/.server/catalog';
 import { tenantCatalog } from '../../app/.server/catalog/load';
 import { closeDb, getDb } from '../../app/.server/db/client';
+import { BusinessNoteError, saveBusinessNote } from '../../app/.server/business-notes';
 import { auditLogs, knowledgeProposals, llmCalls } from '../../app/.server/db/schema';
 import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
 import { generateLabelGaps, LabelGapsError } from '../../app/.server/knowledge/label-gaps-run';
@@ -191,5 +193,16 @@ describe('补全中文名称', () => {
     expect(await auditsOf(acme, 'knowledge_proposal.label_gaps_generated')).toHaveLength(0);
     expect(await getDb().select().from(knowledgeProposals).where(eq(knowledgeProposals.tenantId, acme))).toHaveLength(0);
     expect((await calls(acme))[1]).toMatchObject({ purpose: 'knowledge_proposal', error: expect.stringContaining('500') });
+  });
+  it('映射写入的扩展字段可以直接挂业务说明，标成敏感的扩展字段不行（BusinessNoteError），没写过的字段仍是「没有字段」', async () => {
+    const { author, reviewer, orderMappings, admin } = await setup();
+    await saveDraft(author, orderMappings!.crm,
+      `${CRM_ORDERS}extensions:\n  x_amount_fen: { type: integer, expr: amount * 100 }\n  x_buyer_phone: { type: string, expr: string(customer), sensitive: true }\n`);
+    await publishMapping(reviewer, orderMappings!.crm, 3);
+    await drain();
+    await expect(saveBusinessNote(admin, { entity: 'order', field: 'x_amount_fen', note: '金额（分）' })).resolves.toBeTypeOf('string');
+    await expect(saveBusinessNote(admin, { entity: 'order', field: 'x_buyer_phone', note: '买家手机号' }))
+      .rejects.toThrow(new BusinessNoteError('order.x_buyer_phone 是敏感字段，不能挂业务说明'));
+    await expect(saveBusinessNote(admin, { entity: 'order', field: 'x_nope', note: '无' })).rejects.toThrow('没有字段 x_nope');
   });
 });
