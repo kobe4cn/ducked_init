@@ -9,12 +9,12 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import type { CurrentMember } from '../../app/.server/auth';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { auditLogs, dslVersions, knowledgeAliases, llmCalls, mappingVersions, tenants } from '../../app/.server/db/schema';
-import { assistantTurn, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
+import { assistantTurn, AssistantError, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
 import { catalogFor, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import { semanticHash, type AnalysisPlan } from '../../app/.server/catalog/plan';
 import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { saveClaim } from '../../app/.server/knowledge/claims';
-import { ABORTED, setLlmFetch } from '../../app/.server/llm';
+import { ABORTED, LlmError, setLlmFetch } from '../../app/.server/llm';
 import { saveBusinessNote } from '../../app/.server/business-notes';
 import { resetDb } from '../http/harness';
 import { memberOf, newTenant } from './fixtures';
@@ -350,7 +350,8 @@ describe('AI 助手的一轮问答', () => {
 
     platformDefault();
     fakeLlm(setLlmFetch, () => new Response('tools not supported', { status: 400 }));
-    await expect(assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE)).rejects.toMatchObject({ status: 422, message: expect.stringContaining('不支持工具调用') });
+    // 422 带出原始 LlmError（#1508）：调用方（对话评测）据此区分模型服务的瞬时错误与配置失败
+    await expect(assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE)).rejects.toMatchObject({ status: 422, message: expect.stringContaining('不支持工具调用'), cause: expect.any(LlmError) });
 
     const user = { role: 'user' as const, content: '问' };
     await expect(assistantTurn(viewer, Array(41).fill(user), PAGE)).rejects.toMatchObject({ status: 400 });
@@ -707,7 +708,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     };
   }
 
-  it('检索、校验计划（valid）后第三次请求模型 500：不转 422，返回 ERROR_REPLY 并带回计划，llm_calls 最后一条带 error；第一次就 500 仍 422（#1209）', async () => {
+  it('检索、校验计划（valid）后第三次请求模型 500：不转 422，返回 ERROR_REPLY 并带回计划与原始 LlmError（modelError），llm_calls 最后一条带 error；第一次就 500 仍 422（cause 也是 LlmError）（#1209，#1508）', async () => {
     const { acme, analyst, plan } = await memberCountPlan();
     const steps = [
       toolCalls({ name: 'catalog_search', args: { query: 'member_count' } }, TOOL_USAGE),
@@ -715,7 +716,10 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     ];
     fakeLlm(setLlmFetch, n => steps[n - 1] ?? new Response('boom', { status: 500 }));
     const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE);
-    expect(turn).toEqual({ reply: ERROR_REPLY, toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid', searched: true });
+    expect(turn).toEqual({ reply: ERROR_REPLY, toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid', searched: true, modelError: expect.any(LlmError) });
+    // ERROR_REPLY 同时带出原始 LlmError（#1508）：5xx 是 transient，评测层据此记基础设施错误原样重跑
+    expect(turn.modelError).toBeInstanceOf(LlmError);
+    expect(turn.modelError!.transient).toBe(true);
     expect(ERROR_REPLY).toContain('模型服务出错');
     expect(ERROR_REPLY).toContain('继续');
     const logged = await calls(acme);
@@ -724,8 +728,12 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     expect(logged.at(-1)!.error).toBeTruthy();
 
     fakeLlm(setLlmFetch, () => new Response('boom', { status: 500 }));
-    await expect(assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE))
-      .rejects.toMatchObject({ status: 422, message: expect.stringContaining('不支持工具调用或调用失败') });
+    // 第一次就 500 仍 422，cause 是 transient 的 LlmError（#1508）：这条路径同样是模型服务的瞬时错误
+    const e = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE).catch((err: unknown) => err);
+    expect(e).toMatchObject({ status: 422, message: expect.stringContaining('不支持工具调用或调用失败') });
+    expect(e).toBeInstanceOf(AssistantError);
+    expect((e as AssistantError).cause).toBeInstanceOf(LlmError);
+    expect(((e as AssistantError).cause as LlmError).transient).toBe(true);
   });
 
   it('第 3 次请求返回时客户端已中止（#1248）：假 fetch 只被调 3 次、这批 save_definition_draft 不再执行，抛 400 的 AssistantError（文案 ABORTED），不返回 ERROR_REPLY', async () => {
