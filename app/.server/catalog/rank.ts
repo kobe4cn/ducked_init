@@ -126,7 +126,7 @@ const searchWords = (query: string, q: string) => {
 /** 中文数字 → 数值（#1540）：只收实际问法里出现的这几种；不在表里的组合（如「二十」）识别不到，当作没有窗口说法 */
 const CN_NUMBERS: Record<string, number> = { 一: 1, 两: 2, 二: 2, 三: 3, 六: 6, 七: 7, 十: 10, 十二: 12, 三十: 30 };
 
-/** 查询里的窗口说法（#1540）：「近 / 最近 / 过去」+ 数量 + 单位换算成天数（年 365×n、月 30×n、周 7×n、天/日 n；「半年」按 6 个月 180），
+/** 查询里的窗口说法（#1540）：「近 / 最近 / 过去」+ 数量 + 单位换算成天数（年 365×n、月 30×n（12 的整数倍按年算）、周 7×n、天/日 n；「半年」按 6 个月 180），
  *  识别不到返回 undefined。只当排序的同分比较用；不复用 expand.ts 的 WINDOW——它要求带数字、决定的是依赖展开，改了会影响别的题 */
 export function queryWindowDays(q: string): number | undefined {
   if (q.includes('半年')) return 180;
@@ -136,7 +136,8 @@ export function queryWindowDays(q: string): number | undefined {
   if (n === undefined) return undefined;
   const unit = m[2]!;
   if (unit === '年') return n * 365;
-  if (unit.endsWith('月')) return n * 30;
+  // 月数是 12 的整数倍时按年算：「近十二个月 / 过去12个月」说的就是一年，目录里一年口径的指标 window.days 是 365，按 30×12=360 会对不上
+  if (unit.endsWith('月')) return n % 12 === 0 ? (n / 12) * 365 : n * 30;
   if (unit === '周') return n * 7;
   return n;
 }
