@@ -3,10 +3,10 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { buildCatalog, type CatalogInput } from '../app/.server/catalog';
-import { haystack } from '../app/.server/catalog/index';
+import { haystack, toMarkdown } from '../app/.server/catalog/index';
 import { deriveProjection, visibilityClass } from '../app/.server/catalog/projection';
 import type { MergeMappingParam } from '../app/.server/pipeline/merge-engine';
-import { REAL_ROWS } from '../scripts/eval-retrieval/real-golden';
+import { REAL_CATALOG, REAL_ROWS } from '../scripts/eval-retrieval/real-golden';
 
 const SPACE = '00000000-0000-0000-0000-000000000000';
 
@@ -87,12 +87,14 @@ describe('检索投影的派生', () => {
     expect(text('metric:milk_revenue_365d')).toContain('订单明细中 订单状态 在 paid、shipped、completed 中、品类 等于 奶粉、下单时间 在最近一年内的行，金额 求和');
   });
 
-  it('真实目录快照上的字段带枚举取值中文名（#1547）：gender 的文字含「男」「女」，order.status 含「已支付」', () => {
+  it('真实目录快照上的字段带枚举取值中文名（#1547）：只在 enumLabels 里的词进文字，markdown 取值写成 `male`（男）', () => {
     const text = (id: string) => REAL_ROWS.find(r => r.entryId === id)!.text;
-    expect(text('field:customer.gender')).toContain('男');
-    expect(text('field:customer.gender')).toContain('女');
-    expect(text('field:customer.gender')).toContain('男女');
-    expect(text('field:order.status')).toContain('已支付');
+    // 这几个词不在名称、说明、业务说明里，只能从 enumLabels 来
+    expect(text('field:membership.status')).toContain('冻结');
+    expect(text('field:membership.status')).toContain('注销');
+    expect(text('field:touch.status')).toContain('已送达');
+    const gender = REAL_CATALOG.entries.find(e => e.id === 'field:customer.gender')!;
+    expect(toMarkdown(gender)).toContain('- 取值：`male`（男）, `female`（女）, `unknown`（未知）');
   });
 
   it('扩展字段（label 就是列名）的中文口径保留列名；没有可替换内容的条目文字与 haystack 相同', () => {
