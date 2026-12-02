@@ -2,7 +2,7 @@
 // 注入的假 fetch（setLlmFetch）→ chatJson（llm_calls 记 knowledge_proposal 与发起人）→ 纯函数分批（labelGapBatches）→
 // 每批各一次请求 → labelGapsToProposals（丢弃条目记进审计 detail 的 dropped）→ dropKnown / dropPending → 事务里
 // proposeMany + 审计 knowledge_proposal.label_gaps_generated（计数与批数）。
-// 已有待处理或被拒过 alias / note 提议的条目调模型前剔掉（二次运行剔光不发请求）；任何一批模型失败都不写提案
+// 已有待处理或被拒过 alias / note 提议的条目调模型前剔掉（被拒过的条目所在批剔光不发请求、其他批照发；二次运行剔光不发请求）；任何一批模型失败都不写提案
 // （422 并记 label_gaps_failed 审计，只记错误摘要）；未配置模型服务 409 不发请求；非管理员 403。
 // 采纳字段条目的 alias 与 note 提议后 haystack（检索投影文字）出现中文名称与说明（AC2，复用已有的采纳 → 投影刷新流程）
 import { and, eq } from 'drizzle-orm';
@@ -14,7 +14,7 @@ import { auditLogs, knowledgeProposals, llmCalls } from '../../app/.server/db/sc
 import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
 import { generateLabelGaps, LabelGapsError } from '../../app/.server/knowledge/label-gaps-run';
 import { LABEL_GAPS_GENERATOR_VERSION } from '../../app/.server/knowledge/label-gaps';
-import { acceptProposal } from '../../app/.server/knowledge/proposals';
+import { acceptProposal, proposeMany, rejectProposal } from '../../app/.server/knowledge/proposals';
 import { publishMapping, saveDraft } from '../../app/.server/mappings';
 import { setLlmFetch } from '../../app/.server/llm';
 import { resetDb } from '../http/harness';
@@ -104,6 +104,34 @@ describe('补全中文名称', () => {
     expect(second).toEqual({ created: 0, existing: 0, rejected: 0, invalid: 0, stale: 0, batches: 0 });
     expect(f).toHaveBeenCalledTimes(3);
     expect(await getDb().select().from(knowledgeProposals).where(eq(knowledgeProposals.tenantId, acme))).toHaveLength(8);
+  });
+
+  it('已有被拒过的 alias 提议的条目调模型前剔掉：它所在的批剔光不发请求，其他批照发、照常生成提议', async () => {
+    const { acme, admin, analyst } = await setup();
+    platformDefault();
+    // customer_count 是 entity:customer 批里唯一的条目：先提一条 alias 提议再拒掉
+    const [proposed] = (await getDb().transaction(tx => proposeMany(tx, acme, [{
+      targetId: 'metric:customer_count', kind: 'alias', content: { alias: '客户数' },
+      evidence: [{ ref: 'metric:customer_count', version: 1 }], generatorVersion: LABEL_GAPS_GENERATOR_VERSION,
+    }]))).created;
+    await rejectProposal(analyst, proposed!.id, '不是这个叫法');
+    const { f, received } = fakeLlm(setLlmFetch, (_n, body) => echoBatch(body));
+
+    const out = await generateLabelGaps(admin);
+    expect(out).toEqual({ created: 6, existing: 0, rejected: 0, invalid: 0, stale: 0, batches: 2 });
+    expect(f).toHaveBeenCalledTimes(2); // entity:customer 批剔光，不发请求
+    const sent = received.map(r => JSON.parse(r.body.messages[1]!.content) as { entity: string | null; items: { id: string }[] });
+    expect(sent.map(b => b.entity)).toEqual(['entity:order', null]);
+    for (const req of received) expect(req.body.messages[1]!.content).not.toContain('metric:customer_count');
+
+    const rows = await getDb().select().from(knowledgeProposals).where(eq(knowledgeProposals.tenantId, acme));
+    // customer_count 只有那条被拒的 alias 提议，没有新行；其他条目照常各一条 alias 与 note
+    expect(rows.filter(r => r.targetId === 'metric:customer_count').map(r => [r.kind, r.status]))
+      .toEqual([['alias', 'rejected']]);
+    expect(rows.filter(r => r.status === 'proposed').map(r => [r.kind, r.targetId]).sort()).toEqual([
+      ['alias', 'field:order.x_amount_fen'], ['alias', 'metric:order_gmv'], ['alias', 'tag:big_buyer'],
+      ['note', 'field:order.x_amount_fen'], ['note', 'metric:order_gmv'], ['note', 'tag:big_buyer'],
+    ]);
   });
 
   it('采纳字段条目的 alias 与 note 提议后，haystack 里出现新的中文名称与说明（AC2）', async () => {
