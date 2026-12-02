@@ -100,7 +100,7 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(clarify.retryReason).toBe('extra_ask');
   });
 
-  it('判定不过的两种：模式选错、status 是 invalid（语义哈希对不上）；检索词绕开歧义词的复用被成员原话判成追问、记过（#1484）', async () => {
+  it('判定不过的两种：模式选错、status 是 invalid（版本对不上）；检索词绕开歧义词的复用被成员原话判成追问、记过（#1484）', async () => {
     platformDefault();
     const gmvEntry = await metricEntry('metric:gross_revenue_30d');
     // 模式错：目录里已有口径一致的指标却要起草（搜「GMV」不歧义，status 仍是 valid）
@@ -109,12 +109,12 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(wrongMode).toMatchObject({ validated: true, mode: 'draft_definition', status: 'valid' });
     expect(passed(wrongMode, GMV)).toBe(false);
 
-    // status invalid：selected 的语义哈希与当前目录不一致
-    stubSearchThenPlan({ ...reusePlan(gmvEntry), selected: [{ ...reusePlan(gmvEntry).selected[0]!, semanticHash: 'stale' }] }, 'GMV');
+    // status invalid：selected 的 version 与当前目录不一致（本轮展示过的条目哈希写错会由平台补齐，#1510；version 写错不覆盖）
+    stubSearchThenPlan({ ...reusePlan(gmvEntry), selected: [{ ...reusePlan(gmvEntry).selected[0]!, version: gmvEntry.version + 1 }] }, 'GMV');
     const invalid = await runConversationCase(GMV, tenant.analyst);
     expect(invalid).toMatchObject({ validated: true, mode: 'reuse_result', status: 'invalid' });
-    // 问题码记 path（下标换成 *，#1466）：同一条目的语义哈希不一致
-    expect(invalid.issues).toEqual(['selected.*.semanticHash']);
+    // 问题码记 path（下标换成 *，#1466）：同一条目的版本不一致
+    expect(invalid.issues).toEqual(['selected.*.version']);
     expect(passed(invalid, GMV)).toBe(false);
 
     // #1484 修好的失败形态：期望追问的题直接复用、检索词绕开「营收」（搜条目名「revenue_30d」，条目的 name 就是键，只命中它自己），
