@@ -496,13 +496,13 @@ function syncHostBase() {
  * 排除的标签在本地过滤。
  */
 type ListedIssue = { number: number; title: string; body: string; labels: { name: string }[]; updatedAt: string };
+// 按标签在本地筛，不用 gh 的 --label：服务端按标签筛的索引会滞后几十分钟（2026-12-03：摘掉 Sandcastle 标签的票还被列出、新开的 #1547 列不出来），
+// 而返回的 labels 字段本身是准的。拉全部 open 票（约百张）再筛
 const listIssues = (include: string[], exclude: string[] = []): ListedIssue[] =>
   (JSON.parse(
-    sh("gh", [
-      "issue", "list", "--state", "open", "--limit", "200",
-      ...include.flatMap((label) => ["--label", label]), "--json", "number,title,body,labels,updatedAt",
-    ]),
+    sh("gh", ["issue", "list", "--state", "open", "--limit", "1000", "--json", "number,title,body,labels,updatedAt"]),
   ) as ListedIssue[])
+    .filter((issue) => include.every((name) => issue.labels.some((label) => label.name === name)))
     .filter((issue) => !issue.labels.some((label) => exclude.includes(label.name)));
 
 const q = (label: string) => `label:"${label}"`;
