@@ -15,7 +15,7 @@
 // prefill_workbench（#424 选 A）把 draft_query 计划写好的 SQL 准备填进工作台：同样对最新目录重新校验计划（没有计划时拒绝，与存草稿不同），
 // SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）。
 // 这三处校验（validate_plan、存草稿、填工作台）都带成员本轮原话（ToolCtx.memberText，#1476）：口径点名判原话，派生的 unknown 不追问；
-// validate_plan 判歧义也以原话为准（#1484）：有原话时按原话对当前目录做一次与 catalog_search 同源的歧义判定（不开 hybrid、条目不记进 retrieved），
+// validate_plan 判歧义也以原话为准（#1484）：有原话时按原话对当前目录做一次与 catalog_search 同源的歧义判定（混合检索同样跟随租户开关，条目不记进 retrieved），
 // 与最后一次检索的判定合并后传给 validatePlan——模型没调 catalog_search 或检索词不含歧义词时，原话判出的组照样触发必须追问
 import { Ajv, type ValidateFunction } from 'ajv';
 import { createHash } from 'node:crypto';
@@ -104,7 +104,7 @@ const TEXT = { type: 'string' };
 const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
 
 /** 按成员原话对当前目录做一次歧义判定（#1484）：validate_plan 判「必须追问」不依赖模型有没有调 catalog_search、用什么检索词——
- * 有原话时照 catalog_search 的做法检索原话（不开 hybrid，省一次 embedding），判定用同一个 judgeAmbiguity（ADR-0047）；
+ * 有原话时照 catalog_search 的做法检索原话（混合检索跟随租户的 hybrid_search，#1534），判定用同一个 judgeAmbiguity（ADR-0047）；
  * 检索排到的条目不记进 retrieved（没被模型看过，不该进计划的候选集合）；投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
  * 结果缓存在 ctx.memberAmbiguity，一轮只算一次；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
 const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<Ambiguity | undefined> => {
@@ -114,8 +114,9 @@ const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<
     const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
       .filter(s => memberText.includes(s.name)).map(s => s.id);
     const c = await catalogFor(actor);
+    const [tenant] = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(eq(tenants.id, actor.tenant.id));
     const { ranked, fallback } = await rankedSearch(actor.tenant.id, visibilityClass(actor.role), c, memberText,
-      { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: false });
+      { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: tenant?.hybridSearch ?? false });
     const { ambiguous, groups, defaults } = fallback ? NO_AMBIGUITY : judgeAmbiguity(ranked, c, memberText);
     ctx.memberAmbiguity = { ambiguous, groups, defaults };
   }
@@ -387,7 +388,7 @@ export const TOOLS: AssistantTool[] = [
     name: 'catalog_search',
     description: '按关键词、别名与名称搜索目录条目，返回展开后的条目、命中理由与歧义判定；ambiguous 为 true 时按默认口径继续、把口径写进 assumptions，要不要追问看 validate_plan 的结果；'
       + '输出里有「默认口径：」行时，回答里要写明按哪个默认口径理解了哪个词；'
-      + '输出里有「vector_fallback:」行时，表示向量一路没用上（结果只来自关键词），其中 not_ready 表示向量还没补算好，结果只来自关键词',
+      + '输出里有「vector_fallback:」行时，表示向量一路没用上（结果只来自关键词），其中 not_ready 表示向量还没补算好，结果只来自关键词；没配 embedding 时不输出这一行',
     inputSchema: {
       type: 'object', required: ['query'],
       properties: { query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 } },
@@ -398,7 +399,7 @@ export const TOOLS: AssistantTool[] = [
     external: true,
     run: async (actor, { query, limit }, ctx) => {
       // 在检索投影上排序（ADR-0047），排序与歧义判定用同一份可见目录，作用域是查询里点名的本租户空间与成员所属空间；投影不可用时回退到实时目录搜索、不带命中理由；
-      // 租户开了 hybrid_search（运营切换，默认关）时加向量一路（ADR-0049）
+      // 租户开了 hybrid_search（运营切换，默认开，#1534）时加向量一路（ADR-0049）
       const q = query as string;
       const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
         .filter(s => q.includes(s.name)).map(s => s.id);
@@ -425,8 +426,10 @@ export const TOOLS: AssistantTool[] = [
       // 词的默认指向（ADR-0056）：没追问、按默认条目处理的组，每项一行（指标的名称就是键），让助手在回答里转述这一句
       const defaultLines = defaults.map(({ term, entryId }) =>
         `默认口径：按默认口径 ${c.entries.find(e => e.id === entryId)?.name}（${entryId}）理解『${term}』；用户要别的口径时请换一种说法再问`);
-      // 向量一路没用上时（开了混合检索但 embedding 失败或外部库连不上）紧跟 ambiguous 报原因，结果只来自关键词
-      return [`ambiguous: ${ambiguous}`, ...(vectorFallback ? [`vector_fallback: ${vectorFallback}`] : []), entries, ...defaultLines, ...(ambiguous ? groups.map(comparison) : [])].join('\n\n');
+      // 向量一路没用上时（开了混合检索但 embedding 失败或外部库连不上）紧跟 ambiguous 报原因，结果只来自关键词；
+      // off（租户没配 embedding）不算降级，不输出这一行（#1534 默认开启后，没配的租户每次都会是 off，只是噪音）
+      const vectorFallbackLine = vectorFallback && vectorFallback !== 'off' ? `vector_fallback: ${vectorFallback}` : '';
+      return [`ambiguous: ${ambiguous}`, ...(vectorFallbackLine ? [vectorFallbackLine] : []), entries, ...defaultLines, ...(ambiguous ? groups.map(comparison) : [])].join('\n\n');
     },
   },
   {

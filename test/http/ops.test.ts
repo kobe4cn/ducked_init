@@ -436,31 +436,31 @@ describe('租户管理', () => {
 });
 
 describe('运营者切换租户混合检索', () => {
-  it('打开再关闭各写一条审计；同值切换是 no-op、不写审计', async () => {
+  it('关闭再打开各写一条审计；同值切换是 no-op、不写审计', async () => {
     const acme = await newTenant('acme');
     await createOperator('ops@platform.com');
     const { browser: ops } = await loginAsOperator(app, 'ops@platform.com');
 
-    // 默认关闭：状态有文字，按钮是「开启」，提交目标值 true
+    // 默认开启（#1534）：状态有文字，按钮是「关闭」，提交目标值 false
     const before = await (await ops.get(`/ops/tenants/${acme}`)).text();
-    expect(before).toContain('data-hybrid-search="off"');
-    expect(before).toContain('已关闭');
-    expect(before).toContain('name="enabled" value="true"');
-    expect(before).toContain('>开启</button>');
+    expect(before).toContain('data-hybrid-search="on"');
+    expect(before).toContain('已开启');
+    expect(before).toContain('name="enabled" value="false"');
+    expect(before).toContain('>关闭</button>');
 
-    const on = await ops.post(`/ops/tenants/${acme}`, { intent: 'set-hybrid-search', enabled: 'true' });
-    expect(on.status).toBe(302);
-    const onPage = await (await ops.get(`/ops/tenants/${acme}`)).text();
-    expect(onPage).toContain('data-hybrid-search="on"');
-    expect(onPage).toContain('已开启');
-    expect(onPage).toContain('name="enabled" value="false"');
-    expect(onPage).toContain('>关闭</button>');
-
-    // 同值切换：不报错、不写审计
-    expect((await ops.post(`/ops/tenants/${acme}`, { intent: 'set-hybrid-search', enabled: 'true' })).status).toBe(302);
     const off = await ops.post(`/ops/tenants/${acme}`, { intent: 'set-hybrid-search', enabled: 'false' });
     expect(off.status).toBe(302);
-    expect(await (await ops.get(`/ops/tenants/${acme}`)).text()).toContain('data-hybrid-search="off"');
+    const offPage = await (await ops.get(`/ops/tenants/${acme}`)).text();
+    expect(offPage).toContain('data-hybrid-search="off"');
+    expect(offPage).toContain('已关闭');
+    expect(offPage).toContain('name="enabled" value="true"');
+    expect(offPage).toContain('>开启</button>');
+
+    // 同值切换：不报错、不写审计
+    expect((await ops.post(`/ops/tenants/${acme}`, { intent: 'set-hybrid-search', enabled: 'false' })).status).toBe(302);
+    const on = await ops.post(`/ops/tenants/${acme}`, { intent: 'set-hybrid-search', enabled: 'true' });
+    expect(on.status).toBe(302);
+    expect(await (await ops.get(`/ops/tenants/${acme}`)).text()).toContain('data-hybrid-search="on"');
 
     const admin = await loginAs(app, 'admin@acme.com');
     const audit = await (await admin.get('/audit')).text();
@@ -477,12 +477,13 @@ describe('运营者切换租户混合检索', () => {
     expect(res.status).toBe(302);
     expect(res.headers.get('Location')).toBe('/ops/login');
     const [row] = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(eq(tenants.id, acme));
-    expect(row.hybridSearch).toBe(false);
+    expect(row.hybridSearch).toBe(true); // 默认开（#1534），成员 POST 不改变开关
   });
 
   it('打开混合检索时配了 embedding 的租户提前排补算任务，关掉再开不重复入队（#824）', async () => {
     platformEmbedding(); // HTTP 测试的 env 与服务端共享，服务端同样解析得到平台端点
     const acme = await newTenant('acme');
+    await getDb().update(tenants).set({ hybridSearch: false }).where(eq(tenants.id, acme)); // 默认开（#1534）：先关掉，提交 true 才是切开关
     await createOperator(OPS);
     const { browser: ops } = await loginAsOperator(app, OPS);
     const catalogTasks = () => getDb().select().from(tasks)
