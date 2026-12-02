@@ -1665,11 +1665,18 @@ async function schedule(): Promise<ScheduleResult> {
     if (split.length > 0) console.log(`拆出了子票 ${split.map((issue) => `#${issue.number}`).join("、")}，马上 prep。`);
     return { started: 0, split: split.length > 0 && prepLimitedUntil === undefined, prepLimitedUntil };
   }
+  let started = 0;
   for (const issue of issues) {
+    // gh issue list --state open 的结果会滞后（刚合并关掉的票还在列表里，2026-12-03 #1539 合并后被连开 4 次），开工前按单票再核一次
+    if (issueClosed(issue.id)) {
+      console.log(`  ⏭ #${issue.id} 已关闭（列表数据滞后），不开工`);
+      continue;
+    }
     console.log(`  开工 #${issue.id}: ${issue.title} → ${issue.branch}`);
     start(issue);
+    started++;
   }
-  return { started: issues.length, split: false, prepLimitedUntil };
+  return { started, split: false, prepLimitedUntil };
 }
 
 // 有空位就调度一次；然后等「有票做完」或「过了 POLL_INTERVAL_MS」，先到哪个算哪个。
