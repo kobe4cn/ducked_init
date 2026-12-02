@@ -1,10 +1,12 @@
 // test/catalog-projection.test.ts —— 目录检索投影（ADR-0047）的派生：纯函数，手工构造 CatalogInput。同一份目录派生两次相同；
-// restricted 里没有数据源与源表行、字段文字不带映射说明与映射知识；只改统计时派生结果相同；可见性类别按角色算
+// restricted 里没有数据源与源表行、字段文字不带映射说明与映射知识；只改统计时派生结果相同；可见性类别按角色算；指标与标签带中文口径
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { buildCatalog, type CatalogInput } from '../app/.server/catalog';
+import { haystack } from '../app/.server/catalog/index';
 import { deriveProjection, visibilityClass } from '../app/.server/catalog/projection';
 import type { MergeMappingParam } from '../app/.server/pipeline/merge-engine';
+import { REAL_ROWS } from '../scripts/eval-retrieval/real-golden';
 
 const SPACE = '00000000-0000-0000-0000-000000000000';
 
@@ -74,5 +76,42 @@ describe('检索投影的派生', () => {
     expect(visibilityClass('admin')).toBe('full');
     expect(visibilityClass('analyst')).toBe('full');
     expect(visibilityClass('viewer')).toBe('restricted');
+  });
+
+  it('真实目录快照上的指标带中文口径：列名换字段显示名、行数写成「订单数」、365 天写成「最近一年」', () => {
+    const text = (id: string) => REAL_ROWS.find(r => r.entryId === id)!.text;
+    expect(text('metric:days_since_last_order')).toContain('订单中 订单状态 在 paid、shipped、completed 中的行，距 下单时间 最近一天的天数');
+    expect(text('metric:order_count_365d')).toContain('订单中 订单状态 在 paid、shipped、completed 中、下单时间 在最近一年内的行，订单数');
+    expect(text('metric:revenue_365d')).toContain('订单中 订单状态 在 paid、shipped、completed 中、下单时间 在最近一年内的行，实付金额 求和');
+    // 路径字段 a.b -> c.d 换成 c 实体里 d 字段的显示名（fmcglab 的品类指标走 order_item.product_id -> product.category）
+    expect(text('metric:milk_revenue_365d')).toContain('订单明细中 订单状态 在 paid、shipped、completed 中、品类 等于 奶粉、下单时间 在最近一年内的行，金额 求和');
+  });
+
+  it('扩展字段（label 就是列名）的中文口径保留列名；没有可替换内容的条目文字与 haystack 相同', () => {
+    const c = buildCatalog({
+      sources: [{ id: 's-shop', name: '商城库', kind: 'postgres' }],
+      tables: [{ sourceId: 's-shop', name: 'sh_trade', view: false, columns: [{ name: 'order_id', type: 'BIGINT' }, { name: 'x_extra', type: 'VARCHAR' }] }],
+      plans: [{
+        mapping: 'm-order', version: 1, sourceId: 's-shop', entity: 'order', table: 'sh_trade',
+        columns: [
+          { name: 'order_id', type: 'string', expr: 'string(order_id)' },
+          { name: 'x_extra', type: 'string', expr: 'x_extra' },
+        ],
+        entityColumns: [], key: ['order_id'], latest: null,
+      }],
+      definitions: [
+        { kind: 'metric', key: 'extra_max', version: 1, yaml: 'base: order\nmeasure: { agg: max, field: x_extra }\n', spaceId: SPACE },
+        { kind: 'metric', key: 'extra_count', version: 1, yaml: 'base: order\nmeasure: { agg: count, field: x_extra }\n', spaceId: SPACE },
+      ],
+    });
+    const rows = deriveProjection(c, 'full');
+    const text = (id: string) => rows.find(r => r.entryId === id)!.text;
+    // 行数换成「订单数」（count 带字段时是「<字段> 不为空的行数」），扩展字段没有中文名、保留列名
+    expect(text('metric:extra_count')).toContain('订单中所有行，x_extra 不为空的订单数');
+    // 没有任何可替换内容（实体名、字段显示名与原文一致，没有行数与 365 天窗口）时，中文口径行不加，文字与 haystack 相同
+    expect(text('metric:extra_max')).toBe(haystack(c.entries.find(e => e.id === 'metric:extra_max')!));
+    // 字段与实体条目不生成中文口径
+    expect(text('entity:order')).toBe(haystack(c.entries.find(e => e.id === 'entity:order')!));
+    expect(text('field:order.x_extra')).toBe(haystack(c.entries.find(e => e.id === 'field:order.x_extra')!));
   });
 });

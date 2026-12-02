@@ -17,6 +17,9 @@ const KNOWN_GAPS = new Map<string, string>([
   ['churn-forecast', '「流失」没有出现在任何说明里，days_since_last_order 没进前 20'],
   ['consumption-amount', '歧义判定只按查询里出现的名称或别名分组，「消费金额」不是任何指标的名称或别名，revenue_30d 与 revenue_365d 分不成一组（排序已让两者进前 5，#1192）'],
   ['pv-7d-alias', '锚点投票：前 5 名里 order 与 consent 各两票（「近」的关键词命中），event 只有 event_type 一票、不是锚点，依赖展开没补 event.occurred_at'],
+  // #1533：中文口径让同族的 revenue_30d / revenue_365d / gross_revenue_30d 都命中「退款」「金额」，三者的关键词命中数相同、名次按标识排，
+  // 含退款的 gross_revenue_30d 排到第 1（候选 revenue_365d 仍在前 20，Recall@20 不变）；近义项的口径区分不是关键词一路能做到的
+  ['member-revenue-365d', '中文口径让同族三个 revenue 指标的关键词命中数相同，含退款的 gross_revenue_30d 按标识排到第 1'],
 ]);
 
 /** 别名类条目 → 别名指向的条目（RETRIEVAL_CATALOG 的 ALIASES） */

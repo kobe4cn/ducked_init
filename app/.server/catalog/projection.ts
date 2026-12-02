@@ -15,6 +15,7 @@ import { insertTask } from '../tasks';
 import { type VectorFallback, vectorHits } from './embeddings';
 import { haystack, search, type Catalog, type CatalogEntry } from './index';
 import { tenantCatalog } from './load';
+import { zhGloss } from './projection-gloss';
 import { rank, type Ranked, type RankScope } from './rank';
 import { catalogChangesSince, stripStats, type CatalogVersionReason } from './versions';
 
@@ -55,9 +56,14 @@ export function visibleCatalog(c: Catalog, cls: ProjectionClass): Catalog {
 
 /** 从目录派生某一类别的投影行：先去掉统计再裁剪，每个条目一行，按 entryId 排序 */
 export function deriveProjection(c: Catalog, cls: ProjectionClass): ProjectionRow[] {
-  return visibleCatalog({ entries: stripStats(c) }, cls).entries
+  const entries = visibleCatalog({ entries: stripStats(c) }, cls).entries;
+  const byId = new Map(entries.map(e => [e.id, e]));
+  return entries
     .map(e => {
-      const text = haystack(e);
+      const base = haystack(e);
+      // 指标与标签再接一行中文口径（projection-gloss）：换完与原文一样时（没有可替换内容）不加
+      const gloss = zhGloss(e, byId);
+      const text = gloss && gloss !== ('system' in e ? e.system.text : '') ? `${base}\n${gloss.toLowerCase()}` : base;
       return {
         entryId: e.id, text, textHash: createHash('sha256').update(text).digest('hex'),
         aliases: 'knowledge' in e ? e.knowledge?.aliases ?? [] : [],
