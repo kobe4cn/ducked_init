@@ -8,7 +8,11 @@
 // 度量说法模式（#1192）：查询含 MEASURE_WORDS 里的词（金额、次数、人数……）时，外键字段（string、名字以 _id 结尾、不是本实体主键）不进关键词一路
 // （「消费金额」的「消费」会命中「消费者 ID」，把 customer_id 们推到前排），另加 measure 一路：已发布指标按它的度量字段（sum(amount) 的 amount）
 // 在关键词一路的命中数排，让「消费金额」找得到没写说明的 revenue_365d（已被标识、名称或别名命中的指标、度量字段名称被直接说出的、没说平均时的 avg 度量不进这一路，
-// 免得「近 30 天营收」「实付金额合计」这类已经点名的查询被它改了第 1 名）。不含度量词时这两处都不生效，排序与分数和原来逐项相同。纯函数，不读库；能力条目不特殊处理，由调用方过滤
+// 免得「近 30 天营收」「实付金额合计」这类已经点名的查询被它改了第 1 名）。不含度量词时这两处都不生效，排序与分数和原来逐项相同。
+// 口语扩展（#1537）：查询含「几单 / 多少单」时给关键词一路的检索词补「单数」，含「多久 / 多少天 / 几天」时补「天数」——都是口径文字里本来就有的词
+// （「单数」只出现在「订单数」、「天数」只在 days_since 的口径模板里），让「近一年下了几单」「过了多少天」这类口语问法命中计数、天数类指标。
+// 只在 rank() 的关键词一路与别名次级比较里生效：terms()、search() 回退路径与投影文字都不动；measureMode 仍只看查询原文，补词不会让查询进度量说法模式。
+// 纯函数，不读库；能力条目不特殊处理，由调用方过滤
 import { cmp } from '../../lib/compare';
 import { expand } from './expand';
 import { terms, type Catalog, type CatalogEntry, type MetricEntry } from './index';
@@ -22,6 +26,12 @@ export const LANE_WEIGHTS = { id: 4, alias: 3, name: 2, keyword: 1, vector: 1, m
 export const MEASURE_WORDS = ['金额', '营收', '收入', '销售额', '次数', '人数', '数量', '单数', '件数', '客单价'] as const;
 /** 说了平均：平均类度量（avg）才进度量说法一路 */
 export const AVERAGE_WORDS = ['平均', '均值', '人均', '客单价'] as const;
+/** 口语说法 → 补进关键词一路的词（#1537）：左列是口语问法，右列的词是口径文字里本来就有的，不按某道题的原话凑词。
+ *  「上次」不收（「上次下单的渠道」问的不是天数），「几次 / 多少人」这类量词也不收，等有题目暴露问题再说（见 #1537 的决定评论） */
+export const COLLOQUIAL_TERMS = [
+  [['几单', '多少单'], '单数'],
+  [['多久', '多少天', '几天'], '天数'],
+] as const;
 /** 每一路最多取的名次 */
 export const LANE_LIMIT = 30;
 export const SCOPE_BOOST = { explicit: 1, page: 0.5, conversation: 0.25, member: 0.1 } as const;
@@ -104,6 +114,12 @@ const measureFields = (m: MetricEntry) => {
 
 const intersects = (a: readonly string[], b: ReadonlySet<string>) => a.some(x => b.has(x.toLowerCase()));
 
+/** 关键词一路的检索词：terms() 的二元组加上口语说法补进的词（#1537，拿小写后的 q 匹配说法），去重 */
+const searchWords = (query: string, q: string) => {
+  const extra = COLLOQUIAL_TERMS.flatMap(([sayings, word]) => (sayings.some(s => q.includes(s)) ? [word] : []));
+  return [...new Set([...terms(query), ...extra])];
+};
+
 export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: RankScope = {}, limit = 20, vector: VectorHit[] = []): Ranked[] {
   const q = query.toLowerCase();
   const byId = new Map(c.entries.map(e => [e.id, e]));
@@ -112,7 +128,7 @@ export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: Ra
     return entry ? [{ row, entry }] : [];
   });
   const presentIds = new Set(present.map(p => p.row.entryId));
-  const words = terms(query);
+  const words = searchWords(query, q);
   const measureMode = MEASURE_WORDS.some(w => q.includes(w));
   const entityKeys = new Map(c.entries.flatMap(e => (e.kind === 'entity' ? [[e.entity, e.key] as const] : [])));
   const keywordHits = present.map(({ row: r, entry }) => {

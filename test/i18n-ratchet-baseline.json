@@ -19,7 +19,7 @@
     "app/.server/catalog/plan.ts": 35,
     "app/.server/catalog/projection-gloss.ts": 2,
     "app/.server/catalog/projection.ts": 1,
-    "app/.server/catalog/rank.ts": 2,
+    "app/.server/catalog/rank.ts": 4,
     "app/.server/catalog/tx.ts": 2,
     "app/.server/catalog/vector-store-pgvector.ts": 2,
     "app/.server/custom-entities.ts": 45,

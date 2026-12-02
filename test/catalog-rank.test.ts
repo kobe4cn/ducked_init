@@ -3,9 +3,11 @@
 // 查询里说了主题名、scope.subjects 或 scope.spaceIds 给了其中一个时它排第一，另一个仍在结果里。
 // 别名一路同分时按别名以外的文字里的关键词命中数排；别名出现被别的条目更长的名称命中覆盖时不算（#400）。
 // 度量说法（#1192）：查询含度量词时外键字段不进关键词一路，度量字段被命中的指标进 measure 一路；不含度量词时两样都不生效。
+// 口语扩展（#1537）：查询含「几单 / 多少单」时关键词一路补「单数」，含「多久 / 多少天 / 几天」时补「天数」，让口语问法命中计数、天数类的中文口径；
+// 查询里没有口语说法时不生效，命中的词都在 terms(query) 里。
 // 依赖展开（expand.ts）：带「近 7 天」时补锚点实体的时间字段，「每个城市」补锚点到 customer 的关系，都标 expand、排在直接命中之后；两种词都没有时与不截断的结果的前 limit 个相同
 import { describe, expect, it } from 'vitest';
-import { buildCatalog, type CatalogInput } from '../app/.server/catalog';
+import { buildCatalog, terms, type CatalogInput } from '../app/.server/catalog';
 import { deriveProjection } from '../app/.server/catalog/projection';
 import { LANE_WEIGHTS, MEASURE_WORDS, RRF_K, SCOPE_BOOST, rank } from '../app/.server/catalog/rank';
 
@@ -180,5 +182,36 @@ describe('检索排序 rank()', () => {
     expect(r.flatMap(x => x.reasons).filter(h => h.lane === 'measure')).toEqual([]);
     expect(lanesOf(r, 'field:order.customer_id')).toEqual(['keyword']);
     expect(r.map(x => x.entry.id)).not.toContain('metric:spend');
+  });
+
+  /** 口语扩展（#1537）的目录：count 的订单口径（带 365 天窗口，中文口径是「最近一年内的行，订单数」）、count 的事件口径（「行为事件数」，不含「单数」）、days_since 的天数口径 */
+  const colloq = buildCatalog({
+    definitions: [
+      { kind: 'metric' as const, key: 'order_count', version: 1, yaml: 'base: order\nmeasure: { agg: count }\nwindow: { field: created_at, days: 365 }\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'event_count', version: 1, yaml: 'base: event\nmeasure: { agg: count }\nwindow: { field: occurred_at, days: 365 }\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'order_idle_days', version: 1, yaml: 'base: order\nmeasure: { agg: days_since, field: created_at }\n', spaceId: SPACE_A },
+    ],
+  });
+  const colloqRows = deriveProjection(colloq, 'full');
+
+  it('口语扩展：「几单」补「单数」命中「订单数」，订单口径的 count 排第 1；「多久」补「天数」命中 days_since 的口径', () => {
+    const r = rank(colloqRows, colloq, '近一年下了几单', {}, 10_000);
+    expect(r[0]!.entry.id).toBe('metric:order_count');
+    expect(r[0]!.reasons).toContainEqual({ lane: 'keyword', matched: expect.arrayContaining(['单数']) });
+    // 事件口径是「行为事件数」，不含「单数」，排在订单口径之后
+    expect(r.findIndex(x => x.entry.id === 'metric:order_count')).toBeLessThan(r.findIndex(x => x.entry.id === 'metric:event_count'));
+
+    const idle = rank(colloqRows, colloq, '多久没下单', {}, 10_000).find(x => x.entry.id === 'metric:order_idle_days');
+    expect(idle?.reasons).toContainEqual({ lane: 'keyword', matched: expect.arrayContaining(['天数']) });
+  });
+
+  it('口语扩展：查询里没有口语说法时不生效，关键词一路命中的词都在 terms(query) 里', () => {
+    for (const q of ['各城市的营收', '下单时间是什么字段', '消费金额']) {
+      const ts = new Set(terms(q));
+      expect(ts.size, q).toBeGreaterThan(0);
+      for (const x of rank(colloqRows, colloq, q, {}, 10_000)) {
+        for (const h of x.reasons) if (h.lane === 'keyword') expect(h.matched.every(w => ts.has(w)), q).toBe(true);
+      }
+    }
   });
 });
