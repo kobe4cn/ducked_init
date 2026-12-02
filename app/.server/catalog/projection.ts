@@ -61,9 +61,9 @@ export function deriveProjection(c: Catalog, cls: ProjectionClass): ProjectionRo
   return entries
     .map(e => {
       const base = haystack(e);
-      // 指标与标签再接一行中文口径（projection-gloss）：换完与原文一样时（没有可替换内容）不加
+      // 指标与标签再接一行中文口径（projection-gloss）；没有可替换内容时 zhGloss 返回空串，不加
       const gloss = zhGloss(e, byId);
-      const text = gloss && gloss !== ('system' in e ? e.system.text : '') ? `${base}\n${gloss.toLowerCase()}` : base;
+      const text = gloss ? `${base}\n${gloss.toLowerCase()}` : base;
       return {
         entryId: e.id, text, textHash: createHash('sha256').update(text).digest('hex'),
         aliases: 'knowledge' in e ? e.knowledge?.aliases ?? [] : [],
