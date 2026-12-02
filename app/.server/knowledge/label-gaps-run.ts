@@ -18,8 +18,7 @@ import {
   LABEL_GAPS_SCHEMA, labelGapBatches, labelGapCandidates, labelGapMessages, labelGapsToProposals, type LabelGapDrop, type LabelGapOutput,
 } from './label-gaps';
 import { pendingByTarget } from './pending';
-import type { ProposalInput } from './proposals';
-import { proposeMany } from './proposals';
+import { proposeMany, type ProposalInput } from './proposals';
 import { dropPending } from './suggest';
 
 /** 可以展示给成员的错误：未配置模型服务 409，模型失败 422 */
@@ -73,7 +72,8 @@ export async function generateLabelGaps(actor: CurrentMember): Promise<LabelGaps
       dropped.push(...converted.dropped);
     }
 
-    // 候选筛的就是没有别名与说明的条目，dropKnown 只兜模型应答期间新写知识的竞态；dropPending 兜同竞态下待处理 / 已拒绝的重复
+    // 目录与 byTarget 都是调模型前的快照，候选已按它们筛过，这两步与 suggest-run 同序兜底；应答期间别人新写的知识或提案查不到，
+    // 内容相同的靠 proposeMany 的指纹，依据变了的靠 expectedBases 计 stale
     const { inputs: notKnown } = dropKnown(inputs, catalog.entries);
     const { kept: toPropose, skipped: pendingSkipped } = dropPending(notKnown, byTarget);
     const result = await getDb().transaction(async tx => {
