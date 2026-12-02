@@ -313,6 +313,17 @@ const ACTIONS = {
     label: '按主题生成知识提案失败',
     describe: (d: Detail) => `${subjectTarget(d)}，模型服务：${d.error}`,
   },
+  // 补全中文名称（#1538）：筛出无中文名且无知识的字段、指标、标签，按实体分批让模型起别名与写说明。targetType 是租户，
+  // detail 只有各类计数与批数，被丢条目再有 dropped（目标 ID 与原因枚举，最多 20 条），不记提示词、模型原文与提案内容。
+  // 也不进 CATALOG_ACTIONS（提案接受前不进目录）
+  'knowledge_proposal.label_gaps_generated': {
+    label: '补全中文名称生成提案',
+    describe: (d: Detail) => `新建 ${d.created} 条，已有 ${d.existing}、拒绝过 ${d.rejected}、不合法 ${d.invalid}、依据已变 ${d.stale}，分 ${d.batches} 批`,
+  },
+  'knowledge_proposal.label_gaps_failed': {
+    label: '补全中文名称生成提案失败',
+    describe: (d: Detail) => `模型服务：${d.error}`,
+  },
   // 应用标准模板包（ADR-0046 入口②，#521）：targetType 是租户，detail 只有包版本与各类计数（skipped 已汇总各类跳过），不记包内容；
   // 也不进 CATALOG_ACTIONS（提案接受前不进目录）
   'knowledge_proposal.pack_applied': {

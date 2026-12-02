@@ -2,7 +2,7 @@
 // 特殊之处（sources:write），以及给实体、已发布指标、已发布标签写的说明（definitions:draft，按目录条目标识 targetId 保存）。只追加、留历史，每次保存记审计（不记正文）
 // 并记一版目录，不走双人发布，保存后马上进语义目录；当前说明是同一 (实体, 字段, 映射) 或同一 targetId 最新的一行，空串表示已清空。实体字段的说明 mappingId 为空。
 // 说明去掉首尾空白后 1–2000 字，清空要显式提交空串；每次保存存下依据摘要 based_on（knowledge/basis.ts）。
-// 实体与字段必须是本租户的标准实体或已发布的自定义实体里登记的字段，映射字段的映射必须是本租户已发布、映射到了这个字段的。一律限定在操作者所属租户内
+// 实体与字段必须是本租户的标准实体或已发布的自定义实体里登记的字段（映射写入的扩展字段也算，敏感字段不算），映射字段的映射必须是本租户已发布、映射到了这个字段的。一律限定在操作者所属租户内
 import { and, asc, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { assertCan } from './access';
 import { recordAudit, type Tx } from './audit';
@@ -13,6 +13,7 @@ import { businessNotes, mappings } from './db/schema';
 import { publishedCustomEntities } from './custom-entities';
 import { assertTarget, basisOf, KnowledgeError, type Basis } from './knowledge/basis';
 import { publishedPlans } from './mappings';
+import { isSensitiveField, type PublishedPlan } from './pipeline/mapping-spec';
 import { UUID } from './tenants';
 import { noteKey } from '../lib/business-note-key';
 import { entityOf } from '../lib/canonical-model';
@@ -71,9 +72,17 @@ export async function saveBusinessNoteTx(tx: Tx, actor: CurrentMember, input: Bu
   const { entity, field, mappingId = null } = input;
   assertCan(actor, mappingId ? 'sources:write' : 'definitions:draft');
   const trimmed = normalizeNote(input.note);
-  const fields = entityOf(entity)?.fields ?? (await publishedCustomEntities(tx, tenantId)).get(entity)?.fields;
+  const custom = await publishedCustomEntities(tx, tenantId);
+  const fields = entityOf(entity)?.fields ?? custom.get(entity)?.fields;
   if (!fields) throw new BusinessNoteError(`没有实体 ${entity}`);
-  if (!fields.some(f => f.name === field)) throw new BusinessNoteError(`实体 ${entity} 没有字段 ${field}`);
+  if (!fields.some(f => f.name === field)) {
+    // 映射写入的扩展字段（标准模型没登记的，如 x_ 前缀）也允许挂说明，与知识提案的 assertTarget 同口径（knowledge/basis.ts）：
+    // 目录读说明（note(entity, field)）本来就支持它们，不接受这一侧会让扩展字段的 note 提议提出得来、接受不了；敏感字段仍然不行
+    const plans = await publishedPlans(tx, tenantId);
+    const written = (p: PublishedPlan) => p.entity === entity && p.columns.some(c => c.name === field);
+    if (!plans.some(written)) throw new BusinessNoteError(`实体 ${entity} 没有字段 ${field}`);
+    if (isSensitiveField({ entity, field }, e => custom.get(e)?.fields, plans)) throw new BusinessNoteError(`${entity}.${field} 是敏感字段，不能挂业务说明`);
+  }
   if (mappingId) {
     // 映射字段：本租户已发布（未停用）的映射最新发布版里写了这个字段；锁住映射行，与发布、停用互斥
     const [own] = UUID.test(mappingId)
