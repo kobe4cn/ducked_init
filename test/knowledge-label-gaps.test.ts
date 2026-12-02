@@ -32,7 +32,8 @@ const field = (entityName: string, name: string, opts: { knowledge?: Knowledge; 
   type: 'integer', lineage: opts.lineage ?? [], ...(opts.note ? { note: opts.note } : {}), ...(opts.knowledge ? { knowledge: opts.knowledge } : {}),
 });
 
-const metric = (key: string, base = 'order', opts: { knowledge?: Knowledge; dependencies?: DefinitionDependencies } = {}): MetricEntry => ({
+/** 目录里 MetricEntry.base 本来就是 entity:<name> 形式（buildCatalog 用 entityId 包过） */
+const metric = (key: string, base = 'entity:order', opts: { knowledge?: Knowledge; dependencies?: DefinitionDependencies } = {}): MetricEntry => ({
   kind: 'metric', id: `metric:${key}`, name: key, description: '', key, version: 3, spaceId: SPACE, base,
   measure: 'sum(amount)', dimensions: [], dependencies: opts.dependencies ?? NO_DEPS, system: { text: '口径文字', claims: [] },
   ...(opts.knowledge ? { knowledge: opts.knowledge } : {}),
@@ -54,8 +55,8 @@ describe('labelGapCandidates', () => {
       field('order', 'x_claim', { knowledge: { claims: [{ type: 'currency', value: 'CNY' }] } }), // 入选：只挂了口径声明
       metric('paid_revenue'),                                           // 入选：name 是 key，无汉字
       metric('实付营收'),                                                // 排除：key 含汉字
-      metric('gmv', 'order', { knowledge: { note: '含退款' } }),          // 排除：指标的知识里已有说明
-      metric('arpu', 'order', { knowledge: { aliases: ['客单价'] } }),     // 排除：已有别名
+      metric('gmv', 'entity:order', { knowledge: { note: '含退款' } }),          // 排除：指标的知识里已有说明
+      metric('arpu', 'entity:order', { knowledge: { aliases: ['客单价'] } }),     // 排除：已有别名
       tag('vip_tier', { metrics: [], entities: ['entity:customer'], fields: [] }), // 入选
       tag('会员等级', NO_DEPS),                                          // 排除：key 含汉字
       { kind: 'entity', id: 'entity:order', name: 'order', description: '', entity: 'order', custom: false, key: ['id'], fields: [], tables: [], unscoped: [], relations: [], mergeGroups: [], stats: null }, // 排除：不是三种 kind
@@ -69,12 +70,12 @@ describe('labelGapCandidates', () => {
 describe('labelGapBatches', () => {
   it('字段按所属实体、指标按 base、标签按第一个依赖实体归到同一批；没有依赖实体的标签另成一批；条目按 id、批按实体排序', () => {
     const batches = labelGapBatches([
-      metric('paid_revenue', 'order'),
+      metric('paid_revenue', 'entity:order'),
       field('customer', 'x_tier'),
       tag('vip_tier', { metrics: [], entities: ['entity:customer', 'entity:order'], fields: [] }),
       field('order', 'x_amount_fen'),
       tag('no_entity_tag', NO_DEPS),
-      metric('arpu', 'customer'),
+      metric('arpu', 'entity:customer'),
     ]);
     expect(batches.map(b => b.entity)).toEqual(['entity:customer', 'entity:order', null]);
     expect(batches[0]!.items.map(i => i.id)).toEqual(['field:customer.x_tier', 'metric:arpu', 'tag:vip_tier']);

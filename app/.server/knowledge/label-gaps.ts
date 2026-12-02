@@ -5,7 +5,7 @@
 // knowledge.note）的不选，只挂了口径声明（claim）的仍然入选；「已有待处理或被拒过的 alias / note 提议」这一层不在纯函数里，
 // 由调用方查库后剔掉（fingerprint 拦不住措辞不同的重复提议）。
 // 分批按实体：字段按所属实体、指标按 base、标签按第一个依赖实体，统一成 entity:<name> 后同实体的字段、指标、标签进同一批，
-// 没有依赖实体的标签另成一批；每批发一次请求，不再往下切。批里每个条目只给标识与统计：id、key 或字段名、所属实体、类型，
+// 没有依赖实体的标签（只依赖指标）另成一批；每批发一次请求，不再往下切。批里每个条目只给标识与统计：id、key 或字段名、所属实体、类型，
 // 字段另给 lineage[].sample 的 nullRate 与 top 取值（只给统计，不给样本行），指标给 measure 与 system.text、标签给 values
 // 与 system.text——数据源名、源表名与样本行不进提示词。
 // 输出受 LABEL_GAPS_SCHEMA 限制：三个键都 required 且允许 null（schemaForModel 剥掉条件关键字后模型侧仍看得见 required，
@@ -40,9 +40,10 @@ export function labelGapCandidates(entries: CatalogEntry[]): CatalogEntry[] {
   });
 }
 
-/** 一个条目所在的批：字段按所属实体、指标按 base（统一成 entity:<name>）、标签按第一个依赖实体；没有依赖实体的标签为 null */
+/** 一个条目所在的批：字段按所属实体、指标按 base（目录里本来就是 entity:<name> 形式，不再加前缀）、标签按第一个依赖实体
+ *  （只依赖指标的标签 entities 为空，落没有实体那一批）；没有依赖实体的标签为 null */
 const batchEntityOf = (e: FieldEntry | MetricEntry | TagEntry): string | null =>
-  e.kind === 'field' ? e.entity : e.kind === 'metric' ? `entity:${e.base}` : e.dependencies.entities[0] ?? null;
+  e.kind === 'field' ? e.entity : e.kind === 'metric' ? e.base : e.dependencies.entities[0] ?? null;
 
 /** 批里一个条目的输入：只带标识与统计，不带数据源名、源表名与样本行 */
 export interface LabelGapItem {
