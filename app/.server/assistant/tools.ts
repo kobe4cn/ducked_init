@@ -7,6 +7,8 @@
 // 目录总览分层（#854）：catalog_overview 只给第一层分组（groupOverview），catalog_expand 认 group: 分组标识（groupItems，组内条目同样带哈希并记进 retrieved），
 // 大目录不再截掉条目；查看者的目录里没有数据源条目，第一层不出 group:sources 汇总行、展开也回「没有这个条目」；
 // validate_plan 只认本轮检索到的条目与对话里最近一份计划引用过的条目（#1179，助手循环预先记进 retrieved），依赖变了的问题提示重新检索，校验结果渲染成文本、不带 rejected（不计修正次数）；它不对外开放（external: false），外部没有这个上下文。
+// 本轮展示过的条目（ToolCtx.shown，随 retrieved 一起记）在计划里哈希写错 / 漏写、version 漏写时由 validate_plan 用展示的值补齐再校验（#1510）——
+// 模型抄 64 位哈希容易抄错，本轮刚展示过的条目哈希只可能是抄错；展开实体时字段表外另附一节字段条目（field:<实体>.<名> 与哈希），模型不再自己拼标识编哈希。
 // validate_plan 发给模型的参数 Schema 是剥掉条件关键字的 PLAN_SCHEMA、说明附最小示例（PLAN_EXAMPLE），入参校验另用 inputCheck 只查 plan 是对象，结构错误仍由 validatePlan 逐条返回（#1178）。
 // 本轮校验过的计划经 ToolCtx 带走随对话保存；save_definition_draft 存草稿前对最新目录重新校验（本轮的优先，其次对话里最近一份），
 // 不是 valid 就不保存、说明原因（依赖变了 / 看不到所选条目时说计划已过期，否则写明计划状态，如 clarify 计划的 needs_clarification），不带 rejected；外部经 MCP 调用不带 ctx，没有计划，行为与不带计划时一致。
@@ -88,8 +90,10 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话
  * memberAmbiguity 是 validate_plan 第一次按 memberText 判出的歧义（#1484）：一轮只算一次的缓存（修正重试不再读库），
  * 与 ambiguity（最后一次 catalog_search 的结果）经 mergeAmbiguity 合并后才传给 validatePlan，原话判出的组不进 ambiguity
- * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043） */
-export interface ToolCtx { retrieved: Set<string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity }
+ * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043）
+ * shown 是本轮目录工具展示过的条目 id → 展示时的语义哈希（#1510）：模型抄 64 位哈希容易抄错，本轮刚展示过的条目哈希只可能是抄错，
+ * validate_plan 用它把计划里写错 / 漏写的 semanticHash（和漏写的 version）补成展示的值再校验；助手循环预载的上一份计划条目只进 retrieved，不进 shown */
+export interface ToolCtx { retrieved: Set<string>; shown?: Map<string, string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity }
 
 /** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
  * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
@@ -132,6 +136,14 @@ const LANE_NAMES: Record<HitReason['lane'], string> = { id: '标识', alias: '�
 /** 条目的 Markdown 加一行语义哈希：模型把哈希带进计划，validatePlan 用它发现条目内容变了（哈希在成员自己那份按角色裁剪的目录上算）。
  *  restricted 目录里被清掉的来源写「按你的角色不显示」：只改渲染，不往条目上加标记，哈希与投影都不变（#1188） */
 const withHash = (e: CatalogEntry, restricted: boolean) => `${toMarkdown(e, { restricted })}\nsemanticHash: ${semanticHash(e)}`;
+
+/** 记下本轮展示过的一个条目（#1510）：id 进 retrieved（validate_plan 只认这些），展示时的语义哈希进 shown——
+ *  计划里哈希写错 / 漏写的条目由 validate_plan 用它补齐。没有 ctx（外部经 MCP 调用）时什么都不记，行为与原来一致 */
+const remember = (ctx: ToolCtx | undefined, entry: CatalogEntry) => {
+  if (!ctx) return;
+  ctx.retrieved.add(entry.id);
+  (ctx.shown ??= new Map()).set(entry.id, semanticHash(entry));
+};
 
 /** 命中理由一行：「命中：别名「GMV」；关键词「营收」、「30天」」，补召回的是「依赖展开「entity:order 的时间字段」」 */
 const hitLine = (reasons: HitReason[]) =>
@@ -297,6 +309,31 @@ export function planCheckText(check: PlanCheck): string {
   return [`status: ${check.status}`, ...(issues ? [issues] : [])].join('\n');
 }
 
+/** 本轮展示过的条目（ctx.shown，#1510）在计划里 semanticHash 写错 / 漏写、指标 / 标签 / 模板漏写 version 时用展示的值补齐：
+ *  本轮刚展示过的条目，哈希只可能是抄错而不是条目变了；version 写错不覆盖，照旧报版本不一致。
+ *  只补 id 在 shown 里的——助手循环预载的上一份计划条目只进 retrieved（#1179），「依赖变了」检测照旧。
+ *  补在 validatePlan 之前：结构校验要求 semanticHash 非空，漏写的项要先补上才不会被先拦下；结构不是计划的输入原样返回，由 validatePlan 逐条报 */
+const withShownValues = (plan: unknown, ctx: ToolCtx | undefined, catalog: Catalog): unknown => {
+  const shown = ctx?.shown;
+  if (!shown?.size || typeof plan !== 'object' || plan === null) return plan;
+  const selected = (plan as { selected?: unknown }).selected;
+  if (!Array.isArray(selected)) return plan;
+  return {
+    ...(plan as object),
+    selected: selected.map((s): unknown => {
+      if (typeof s !== 'object' || s === null) return s;
+      const id = (s as { id?: unknown }).id;
+      if (typeof id !== 'string' || !shown.has(id)) return s;
+      const fixed: Record<string, unknown> = { ...s, semanticHash: shown.get(id)! };
+      if ((s as { version?: unknown }).version === undefined) {
+        const e = expand(catalog, id);
+        if (e && (e.kind === 'metric' || e.kind === 'tag' || e.kind === 'template')) fixed.version = e.version;
+      }
+      return fixed;
+    }),
+  };
+};
+
 export const TOOLS: AssistantTool[] = [
   {
     name: 'catalog_overview',
@@ -320,17 +357,30 @@ export const TOOLS: AssistantTool[] = [
     run: async (actor, { id }, ctx) => {
       const c = await catalogFor(actor);
       const key = id as string;
-      // 分组（第一层 group: 标识）走第二层：组内条目每行带语义哈希，同样记进本轮检索到的候选集合
+      // 分组（第一层 group: 标识）走第二层：组内条目每行带语义哈希，同样记进本轮检索到的候选集合（groupItems 只给 id，取条目再记）
       if (key.startsWith('group:')) {
         const group = groupItems(c, key, semanticHash);
         if (!group) return '没有这个条目';
-        for (const entryId of group.entries) ctx?.retrieved.add(entryId);
+        for (const entryId of group.entries) {
+          const e = expand(c, entryId);
+          if (e) remember(ctx, e);
+        }
         return toMarkdown(group);
       }
       const entry = expand(c, key);
       if (!entry) return '没有这个条目';
-      ctx?.retrieved.add(entry.id);
-      return withHash(entry, visibilityClass(actor.role) === 'restricted');
+      remember(ctx, entry);
+      let text = withHash(entry, visibilityClass(actor.role) === 'restricted');
+      // 展开实体时字段表只有字段名，没有 field: 标识也没有哈希——模型从表里自己拼标识并编哈希，会被 validate_plan 拦下（#1510）。
+      // 补一节字段条目：每个可见字段带 field:<实体>.<名> 与按角色裁剪的语义哈希（可见性以 c 为准，取不到字段条目的不出现），并同样记进本轮候选集合
+      if (entry.kind === 'entity') {
+        const fields = entry.fields
+          .map(f => expand(c, `field:${entry.entity}.${f.name}`))
+          .filter((fe): fe is CatalogEntry => fe !== null);
+        for (const fe of fields) remember(ctx, fe);
+        if (fields.length) text += `\n\n字段条目（计划里引用字段用这些标识与哈希）：\n${fields.map(fe => `- ${fe.id} · semanticHash: ${semanticHash(fe)}`).join('\n')}`;
+      }
+      return text;
     },
   },
   {
@@ -357,8 +407,8 @@ export const TOOLS: AssistantTool[] = [
       const visibility = visibilityClass(actor.role);
       const { ranked, fallback, vectorFallback } = await rankedSearch(actor.tenant.id, visibility, c, q,
         { spaceIds, memberSpaceId: actor.space.id }, limit as number | undefined, { hybrid: tenant?.hybridSearch ?? false });
-      // 排到的条目都算本轮检索到（含投影不可用回退的那部分），每个都带语义哈希
-      for (const r of ranked) ctx?.retrieved.add(r.entry.id);
+      // 排到的条目都算本轮检索到（含投影不可用回退的那部分），每个都带语义哈希并记下展示时的值（shown，#1510）
+      for (const r of ranked) remember(ctx, r.entry);
       // 回退时得分全为 0，照样判定（一律按差异追问）
       const { ambiguous, groups, defaults } = judgeAmbiguity(ranked, c, q);
       // 歧义候选留在轮上下文里（⑥-3）：随本轮答复返回并加密存进对话，供前端点选、/assistant 的 choice 入参核对；同一轮再搜且不歧义时清空，只认最后一次。
@@ -394,7 +444,9 @@ export const TOOLS: AssistantTool[] = [
       // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）。
       // 带上成员本轮原话（#1476）：判「点了名的口径」用原话，派生的 unknown 不追问
       const ambiguity = mergeAmbiguity((await memberAmbiguityFor(actor, ctx)) ?? NO_AMBIGUITY, ctx?.ambiguity ?? NO_AMBIGUITY);
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText });
+      // 本轮展示过的条目先补齐（#1510，见 withShownValues）再校验：ctx.plan 带走的是补齐后的计划（check.plan 原样解析回）
+      const catalog = await catalogFor(actor);
+      const check = validatePlan(withShownValues(plan, ctx, catalog), { catalog, retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；
       // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验。
