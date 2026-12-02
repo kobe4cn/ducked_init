@@ -5,9 +5,11 @@
 // 主题组的「生成建议」（ADR-0046 入口③，#513）同步按主题生成一批提案：成功 302 回集中页带计数，查看者由 suggestForSubject 内部抛 403。
 // 页头的「应用标准模板包」（ADR-0046 入口②，#521）把标准包按租户用到的实体展开成提案：成功同样 302 回集中页带计数，查看者由 applyStandardPackFor 抛 403。
 // 页头的「粘贴导入」（ADR-0046 入口③，#527）进 /knowledge/import 粘贴文档原文：成功 302 回集中页带《标题》与计数，入口只对有起草权限的成员显示
+// 页头的「补全中文名称」（#1539）给管理员（model_provider:manage）把全租户没有中文名的条目批量生成提案：没配模型服务时按钮禁用并写明原因
+// （直接提交 409），成功 302 回集中页带 labelsFilled / labelsSkipped 计数，非管理员由 generateLabelGaps 抛 403
 import type { Route } from './+types/knowledge';
 import { data, Form, Link, redirect, useNavigation } from 'react-router';
-import { AlertTriangle, CheckCircle2, CircleHelp, Inbox, PackageCheck, Sparkles } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleHelp, Inbox, Languages, PackageCheck, Sparkles } from 'lucide-react';
 import { can, requirePermission } from '~/.server/access';
 import { catalogFor } from '~/.server/assistant/tools';
 import { expand } from '~/.server/catalog';
@@ -16,10 +18,12 @@ import { errorTextFor, formatServer } from '~/.server/i18n';
 import { applyStandardPackFor } from '~/.server/knowledge/apply-pack';
 import { KnowledgeError } from '~/.server/knowledge/basis';
 import { isHubEntry, knowledgeHub, type HubEntry, type HubItem } from '~/.server/knowledge/hub';
+import { generateLabelGaps, LabelGapsError, type LabelGapsResult } from '~/.server/knowledge/label-gaps-run';
 import { handleKnowledgeIntent, isKnowledgeIntent, knowledgePanel, type KnowledgePanel as Panel } from '~/.server/knowledge/panel';
 import { suggestForSubject, SuggestError, type SuggestResult } from '~/.server/knowledge/suggest-run';
 import { listSubjects } from '~/.server/knowledge/subjects';
 import { getLocale } from '~/.server/locale';
+import { resolveProvider } from '~/.server/llm';
 import { navFor } from '~/.server/nav';
 import { AppShell } from '~/components/app-shell';
 import { KnowledgePanel } from '~/components/knowledge-panel';
@@ -82,11 +86,25 @@ export async function loader({ request }: Route.LoaderArgs) {
     skipped: Number(search.get('skipped')) || 0,
     split: search.get('split') === '1',
   };
-  return { email: member.email, nav: navFor(member), hub, selected, subjectIds, canSuggest: can(member.role, 'definitions:draft'), suggested, packApplied, imported };
+  // 刚补全完中文名称 302 回来（?labelsFilled=）带出的计数；参数名单独起，不与 ?pack=、?suggested=、?imported= 共用的 created / skipped 串
+  const filledCount = search.get('labelsFilled');
+  const labelsFilled = filledCount === null ? null : {
+    created: Number(filledCount) || 0,
+    skipped: Number(search.get('labelsSkipped')) || 0,
+  };
+  // 页头的「补全中文名称」（#1539）只给管理员：模型服务只查管理员有没有配（非管理员看不到按钮，不必为此查库）
+  const canFillLabels = can(member.role, 'model_provider:manage');
+  const modelConfigured = canFillLabels && !!(await resolveProvider(member.tenant.id));
+  return {
+    email: member.email, nav: navFor(member), hub, selected, subjectIds,
+    canSuggest: can(member.role, 'definitions:draft'), suggested, packApplied, imported,
+    canFillLabels, modelConfigured, labelsFilled,
+  };
 }
 
 /** 面板提交（alias.* / claim.* / note.* / subject.* / proposal.*）交给 handleKnowledgeIntent，权限由它按 definitions:draft 判断；出错带 targetId 返回，成功回到原 URL。
- *  intent=suggest 按主题生成一批提案、intent=apply-pack 应用标准模板包：成功都 302 回集中页带计数，可展示的错误（未配置模型、模型失败、没有这个主题）显示在页顶 */
+ *  intent=suggest 按主题生成一批提案、intent=apply-pack 应用标准模板包、intent=fill-labels 补全全租户的中文名称：成功都 302 回集中页带计数，
+ *  可展示的错误（未配置模型、模型失败、没有这个主题）显示在页顶 */
 export async function action({ request }: Route.ActionArgs) {
   const form = await request.formData();
   const intent = String(form.get('intent') ?? '');
@@ -123,6 +141,25 @@ export async function action({ request }: Route.ActionArgs) {
     if (item) params.set('item', item);
     throw redirect(`/knowledge?${params.toString()}`);
   }
+  if (intent === 'fill-labels') {
+    // 不能叫 proposal.fill-labels：会被 isKnowledgeIntent 交给面板。403 由 generateLabelGaps 里的 assertCan 抛出，这里不接
+    const member = await requirePermission(request, 'definitions:read');
+    let outcome: LabelGapsResult;
+    try {
+      outcome = await generateLabelGaps(member);
+    } catch (e) {
+      if (e instanceof LabelGapsError) return data({ error: await errorTextFor(request, e), targetId: '' }, { status: e.status });
+      throw e;
+    }
+    // LabelGapsResult 没有 skipped 字段：跳过口径同 suggest 分支（已有指纹命中、已拒绝、不合法、依据已变之和）
+    const params = new URLSearchParams({
+      labelsFilled: String(outcome.created),
+      labelsSkipped: String(outcome.existing + outcome.rejected + outcome.invalid + outcome.stale),
+    });
+    const item = new URL(request.url).searchParams.get('item');
+    if (item) params.set('item', item);
+    throw redirect(`/knowledge?${params.toString()}`);
+  }
   if (!isKnowledgeIntent(intent)) return data({ error: formatServer(await getLocale(request), msg('未知操作')), targetId: '' }, { status: 400 });
   const result = await handleKnowledgeIntent(await requirePermission(request, 'definitions:read'), form);
   if ('error' in result) return data({ error: result.error, targetId: String(form.get('targetId') ?? '') }, { status: result.status });
@@ -151,17 +188,19 @@ function Item({ item, active }: { item: HubItem; active: boolean }) {
 }
 
 export default function Knowledge({ loaderData, actionData }: Route.ComponentProps) {
-  const { email, nav, hub, selected, subjectIds, canSuggest, suggested, packApplied, imported } = loaderData;
+  const { email, nav, hub, selected, subjectIds, canSuggest, canFillLabels, modelConfigured, suggested, packApplied, imported, labelsFilled } = loaderData;
   const t = useT();
   // 生成建议同步调模型：生成期间禁用所有「生成建议」防止再起一次调用，只有被点的那组显示「生成中…」；
   // 应用标准模板包同理禁用。两个都是写提案的操作，互相也禁用（busy，#951）：不能同时生成；
+  // 补全中文名称要等若干次模型请求，同样进 busy 防连点；
   // 面板里的提交（alias.add、proposal.accept 等）不影响这些按钮
   const navigation = useNavigation();
   const pendingSubject = navigation.state === 'submitting' && navigation.formData?.get('intent') === 'suggest'
     ? String(navigation.formData.get('subjectId'))
     : null;
   const pendingPack = navigation.state === 'submitting' && navigation.formData?.get('intent') === 'apply-pack';
-  const busy = pendingSubject !== null || pendingPack;
+  const pendingLabels = navigation.state === 'submitting' && navigation.formData?.get('intent') === 'fill-labels';
+  const busy = pendingSubject !== null || pendingPack || pendingLabels;
   const list = hub.groups.length === 0 ? (
     <section className="rounded-2xl border bg-white p-6 text-slate-500 shadow-sm">
       <p className="inline-flex items-center gap-2"><CheckCircle2 className="size-4 text-emerald-600" />{t('没有待确认的提案或缺失项。')}</p>
@@ -200,15 +239,30 @@ export default function Knowledge({ loaderData, actionData }: Route.ComponentPro
     <AppShell email={email} nav={nav}>
       <PageHeader
         title={t('业务知识')} description={t('按分析主题列出待确认的知识提案与缺失的口径声明，点开条目在本页处理')}
-        actions={canSuggest && (
-          <div className="flex gap-2">
-            <Button asChild variant="outline"><Link to="/knowledge/import">{t('粘贴导入')}</Link></Button>
-            <Form method="post">
-              <input type="hidden" name="intent" value="apply-pack" />
-              <Button type="submit" disabled={busy}>
-                <PackageCheck />{pendingPack ? t('应用中…') : t('应用标准模板包')}
-              </Button>
-            </Form>
+        actions={(canSuggest || canFillLabels) && (
+          <div className="flex items-center gap-2">
+            {canSuggest && (
+              <>
+                <Button asChild variant="outline"><Link to="/knowledge/import">{t('粘贴导入')}</Link></Button>
+                <Form method="post">
+                  <input type="hidden" name="intent" value="apply-pack" />
+                  <Button type="submit" disabled={busy}>
+                    <PackageCheck />{pendingPack ? t('应用中…') : t('应用标准模板包')}
+                  </Button>
+                </Form>
+              </>
+            )}
+            {canFillLabels && (
+              <Form method="post">
+                <input type="hidden" name="intent" value="fill-labels" />
+                <Button type="submit" variant="outline" disabled={busy || !modelConfigured}>
+                  <Languages />{pendingLabels ? t('补全中…') : t('补全中文名称')}
+                </Button>
+              </Form>
+            )}
+            {canFillLabels && !modelConfigured && (
+              <span className="text-muted-foreground text-sm">{t('未配置模型服务，请先到「模型服务」页配置')}</span>
+            )}
           </div>
         )}
       />
@@ -216,6 +270,12 @@ export default function Knowledge({ loaderData, actionData }: Route.ComponentPro
         <Alert role="status" className="mb-4">
           <CheckCircle2 className="text-emerald-600" />
           <AlertTitle>{t('已应用标准模板包：新建 {created, plural, other {# 条提案}}，跳过 {skipped} 条', { created: packApplied.created, skipped: packApplied.skipped })}</AlertTitle>
+        </Alert>
+      )}
+      {labelsFilled && !actionData?.error && (
+        <Alert role="status" className="mb-4">
+          <CheckCircle2 className="text-emerald-600" />
+          <AlertTitle>{t('已补全中文名称：新建 {created, plural, other {# 条提案}}，跳过 {skipped} 条', { created: labelsFilled.created, skipped: labelsFilled.skipped })}</AlertTitle>
         </Alert>
       )}
       {suggested && !actionData?.error && (

@@ -1,6 +1,7 @@
-// test/knowledge-route-render.test.ts —— 集中页路由组件的服务端渲染（#951，纯函数，不连库）：写提案的两个入口互斥——
-// navigation.state 是 submitting 时（无论提交的是哪个）主题组的「生成建议」与页头的「应用标准模板包」都带 disabled，
-// 没被点的那组文字不变（只有被点的那组显示「生成中…」/「应用中…」）；idle 时都可点。条目补齐的空主题组显示「没有待处理的条目」。
+// test/knowledge-route-render.test.ts —— 集中页路由组件的服务端渲染（#951，纯函数，不连库）：写提案的入口互斥——
+// navigation.state 是 submitting 时（无论提交的是哪个）主题组的「生成建议」、页头的「应用标准模板包」与「补全中文名称」（#1539）
+// 都带 disabled，没被点的那组文字不变（只有被点的那个显示「生成中…」/「应用中…」/「补全中…」）；idle 时都可点。
+// 「补全中文名称」只给管理员（canFillLabels）：没配模型服务（modelConfigured 为假）时禁用并在旁边写明原因；条目补齐的空主题组显示「没有待处理的条目」。
 // useNavigation 等 data router 的 hooks 在静态渲染里没有上下文，这里 vi.mock 掉 react-router 的相关导出（Form/Link 渲染成原生元素）
 import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -45,15 +46,18 @@ const loaderData = {
   selected: null,
   subjectIds: { 营收: 's-1', 会员价值: 's-2' },
   canSuggest: true,
+  canFillLabels: false,
+  modelConfigured: false,
   suggested: null,
   packApplied: null,
   imported: null,
+  labelsFilled: null,
 } as Route.ComponentProps['loaderData'];
 
-const render = (navigation: NavState) => {
+const render = (navigation: NavState, overrides: Partial<Route.ComponentProps['loaderData']> = {}) => {
   router.navigation = navigation;
   // 路由组件的 props 还有框架注入的 matches 等，这里只给渲染用到的两个
-  return renderToStaticMarkup(createElement(Knowledge, { loaderData, actionData: undefined } as unknown as Route.ComponentProps));
+  return renderToStaticMarkup(createElement(Knowledge, { loaderData: { ...loaderData, ...overrides }, actionData: undefined } as unknown as Route.ComponentProps));
 };
 
 /** 表单里 name=<intent>、subjectId=<id>（没有时任意）的那个提交按钮在 html 里的位置（找不到为 -1）；按位置取，开始标签都一样 */
@@ -107,5 +111,34 @@ describe('集中页：生成期间两个写提案入口都禁用', () => {
     expect(disabled(html, 'suggest', 's-2')).toBe(true);
     expect(disabled(html, 'apply-pack')).toBe(true);
     expect(buttonHtml(html, submitButtonAt(html, 'apply-pack'))).toContain('应用中…');
+  });
+
+  it('管理员页头的「补全中文名称」配好模型时 idle 可点、提交任一写提案操作期间禁用；提交它期间显示「补全中…」、其他按钮同样禁用', () => {
+    const admin = { canFillLabels: true, modelConfigured: true };
+    let html = render({ state: 'idle', formData: null }, admin);
+    expect(disabled(html, 'fill-labels')).toBe(false);
+    expect(buttonHtml(html, submitButtonAt(html, 'fill-labels'))).toContain('补全中文名称');
+    expect(html).not.toContain('未配置模型服务，请先到「模型服务」页配置');
+
+    html = render({ state: 'submitting', formData: formOf('suggest', 's-1') }, admin);
+    expect(disabled(html, 'fill-labels')).toBe(true);
+
+    html = render({ state: 'submitting', formData: formOf('fill-labels') }, admin);
+    expect(disabled(html, 'fill-labels')).toBe(true);
+    expect(disabled(html, 'suggest', 's-1')).toBe(true);
+    expect(disabled(html, 'apply-pack')).toBe(true);
+    expect(buttonHtml(html, submitButtonAt(html, 'fill-labels'))).toContain('补全中…');
+    expect(buttonHtml(html, submitButtonAt(html, 'apply-pack'))).toContain('应用标准模板包');
+  });
+
+  it('没配模型服务时「补全中文名称」按钮禁用、旁边写明原因；补全完（labelsFilled）页顶提示新建与跳过；非管理员页头没有这个按钮', () => {
+    const html = render({ state: 'idle', formData: null }, { canFillLabels: true, modelConfigured: false });
+    expect(disabled(html, 'fill-labels')).toBe(true);
+    expect(buttonHtml(html, submitButtonAt(html, 'fill-labels'))).toContain('补全中文名称');
+    expect(html).toContain('未配置模型服务，请先到「模型服务」页配置');
+
+    const done = render({ state: 'idle', formData: null }, { canFillLabels: true, modelConfigured: true, labelsFilled: { created: 2, skipped: 1 } });
+    expect(done).toContain('已补全中文名称：新建 2 条提案，跳过 1 条');
+    expect(render({ state: 'idle', formData: null })).not.toContain('fill-labels');
   });
 });
