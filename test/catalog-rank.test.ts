@@ -7,6 +7,8 @@
 // 查询里没有口语说法时不生效，命中的词都在 terms(query) 里。
 // 窗口对齐（#1540）：查询里的窗口说法（queryWindowDays：近一年 / 最近 365 天 / 过去三个月……）与指标 window.days 不一致时，
 // 在关键词一路的同分比较、度量说法一路关键词命中数之后的第二级里排后；查询没有窗口说法、条目没有 window 时排序与原来相同。
+// 命中词稀有度（#1550）：关键词一路命中词数相同的条目先按命中词的稀有度排（目录投影行里含该词的行数，压成 log2 的数量级：
+// 行数差在一倍内算同分、数量级差才换序），再按窗口对齐、标识——只在一行的「男女」要排到几十行都有的「消费」这类泛词前面。
 // 依赖展开（expand.ts）：带「近 7 天」时补锚点实体的时间字段，「每个城市」补锚点到 customer 的关系，都标 expand、排在直接命中之后；两种词都没有时与不截断的结果的前 limit 个相同
 import { describe, expect, it } from 'vitest';
 import { buildCatalog, terms, type CatalogInput } from '../app/.server/catalog';
@@ -113,10 +115,11 @@ describe('检索排序 rank()', () => {
     });
     const r = rank(deriveProjection(tie, 'full'), tie, '门店营收');
     expect(r.map(x => x.entry.id).slice(0, 3)).toEqual(['metric:zzz', 'metric:mmm', 'metric:aaa']);
-    // 关键词：zzz 命中 门店 / 店营 / 营收，mmm 命中 门店 / 营收，aaa 只命中 营收（与只命中「门店」的 order.channel 同分，按标识排第 4；
+    // 关键词：zzz 命中 门店 / 店营 / 营收，mmm 命中 门店 / 营收，aaa 只命中 营收——「营收」只在这三个指标的行里（3 行），
+    // 比只命中「门店」的 order.channel（门店在多个字段的说明里）稀有，#1550 同分按稀有度排，aaa 在该路排到 order.channel 前面（第 3 名）；
     // 「营收」是度量词，外键 order.store_id 不进关键词一路，#1192）
     expect(r[0]!.score).toBeCloseTo(rrf(LANE_WEIGHTS.alias, 1) + rrf(LANE_WEIGHTS.keyword, 1), 12);
-    expect(r[2]!.score).toBeCloseTo(rrf(LANE_WEIGHTS.alias, 3) + rrf(LANE_WEIGHTS.keyword, 4), 12);
+    expect(r[2]!.score).toBeCloseTo(rrf(LANE_WEIGHTS.alias, 3) + rrf(LANE_WEIGHTS.keyword, 3), 12);
   });
 
   it('别名一路的次级比较不算别名本身带来的关键词：只靠别名带上「营收」的条目不多占一票', () => {
@@ -169,10 +172,11 @@ describe('检索排序 rank()', () => {
     expect(MEASURE_WORDS).toContain('金额');
     const r = rank(spendRows, spendCatalog, '消费金额', {}, 10_000);
     expect(r[0]!.entry.id).toBe('metric:spend');
-    // #1533 起 spend 的中文口径（实付金额 求和）也让关键词一路直接命中「金额」：只有 1 个二元组、按标识排在该路第 22 名
+    // #1533 起 spend 的中文口径（实付金额 求和）也让关键词一路直接命中「金额」：只有 1 个二元组，#1550 同分先按稀有度排——
+    // 命中「金额」的行（金额字段与口径）比命中「消费」的行（消费者到处都是）少，spend 在该路第 9 名（改稀有度前按标识是第 22 名）
     // （measure 一路只有一个已发布指标，字段 order.amount 不是已发布指标，spend 在该路是第 1 名）
     expect(r[0]!.reasons).toEqual([{ lane: 'keyword', matched: ['金额'] }, { lane: 'measure', matched: ['field:order.amount'] }]);
-    expect(r[0]!.score).toBeCloseTo(rrf(LANE_WEIGHTS.keyword, 22) + rrf(LANE_WEIGHTS.measure, 1), 12);
+    expect(r[0]!.score).toBeCloseTo(rrf(LANE_WEIGHTS.keyword, 9) + rrf(LANE_WEIGHTS.measure, 1), 12);
     // customer_id 的「消费者 ID」只靠「消费」命中：外键不进关键词一路
     for (const id of ['field:order.customer_id', 'field:coupon.customer_id', 'field:consent.customer_id']) expect(lanesOf(r, id), id).not.toContain('keyword');
     expect(lanesOf(r, 'field:order.amount')).toContain('keyword');
@@ -253,5 +257,48 @@ describe('检索排序 rank()', () => {
     expect(kwHits(r, 'metric:gross_amount_30d')).toBe(kwHits(r, 'metric:revenue_365d'));
     // 没有窗口说法时 windowFit 全是 1，同分比较退回按标识排，与改前相同
     expect(r.findIndex(x => x.entry.id === 'metric:gross_amount_30d')).toBeLessThan(r.findIndex(x => x.entry.id === 'metric:revenue_365d'));
+  });
+
+  it('命中词稀有度（#1550）：命中词数相同时按词的稀有度排——只在一行出现的「男女」（性别字段）排在几十行都有的「消费」前面', () => {
+    // 空定义目录：customer.gender 的说明自带「男女」（#1547 起枚举取值配中文名进检索文本），投影行里只此一行有它；
+    // 「消费」出现在能力、实体与「消费者 ID」字段的三十四行里。「消费」不在 MEASURE_WORDS（度量一路不生效），都只走关键词一路
+    const cat = buildCatalog({ definitions: [] });
+    const r = rank(deriveProjection(cat, 'full'), cat, '男女消费', {}, 10_000);
+    expect(r[0]!.entry.id).toBe('field:customer.gender');
+    expect(r[0]!.reasons).toContainEqual({ lane: 'keyword', matched: ['男女'] });
+    // 都只命中一个词、关键词一路同分：改前同分按标识排，capability:metric-dsl 这类标识靠前的「消费」条目会排第 1，
+    // gender 停在泛词后面进不了前 20（#1547 收窄到本票的缺口）；现在「男女」稀有（log2=0）排在「消费」（log2=5）前面
+    expect(r[1]!.entry.id).toBe('capability:metric-dsl');
+    expect(r[1]!.reasons).toContainEqual({ lane: 'keyword', matched: ['消费'] });
+  });
+
+  it('命中词稀有度：行数差在一倍以内算同分（log2 压成数量级），退回按标识排——「甲乙」2 行不比「丙丁」3 行更稀有', () => {
+    const cat = buildCatalog({ definitions: [
+      { kind: 'metric' as const, key: 'aaa', version: 1, yaml: 'base: order\nmeasure: { agg: count }\ndescription: 丙丁口径说明\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'mmm', version: 1, yaml: 'base: order\nmeasure: { agg: count }\ndescription: 丙丁别的行\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'nnn', version: 1, yaml: 'base: order\nmeasure: { agg: count }\ndescription: 丙丁再一行\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'zzz', version: 1, yaml: 'base: order\nmeasure: { agg: count }\ndescription: 甲乙口径的对照\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'zzz2', version: 1, yaml: 'base: order\nmeasure: { agg: count }\ndescription: 甲乙另一处\n', spaceId: SPACE_A },
+    ] });
+    // 五个条目各只命中一个词、同分；「甲乙」在 2 行、「丙丁」在 3 行，log2 取整后都是 1（差一倍内算同分）→ 按标识排。
+    // 若按原始行数和比，命中更少见的「甲乙」的 zzz / zzz2 会排到 aaa 前面——「下单」16 行与「的订」11 行这类
+    // 二元组粒度的噪声就是这样翻排序的（真实目录上「各下单渠道的订单数」的 order.created_at 曾被挤出前 20）
+    const r = rank(deriveProjection(cat, 'full'), cat, '甲乙丙丁', {}, 10_000);
+    expect(r.map(x => x.entry.id)).toEqual(['metric:aaa', 'metric:mmm', 'metric:nnn', 'metric:zzz', 'metric:zzz2']);
+  });
+
+  it('命中词稀有度同档时窗口对齐（#1540）接管：命中词集相同的两个扫码指标，窗口说法与 window.days 对得上的排第 1', () => {
+    const cat = buildCatalog({ definitions: [
+      { kind: 'metric' as const, key: 'aaa_scan', version: 1, yaml: 'base: event\nmeasure: { agg: count }\nwindow: { field: occurred_at, days: 90 }\ndescription: 近三十天的扫码次数，九十天的对照\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'zzz_scan', version: 1, yaml: 'base: event\nmeasure: { agg: count }\nwindow: { field: occurred_at, days: 30 }\ndescription: 近三十天的扫码次数\n', spaceId: SPACE_A },
+    ] });
+    const r = rank(deriveProjection(cat, 'full'), cat, '近三十天的扫码次数', {}, 10, []);
+    const kwOf = (id: string) => r.find(x => x.entry.id === id)?.reasons.find(h => h.lane === 'keyword')?.matched;
+    // 两个指标命中的词集一模一样 → 各词行数之和相同、稀有度同档，同分比较的第二级（窗口对齐）决定：
+    // 「近三十天」对上 30 天窗口的 zzz_scan 排第 1，九十天窗口的 aaa_scan 标识靠前（丢掉窗口对齐这一级它就会赢）仍排第 2。
+    // 真实目录上「近 30 天扫码次数」靠的也是这一级——原始行数和的版本里 46 行 vs 48 行的稀有度噪声会把 30 天的指标挤到第 6
+    expect(kwOf('metric:zzz_scan')).toEqual(kwOf('metric:aaa_scan'));
+    expect(r[0]!.entry.id).toBe('metric:zzz_scan');
+    expect(r[1]!.entry.id).toBe('metric:aaa_scan');
   });
 });
