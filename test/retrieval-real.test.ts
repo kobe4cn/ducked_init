@@ -3,8 +3,8 @@
 import { describe, expect, it } from 'vitest';
 import { REAL_CATALOG, REAL_GOLDEN, recallAtK, runCase } from '../scripts/eval-retrieval/real-golden';
 
-/** 仅关键词的下限：2026-12-02 实测 48% / 64%（#1533 指标与标签加中文口径后），向下取两位小数 */
-const FLOOR = { at5: 0.47, at20: 0.64 };
+/** 仅关键词的下限：2026-12-02 实测 23/42 = 54.76% / 29/42 = 69.05%（#1537 口语问法补「单数 / 天数」后），向下取两位小数 */
+const FLOOR = { at5: 0.54, at20: 0.69 };
 
 describe('真实目录检索黄金集', () => {
   it('42 题，金标条目都在目录快照里', () => {
@@ -18,5 +18,11 @@ describe('真实目录检索黄金集', () => {
     const rs = REAL_GOLDEN.map(c => runCase(c));
     expect(recallAtK(rs, 5)).toBeGreaterThanOrEqual(FLOOR.at5);
     expect(recallAtK(rs, 20)).toBeGreaterThanOrEqual(FLOOR.at20);
+  });
+
+  it('口语问法（#1537）：「过了多少天」「下了几单」两题的金标在仅关键词一路排进前 5', () => {
+    const cases = REAL_GOLDEN.filter(c => ['会员距离上次下单过了多少天', '近一年下了几单'].includes(c.q));
+    expect(cases).toHaveLength(2);
+    for (const c of cases) expect(runCase(c).worst, c.q).toBeLessThanOrEqual(5);
   });
 });
