@@ -21,7 +21,7 @@ import { cmp } from '../app/lib/compare';
 import { embedBatchSize } from '../app/.server/catalog/embeddings';
 import { PLAN_MODES, type PlanMode } from '../app/.server/catalog/plan';
 import { callEmbeddings, LlmError, platformEmbeddingProvider, platformProvider } from '../app/.server/llm';
-import { baselinePath, compareBaseline, gitCommit, readBaseline, toBaseline, writeBaseline } from './eval-requirements/baseline';
+import { applyRecheck, baselinePath, compareBaseline, gitCommit, readBaseline, RECHECK_MAX_CASES, toBaseline, type Baseline, writeBaseline } from './eval-requirements/baseline';
 import { GOLDEN, GOLDEN_ALL, HOLDOUT } from './eval-requirements/golden';
 import { GROUP_KEYS, groupByMode, groupByType, retrievalRows, VIEWS, type GroupKey, type GroupStats, type RetrievalRow, type RetrievalVectors } from './eval-requirements/retrieval';
 import { runCase, runPlanCase, summarize, type CaseResult, type FailStage, type Summary } from './eval-requirements/score';
@@ -59,6 +59,8 @@ function modeTable(title: string, groups: Record<PlanMode, GroupStats>) {
 // 端点与 Key 仍走平台默认三项。带 --write-baseline 时按模型把结果写进 eval-requirements/baseline/<模型名>.json（#1453，真实基线由
 // #1445 跑、基线文件只能由专门更新基线的 PR 修改），带 --compare-baseline 时跑完和基线比：有退步（knownFailing 的题除外）、
 // 某个模型没有基线文件或评测被跳过（缺模型配置）都以非 0 退出；两个参数不能同时给。
+// #1509 起比完先复核再判：退步题不超过 3 道时对这次跑到的每题再跑一轮（3 次），合计 6 次有效运行过 ≥4 次移出退步、
+// 有效不足 6 次判未判定；多余追问改成按比率与基线比（只看人写题与调优集、基线里有这一组才比），不再比绝对次数。
 // --holdout（#1507，#1458 拆分 3）只跑真实题的留出集：默认题集是人写题 + 真实题·调优，留出集不进门槛（不能和 --compare-baseline 同用），
 // --holdout --write-baseline 只更新基线里的留出组。动态 import：不带 --conversation 时本文件的行为完全不变
 const ARGS = process.argv.slice(2);
@@ -117,14 +119,39 @@ if (ARGS.includes('--conversation')) {
         failed = true;
         continue;
       }
-      const r = compareBaseline(base, toBaseline(s));
+      const current = toBaseline(s);
+      const r = compareBaseline(base, current);
       const problems: string[] = [];
+      // 复核（#1509）：退步题不超过 3 道时，对这次跑到了的退步题逐模型再跑一轮（每题 3 次），合计 6 次有效运行过 ≥4 次算通过、
+      // 移出退步；有效不足 6 次沿 #1508 判未判定。超过 3 道不复核——真退步太多，复核只会多花模型费用；这次根本没跑到的题无从再跑
+      const tooMany = r.regressions.length > RECHECK_MAX_CASES;
+      const ids = tooMany ? [] : r.regressions.filter(id => current.cases[id]);
+      let merged: ReturnType<typeof applyRecheck> = { ...r, rechecks: [] };
+      if (ids.length) {
+        let recheck: Baseline | null = null;
+        try {
+          const sums = await runConversationEval(s.model, ids.join(','));
+          if (sums) recheck = toBaseline(sums[0]);
+        } catch {
+          // 抛错按没有复核到处理（这些题记未判定，提示重跑），错误详情留在评测日志里
+          recheck = null;
+          console.log(`${s.model}：复核一轮没有跑成，退步题按未判定处理`);
+        }
+        merged = applyRecheck(r, current, recheck);
+        // 每道复核过的题各一行，放在总结行之前；行首仍带「<模型>：」，门槛的 grep 带得出
+        for (const c of merged.rechecks) {
+          if (c.verdict === 'undetermined') console.log(`${s.model}：复核 ${c.id}：有效 ${c.runs} 次，未判定`);
+          else console.log(`${s.model}：复核 ${c.id}：${c.runs} 次过 ${c.passes} 次，${c.verdict === 'pass' ? '通过' : '仍退步'}`);
+        }
+      }
       // 未判定（#1508）放在第一项：这是评测基础设施的问题，先重跑再看有没有真的退步
-      if (r.undetermined.length) problems.push(`评测基础设施失败、请重跑（未判定 ${r.undetermined.join('、')}）`);
-      if (r.regressions.length) problems.push(`退步 ${r.regressions.join('、')}`);
-      if (r.overClarifyDelta > 0) problems.push(`多余追问比基线多 ${r.overClarifyDelta} 次`);
-      console.log(`${s.model}：${problems.length ? problems.join('，') : '与基线持平'}（多余追问 ${r.overClarifyDelta >= 0 ? '+' : ''}${r.overClarifyDelta}）`);
-      if (!r.ok) failed = true;
+      if (merged.undetermined.length) problems.push(`评测基础设施失败、请重跑（未判定 ${merged.undetermined.join('、')}）`);
+      if (merged.regressions.length) problems.push(`退步 ${merged.regressions.join('、')}${tooMany ? '，退步题超过 3 道，未复核' : ''}`);
+      // 多余追问率只用第一轮全量运行算（复核运行不计入），比基线高才算不通过
+      if (r.overClarify.worse) problems.push('多余追问率比基线高');
+      const oc = r.overClarify;
+      console.log(`${s.model}：${problems.length ? problems.join('，') : '与基线持平'}（多余追问率 ${oc.base.count}/${oc.base.runs} → ${oc.current.count}/${oc.current.runs}）`);
+      if (!merged.ok) failed = true;
     }
     process.exit(failed ? 1 : 0);
   }
