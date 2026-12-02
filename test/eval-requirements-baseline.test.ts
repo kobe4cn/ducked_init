@@ -1,10 +1,13 @@
-// test/eval-requirements-baseline.test.ts —— 对话评测基线的纯函数（#1453，决议 #1429 第 5、6 条，#1436 的 knownFailing）：
-// toBaseline 把一个模型的汇总写成基线（runs 取 runs 数组长度、passed 是 3 次里过 2 次、knownFailing 从上一份基线原样保留），
-// compareBaseline 判退步与多余追问的增加（knownFailing 的题不参与，基线没有的新题不算退步）。
+// test/eval-requirements-baseline.test.ts —— 对话评测基线的纯函数（#1453，决议 #1429 第 5、6 条，#1436 的 knownFailing，#1507 分组）：
+// toBaseline 把一个模型的汇总写成基线（runs 取 runs 数组长度、passed 是 3 次里过 2 次、knownFailing 从上一份基线原样保留，
+// #1507 起逐题带 group、按组写 groups，默认写基线保留上一份的留出组，holdoutOnly 反过来只重写留出组），
+// compareBaseline 判退步与多余追问的增加（knownFailing 的题不参与，基线没有的新题不算退步；#1507 起跳过留出题、
+// 多余追问的增量按组算只看人写题与调优集，旧格式基线把顶层 counts 当 human 组）。
 // 只 import baseline.ts，不放进 eval-requirements-conversation.test.ts：那个文件顶层 beforeAll 要建评测租户，纯函数用例不想白等
 import { describe, expect, it } from 'vitest';
 import type { CaseSignals, ConversationRun, ModelSummary } from '../scripts/eval-requirements/conversation';
 import { compareBaseline, toBaseline, type Baseline } from '../scripts/eval-requirements/baseline';
+import type { CaseGroup } from '../scripts/eval-requirements/real-cases';
 import { planPromptVersion } from '../app/.server/assistant/tools';
 
 /** 手写一条判定记录（cases[].runs 的元素）：默认是复用成功的一次 */
@@ -25,15 +28,26 @@ const bl = (cases: Record<string, boolean>, overClarify = 0, knownFailing: strin
   knownFailing,
 });
 
-/** 手写一个模型的汇总：cases 是「题 id: 过了几次」（每题照 runsPerCase 条判定记录，次数即长度） */
-const summary = (cases: Record<string, number>, overClarify = 0, runsPerCase = 3): ModelSummary => ({
-  model: 'm',
-  cases: Object.entries(cases).map(([id, passes]) => ({
-    id, passes, pass3: passes === runsPerCase,
+/** 手写一个模型的汇总：cases 是「题 id: 过了几次」（每题照 runsPerCase 条判定记录，次数即长度）。groupOf 给部分题标组
+ *  （没标的当 human），groupOver 是各组的多余追问合计；顶层 counts 用 overClarify（#1507 起只算 human + tune，各写各的、不互相推） */
+const summary = (
+  cases: Record<string, number>,
+  overClarify = 0,
+  runsPerCase = 3,
+  groupOf: Record<string, CaseGroup> = {},
+  groupOver: Partial<Record<CaseGroup, number>> = {},
+): ModelSummary => {
+  const cs = Object.entries(cases).map(([id, passes]) => ({
+    id, group: groupOf[id] ?? 'human', passes, pass3: passes === runsPerCase,
     runs: Array.from({ length: runsPerCase }, (_, i) => run({ id: `r${i}` })),
-  })),
-  counts: zeroCounts(overClarify),
-});
+  }));
+  const groups: ModelSummary['groups'] = {};
+  for (const g of ['human', 'tune', 'holdout'] as const) {
+    const gc = cs.filter(c => c.group === g);
+    if (gc.length) groups[g] = { total: gc.length, passed: gc.filter(c => c.passes >= 2).length, counts: zeroCounts(groupOver[g] ?? 0) };
+  }
+  return { model: 'm', cases: cs, groups, counts: zeroCounts(overClarify) };
+};
 
 describe('compareBaseline（#1453 验收标准 3）', () => {
   it('有题退步（基线过了、这次没过或没跑到）记进 regressions，ok 为假', () => {
@@ -56,6 +70,24 @@ describe('compareBaseline（#1453 验收标准 3）', () => {
     expect(compareBaseline(bl({ a: true, b: true }, 0, ['a']), bl({ a: false, b: false }))).toMatchObject({ ok: false, regressions: ['b'] });
   });
 
+  it('留出集的题退步、留出组多余追问变多都不判门槛失败（#1507 验收标准 2）', () => {
+    const base = toBaseline(summary({ a: 3, h1: 3 }, 1, 3, { h1: 'holdout' }, { human: 1, holdout: 1 }));
+    const current = toBaseline(summary({ a: 3, h1: 0 }, 1, 3, { h1: 'holdout' }, { human: 1, holdout: 4 }));
+    expect(compareBaseline(base, current)).toMatchObject({ ok: true, regressions: [], overClarifyDelta: 0 });
+    // 只有一方标了 holdout 同样跳过：基线里是普通题、这次按留出跑的，不参与比较
+    const movedOut = toBaseline(summary({ h1: 0 }, 0, 3, { h1: 'holdout' }, { holdout: 2 }));
+    expect(compareBaseline(bl({ h1: true }), movedOut)).toMatchObject({ ok: true, regressions: [] });
+  });
+
+  it('旧格式基线（没有 group / groups）对上新格式当前结果：增量只算 human 组，新加的调优题不判失败（#1507）', () => {
+    const old = bl({ a: true }, 2);
+    const even = toBaseline(summary({ a: 3, t1: 3 }, 5, 3, { t1: 'tune' }, { human: 2, tune: 3 }));
+    expect(compareBaseline(old, even)).toMatchObject({ ok: true, regressions: [], overClarifyDelta: 0 });
+    // human 组本身变多才算：tune 再多也不记，human 从 2 到 4 记 +2
+    const worse = toBaseline(summary({ a: 3, t1: 3 }, 5, 3, { t1: 'tune' }, { human: 4, tune: 3 }));
+    expect(compareBaseline(old, worse)).toMatchObject({ ok: false, overClarifyDelta: 2 });
+  });
+
   it('全部持平（基线没有、这次新增的题不参与比较）ok 为真、regressions 为空', () => {
     const same = compareBaseline(bl({ a: true, b: false }), bl({ a: true, b: false, c: true }));
     expect(same).toMatchObject({ ok: true, regressions: [], overClarifyDelta: 0 });
@@ -65,12 +97,12 @@ describe('compareBaseline（#1453 验收标准 3）', () => {
 describe('toBaseline（#1453 验收标准 1）', () => {
   it('runs 取 runs 数组长度，passed 是 3 次里过 2 次（passes ≥ 2），四项计数原样带过来', () => {
     const b = toBaseline(summary({ a: 2, b: 1, c: 3 }, 4));
-    expect(b.cases.a).toEqual({ passes: 2, runs: 3, pass3: false, passed: true });
-    expect(b.cases.b).toEqual({ passes: 1, runs: 3, pass3: false, passed: false });
-    expect(b.cases.c).toEqual({ passes: 3, runs: 3, pass3: true, passed: true });
+    expect(b.cases.a).toEqual({ passes: 2, runs: 3, pass3: false, passed: true, group: 'human' });
+    expect(b.cases.b).toEqual({ passes: 1, runs: 3, pass3: false, passed: false, group: 'human' });
+    expect(b.cases.c).toEqual({ passes: 3, runs: 3, pass3: true, passed: true, group: 'human' });
     expect(b.counts).toEqual(zeroCounts(4));
     // 每题只跑 1 次时 runs 也取数组长度
-    expect(toBaseline(summary({ a: 0 }, 0, 1)).cases.a).toEqual({ passes: 0, runs: 1, pass3: false, passed: false });
+    expect(toBaseline(summary({ a: 0 }, 0, 1)).cases.a).toEqual({ passes: 0, runs: 1, pass3: false, passed: false, group: 'human' });
   });
 
   it('knownFailing 从上一份基线原样保留，没有上一份时为空；版本号、提交与写出时间都带上', () => {
@@ -83,5 +115,30 @@ describe('toBaseline（#1453 验收标准 1）', () => {
     expect(b.planPromptVersion).toBe(planPromptVersion);
     expect(b.commit === null || /^[0-9a-f]+$/.test(b.commit)).toBe(true);
     expect(Number.isNaN(Date.parse(b.writtenAt))).toBe(false);
+  });
+
+  it('默认写基线（human + tune）保留上一份的留出组：留出的逐题结果与 groups.holdout 原样带过来（#1507 验收标准 2）', () => {
+    const prev = toBaseline(summary({ a: 3, h1: 1 }, 2, 3, { h1: 'holdout' }, { human: 2, holdout: 3 }));
+    const b = toBaseline(summary({ a: 3, t1: 3 }, 4, 3, { t1: 'tune' }, { human: 4, tune: 0 }), prev);
+    expect(b.cases.h1).toEqual(prev.cases.h1);
+    expect(b.cases.h1?.group).toBe('holdout');
+    expect(b.groups?.holdout).toEqual(prev.groups?.holdout);
+    expect(b.groups?.human).toEqual({ total: 1, passed: 1, counts: zeroCounts(4) });
+    expect(b.groups?.tune).toEqual({ total: 1, passed: 1, counts: zeroCounts(0) });
+    expect(b.cases.t1?.group).toBe('tune');
+    expect(b.counts).toEqual(zeroCounts(4));
+  });
+
+  it('holdoutOnly 只重写留出组：人写题 / 调优的逐题结果、组汇总与顶层 counts 从上一份基线原样保留（#1507）', () => {
+    const prev = toBaseline(summary({ a: 3, t1: 2, h1: 1 }, 2, 3, { t1: 'tune', h1: 'holdout' }, { human: 2, tune: 0, holdout: 3 }));
+    const b = toBaseline(summary({ h2: 3 }, 7, 3, { h2: 'holdout' }, { holdout: 7 }), prev, { holdoutOnly: true });
+    expect(Object.keys(b.cases).sort()).toEqual(['a', 'h2', 't1']);
+    expect(b.cases.h1).toBeUndefined();
+    expect(b.cases.h2).toMatchObject({ group: 'holdout', passed: true });
+    expect(b.cases.a).toEqual(prev.cases.a);
+    expect(b.groups?.human).toEqual(prev.groups?.human);
+    expect(b.groups?.tune).toEqual(prev.groups?.tune);
+    expect(b.groups?.holdout).toEqual({ total: 1, passed: 1, counts: zeroCounts(7) });
+    expect(b.counts).toEqual(prev.counts);
   });
 });

@@ -2,7 +2,8 @@
 // eval-requirements，按黄金集的固定目录灌定义、别名与业务说明（不导入 fmcg 种子），发问之前排空投影刷新任务
 // （没跑完时检索得分全 0，judgeAmbiguity 会一律判成追问），再用真实的 assistantTurn 对每道题跑一轮、按本轮 validate_plan 给出的 status 判定过没过。
 // 三个入口都可重复执行：setupEvalTenant / seedGoldenCatalog 先查再灌、只补缺的；runConversationCase 模型服务没配置时记 failed 不抛错。
-// 题面与期望在 conversation-cases.ts（#1452 起正好 14 道），驱动在 runConversationEval（scripts/eval-requirements.ts 的 --conversation 进来）。
+// 题面与期望在 conversation-cases.ts（#1452 起正好 14 道）与 real-cases.ts（#1507 起从对话采来的真实题，调优 / 留出），
+// 驱动在 runConversationEval（scripts/eval-requirements.ts 的 --conversation 进来）。
 // 环境开关在 conversation-env.ts（必须是本文件的第一个 import：source-fixtures 在模块顶层就读连接串）
 import './conversation-env';
 import pg from 'pg';
@@ -29,7 +30,7 @@ import { createTenant, tenantIdBySlug } from '../../app/.server/tenants';
 import { memberOf } from '../../test/pipeline/fixtures';
 import { publishedIdentitySources } from '../../test/pipeline/identity-fixtures';
 import type { ConversationCase } from './conversation-cases';
-import { CONVERSATION_CASES } from './conversation-cases';
+import { pickConversationCases, type CaseGroup } from './real-cases';
 import { CATALOG_INPUT, CONTEXT } from './golden';
 import { ALIASES, EXTRA_DEFINITIONS } from './retrieval-catalog';
 
@@ -359,16 +360,23 @@ export const failureLines = (runs: ConversationRun[], c: ConversationCase): stri
     `第 ${i + 1} 次不过：issues ${r.issues.join('、') || '—'}，selected ${r.selected.join('、') || '—'}，退回 ${r.retryReason ? RETRY_LABEL[r.retryReason] : '无'}`,
   ]);
 
-/** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用） */
+/** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用）。
+ *  #1507 起逐题带 group、另有按组的汇总（每组的题数、过了的题数与四项计数）；顶层 counts 只算人写题 + 调优集，留出集不进门槛 */
 export interface ModelSummary {
   model: string;
-  cases: { id: string; passes: number; pass3: boolean; runs: ConversationRun[] }[];
+  cases: { id: string; group: CaseGroup; passes: number; pass3: boolean; runs: ConversationRun[] }[];
+  groups: Partial<Record<CaseGroup, { total: number; passed: number; counts: CaseSignals }>>;
   counts: CaseSignals;
 }
 
-/** --conversation 的驱动：建租户灌目录 → 每个模型每道题跑 RUNS_PER_MODEL 次 → 按模型打印「过了 x / N」与 pass^3、四项计数，
- *  结果文件按模型分组（out/ 已在 .gitignore），返回按模型汇总（跳过时返回 null，#1452 验收标准 2）。结束时关掉连接池 */
-export async function runConversationEval(modelsArg = '', casesArg = ''): Promise<ModelSummary[] | null> {
+/** 三组在输出里的叫法（#1507）：人写题、真实题·调优、真实题·留出 */
+const GROUP_LABEL: Record<CaseGroup, string> = { human: '人写题', tune: '真实题·调优', holdout: '真实题·留出' };
+const CASE_GROUPS: readonly CaseGroup[] = ['human', 'tune', 'holdout'];
+
+/** --conversation 的驱动：建租户灌目录 → 每个模型每道题跑 RUNS_PER_MODEL 次 → 按模型打印「过了 x / N」与 pass^3、按组的四项计数，
+ *  结果文件按模型分组（out/ 已在 .gitignore），返回按模型汇总（跳过时返回 null，#1452 验收标准 2）。holdout 是 --holdout：
+ *  只跑留出集（#1507，选题见 pickConversationCases）。结束时关掉连接池 */
+export async function runConversationEval(modelsArg = '', casesArg = '', holdout = false): Promise<ModelSummary[] | null> {
   const startedAt = new Date();
   const started = Date.now();
   try {
@@ -382,18 +390,16 @@ export async function runConversationEval(modelsArg = '', casesArg = ''): Promis
       console.log(`\n对话评测：跳过（${configured ? '没有可用模型名' : '缺少环境变量 LLM_BASE_URL、LLM_MODEL、LLM_API_KEY'}），评测租户已就绪`);
       return null;
     }
-    // --cases=a,b 只跑这几题（控制模型费用：验证单个修复时只跑受影响的题；不能和基线参数同用，见 eval-requirements.ts）
-    const wanted = casesArg.split(',').map(c => c.trim()).filter(Boolean);
-    const unknown = wanted.filter(id => !CONVERSATION_CASES.some(c => c.id === id));
-    if (unknown.length) throw new Error(`没有这些对话题：${unknown.join('、')}`);
-    const picked = wanted.length ? CONVERSATION_CASES.filter(c => wanted.includes(c.id)) : CONVERSATION_CASES;
-    console.log(`\n对话评测：模型 ${models.join('、')}，${picked.length} 题 × 每模型 ${RUNS_PER_MODEL} 次`);
+    // 选题（#1507）：默认 = 人写题 + 真实题·调优，holdout（--holdout）只跑留出集；--cases=a,b 只跑这几题（控制模型费用：
+    // 验证单个修复时只跑受影响的题；不能和基线参数同用，见 eval-requirements.ts），id 在人写题 + 调优题里找，未知 id 抛错
+    const picked = pickConversationCases({ holdout, ids: casesArg.split(',').map(c => c.trim()).filter(Boolean) });
+    console.log(`\n对话评测：模型 ${models.join('、')}，${picked.length} 题 × 每模型 ${RUNS_PER_MODEL} 次${holdout ? '（只跑留出集）' : ''}`);
     const summaries: ModelSummary[] = [];
     for (const model of models) {
       // assistant 用途走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
       process.env.LLM_REASONING_MODEL = model;
       const byCase = new Map<string, ConversationRun[]>();
-      for (const c of picked) {
+      for (const { c } of picked) {
         const runs: ConversationRun[] = [];
         for (let i = 1; i <= RUNS_PER_MODEL; i++) {
           const r = await runConversationCase(c, analyst);
@@ -402,17 +408,33 @@ export async function runConversationEval(modelsArg = '', casesArg = ''): Promis
         }
         byCase.set(c.id, runs);
       }
-      const cases = picked.map(c => {
+      const cases = picked.map(({ c, group }) => {
         const runs = byCase.get(c.id) ?? [];
         const passes = countPassed(runs, c);
         const pass3 = runs.length > 0 && passes === runs.length;
         console.log(`[${model}] ${c.id}（期望 ${c.mode}/${c.status}）：过了 ${passes} / ${runs.length}${pass3 ? '，pass^3' : ''}`);
         for (const line of failureLines(runs, c)) console.log(`[${model}] ${c.id} ${line}`);
-        return { id: c.id, passes, pass3, runs };
+        return { id: c.id, group, passes, pass3, runs };
       });
-      const counts = sumSignals(picked.map(c => countSignals(byCase.get(c.id) ?? [], c)));
-      console.log(`[${model}] 四项计数：多余追问 ${counts.overClarify}，漏追问 ${counts.underClarify}，没出计划卡 ${counts.noPlan}，退回 ${counts.retried}`);
-      summaries.push({ model, cases, counts });
+      // 按组汇总（#1507 验收标准 2）：每组的题数、过了的题数（passes ≥ 2）与四项计数；顶层 counts 只算人写题 + 调优（留出集不进门槛）
+      const expected = new Map(picked.map(({ c }) => [c.id, c]));
+      const groups: ModelSummary['groups'] = {};
+      for (const g of CASE_GROUPS) {
+        const gc = cases.filter(c => c.group === g);
+        if (!gc.length) continue;
+        groups[g] = {
+          total: gc.length,
+          passed: gc.filter(c => c.passes >= 2).length,
+          counts: sumSignals(gc.map(c => countSignals(byCase.get(c.id) ?? [], expected.get(c.id)!))),
+        };
+      }
+      const counts = sumSignals([groups.human?.counts, groups.tune?.counts].filter((x): x is CaseSignals => x !== undefined));
+      for (const g of CASE_GROUPS) {
+        const grp = groups[g];
+        if (!grp) continue;
+        console.log(`[${model}] ${GROUP_LABEL[g]}：过了 ${grp.passed} / ${grp.total}，多余追问 ${grp.counts.overClarify}，漏追问 ${grp.counts.underClarify}，没出计划卡 ${grp.counts.noPlan}，退回 ${grp.counts.retried}`);
+      }
+      summaries.push({ model, cases, groups, counts });
     }
     const outDir = join(import.meta.dirname, 'out');
     mkdirSync(outDir, { recursive: true });
