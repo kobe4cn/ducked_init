@@ -32,7 +32,7 @@ export function zhGloss(e: CatalogEntry, byId: Map<string, CatalogEntry>): strin
   } else {
     // 标签口径里只有指标键：换成被引用指标的名称；名称等于键或找不到时不换（名称相同时换完与原文一样，不加这一行）
     const names = new Map(e.dependencies.metrics.map(k => [k.slice('metric:'.length), byId.get(k)?.name]));
-    text = text.replace(/[A-Za-z_][A-Za-z0-9_]*/g, m => names.get(m) && names.get(m) !== m ? names.get(m)! : m);
+    text = text.replace(/[A-Za-z_][A-Za-z0-9_]*/g, m => names.get(m) || m);
   }
   return text !== original ? text : '';
 }
