@@ -293,22 +293,20 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
       issues: issueCodes(turn.planIssues ?? []),
       retryReason: turn.retryReason ?? null,
     };
-    if (!turn.plan) {
-      // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：记 infraError 交给驱动重跑，不算模型判错
-      if (turn.modelError?.transient) {
-        return { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [], infraError: turn.modelError.message };
-      }
-      return { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] };
-    }
-    return {
-      ...base,
-      mode: turn.plan.mode,
-      status: turn.planStatus ?? null,
-      unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
-      excluded: (turn.plan.excluded ?? []).map(x => x.id),
-      selected: turn.plan.selected.map(s => s.id),
-      aggregated: aggregatedOf(turn.plan.steps),
-    };
+    const judged: ConversationRun = !turn.plan
+      ? { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] }
+      : {
+          ...base,
+          mode: turn.plan.mode,
+          status: turn.planStatus ?? null,
+          unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
+          excluded: (turn.plan.excluded ?? []).map(x => x.id),
+          selected: turn.plan.selected.map(s => s.id),
+          aggregated: aggregatedOf(turn.plan.steps),
+        };
+    // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：不管本轮有没有拿到计划，都记 infraError 交给驱动重跑，
+    // 不按半截计划判过或不过（计划校出问题、模型还没来得及修就 500，不能记成模型不过 / 多余追问 / 漏追问）
+    return turn.modelError?.transient ? { ...judged, infraError: turn.modelError.message } : judged;
   } catch (e) {
     if (e instanceof AssistantError) {
       // 422 的 cause 是 transient 的 LlmError 时同样是瞬时错误（#1508）：记 infraError；非 transient 的（如 400 不支持工具调用）照旧记 failed

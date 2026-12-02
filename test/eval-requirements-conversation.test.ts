@@ -150,6 +150,17 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     const mid = await runConversationCase(GMV, tenant.analyst);
     expect(mid.infraError).toBeTruthy();
     expect(mid.failed).toBeUndefined();
+    // 已拿到计划（validate_plan 校成 valid）后才 500：仍是瞬时错误，记 infraError，不按半截计划判过或不过
+    const gmvPlan = reusePlan(await metricEntry('metric:gross_revenue_30d'));
+    fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: 'GMV' } });
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan: gmvPlan } });
+      return new Response('boom', { status: 500 });
+    });
+    const planned = await runConversationCase(GMV, tenant.analyst);
+    expect(planned).toMatchObject({ validated: true, status: 'valid' });
+    expect(planned.infraError).toBeTruthy();
+    expect(planned.failed).toBeUndefined();
     // 非瞬时（400 不支持工具调用）是模型 / 配置失败，规则不变
     fakeLlm(setLlmFetch, () => new Response('tools not supported', { status: 400 }));
     const bad = await runConversationCase(GMV, tenant.analyst);
