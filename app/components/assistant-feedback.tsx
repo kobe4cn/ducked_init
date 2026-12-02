@@ -17,14 +17,19 @@ export interface Feedback { reason: string; note?: string; at: string }
 type FeedbackResult = { ok?: true; feedback?: Feedback; error?: string };
 
 const JSON_POST = { method: 'post', action: '/assistant', encType: 'application/json' } as const;
-/** 四个原因（显示顺序），与 .server 里的 FEEDBACK_REASONS 一致（客户端组件不从 .server 值导入，自己持有一份） */
-const REASONS = ['needless_clarify', 'no_plan', 'wrong_definition', 'other'] as const;
+/** 原因代码 → 文案键（t() 的键是中文原文，ADR-0060），键的顺序即表单里的显示顺序；未知代码回落「其他」。
+ *  与 .server 里的 FEEDBACK_REASONS 保持一致（客户端组件不从 .server 值导入，自己持有一份） */
+const REASON_LABELS: Record<string, string> = {
+  needless_clarify: '不该追问',
+  no_plan: '没出计划',
+  wrong_definition: '口径不对',
+  other: '其他',
+};
 /** 备注的上限：与服务端 FEEDBACK_NOTE_MAX 一致（截断在服务端再做一次） */
 const NOTE_MAX = 200;
 
-/** 原因代码 → 界面文字（t() 的键是中文原文，ADR-0060） */
-const reasonLabel = (t: T, reason: string): string =>
-  reason === 'needless_clarify' ? t('不该追问') : reason === 'no_plan' ? t('没出计划') : reason === 'wrong_definition' ? t('口径不对') : t('其他');
+/** 原因代码的显示文案（未知代码回落「其他」，与服务端写入时校验过的取值一致） */
+const reasonLabel = (t: T, reason: string): string => t(REASON_LABELS[reason] ?? '其他');
 
 export function AssistantFeedback({ conversationId, index, feedback, readOnly }: {
   conversationId: string; index: number; feedback?: Feedback; readOnly?: boolean;
@@ -72,7 +77,7 @@ export function AssistantFeedback({ conversationId, index, feedback, readOnly }:
         <>
           <fieldset data-feedback-form className="flex flex-col gap-1">
             <legend className="text-slate-500">{t('哪里不对？')}</legend>
-            {REASONS.map(r => (
+            {Object.keys(REASON_LABELS).map(r => (
               <label key={r} className="flex items-center gap-1.5">
                 <input type="radio" name={`feedback-reason-${index}`} checked={reason === r} onChange={() => setReason(r)} />
                 <span>{reasonLabel(t, r)}</span>
