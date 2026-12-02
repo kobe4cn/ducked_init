@@ -243,6 +243,8 @@ describe('检索排序 rank()', () => {
     expect(queryWindowDays('过去三个月')).toBe(90);
     expect(queryWindowDays('近7日')).toBe(7);
     expect(queryWindowDays('近半年')).toBe(180);
+    expect(queryWindowDays('近两年')).toBe(730);
+    expect(queryWindowDays('近2年')).toBe(730);
     expect(queryWindowDays('扣除退款的消费金额')).toBeUndefined();
     const r = rank(winRows, winCatalog, '扣除退款的消费金额', {}, 10_000);
     expect(kwHits(r, 'metric:gross_amount_30d')).toBe(kwHits(r, 'metric:revenue_365d'));
