@@ -113,7 +113,7 @@ export interface FieldLineageItem {
 }
 
 export interface FieldEntry extends Base {
-  kind: 'field'; entity: string; field: string; type: FieldType; enum?: string[]; lineage: FieldLineageItem[];
+  kind: 'field'; entity: string; field: string; type: FieldType; enum?: string[]; enumLabels?: Record<string, string>; lineage: FieldLineageItem[];
   /** 实体字段的业务说明（本租户的口径）；没有或已清空时没有 */
   note?: string;
   /** 业务知识；没有时没有 */
@@ -305,11 +305,14 @@ export function buildCatalog(input: CatalogInput): Catalog {
   const entities = [
     ...CANONICAL_ENTITIES.map(e => ({
       name: e.name, label: e.label, description: e.description, custom: false, key: [...e.key],
-      declared: e.fields.map(f => ({ name: f.name, label: f.label, type: f.type, description: f.description, enum: f.enum && [...f.enum] })),
+      declared: e.fields.map(f => ({
+        name: f.name, label: f.label, type: f.type, description: f.description, enum: f.enum && [...f.enum],
+        ...(f.enumLabels && { enumLabels: { ...f.enumLabels } }),
+      })),
     })),
     ...custom.map(e => ({
       name: e.name, label: e.label, description: `自定义${CUSTOM_ENTITY_KINDS[e.kind]}实体`, custom: true, key: [...e.primaryKey],
-      declared: e.fields.map((f: CustomEntityField) => ({ name: f.name, label: f.name, type: f.type, description: f.description, enum: undefined })),
+      declared: e.fields.map((f: CustomEntityField) => ({ name: f.name, label: f.name, type: f.type, description: f.description, enum: undefined, enumLabels: undefined })),
     })),
   ];
   const relations: EntityRelation[] = [
@@ -329,7 +332,7 @@ export function buildCatalog(input: CatalogInput): Catalog {
     const mapped = entityFields(lineage, e.name, e.declared, {});
     const extensions = mapped.filter(f => !e.declared.some(d => d.name === f.name)).map(f => {
       const column = plans.find(p => p.entity === e.name && p.columns.some(c => c.name === f.name))!.columns.find(c => c.name === f.name)!;
-      return { name: f.name, label: f.name, type: column.type, description: '', enum: column.enum && [...column.enum] };
+      return { name: f.name, label: f.name, type: column.type, description: '', enum: column.enum && [...column.enum], enumLabels: undefined };
     });
     const fields = [...e.declared, ...extensions].filter(f => !hidden(e.name, f.name));
     for (const f of fields) {
@@ -337,7 +340,8 @@ export function buildCatalog(input: CatalogInput): Catalog {
       const fieldNote = note(e.name, f.name);
       entries.push({
         kind: 'field', id: fieldId(e.name, f.name), name: f.label, description: f.description,
-        entity: entityId(e.name), field: f.name, type: f.type, ...(f.enum && { enum: f.enum }), ...(fieldNote && { note: fieldNote }),
+        entity: entityId(e.name), field: f.name, type: f.type, ...(f.enum && { enum: f.enum }),
+        ...(f.enumLabels && { enumLabels: f.enumLabels }), ...(fieldNote && { note: fieldNote }),
         ...knowledgeOf(fieldId(e.name, f.name)),
         lineage: origins.map(s => {
           const p = plans.find(x => x.mapping === s.mapping);
@@ -773,7 +777,7 @@ export const haystack = (e: CatalogEntry) => [
   e.id, e.name, e.description,
   ...('knowledge' in e ? [knowledgeText(e.knowledge)] : []),
   ...(e.kind === 'metric' || e.kind === 'tag' ? [e.system.text, ...e.system.claims.filter(c => c.value !== 'unknown').map(claimPhrase)] : []),
-  ...(e.kind === 'field' ? [...(e.enum ?? []), e.note ?? '', ...e.lineage.flatMap(l => [l.note ?? '', knowledgeText(l.knowledge)])] : []),
+  ...(e.kind === 'field' ? [...(e.enum ?? []), ...Object.values(e.enumLabels ?? {}), e.note ?? '', ...e.lineage.flatMap(l => [l.note ?? '', knowledgeText(l.knowledge)])] : []),
   ...(e.kind === 'tag' ? e.values.map(String) : []),
   ...(e.kind === 'capability' ? e.sections.flatMap(s => [s.title, ...s.items.flatMap(i => [i.name, i.description])]) : []),
 ].join('\n').toLowerCase();
@@ -844,7 +848,7 @@ function entryMarkdown(e: CatalogEntry, opts: RenderOptions = {}): string {
         ...e.fields.map(f => `| ${code(f.name)} | ${f.label} | ${f.type} | ${f.description} |`)].join('\n');
     case 'field':
       return [...head, `- 实体：${e.entity}，字段 ${code(e.field)}，类型 ${e.type}`,
-        ...(e.enum ? [`- 取值：${e.enum.map(code).join(', ')}`] : []),
+        ...(e.enum ? [`- 取值：${e.enum.map(v => e.enumLabels?.[v] ? `${code(v)}（${e.enumLabels[v]}）` : code(v)).join(', ')}`] : []),
         ...(e.note ? [`- 业务说明：${e.note}`] : []),
         ...(e.lineage.length
           ? ['- 来源：', ...e.lineage.flatMap(l => [`  - ${l.source}/${l.table}：${code(l.expr)}${l.dictionary ? '（经值字典）' : ''}`,

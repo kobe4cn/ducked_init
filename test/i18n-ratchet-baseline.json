@@ -139,7 +139,7 @@
     "app/components/tag-builder.tsx": 35,
     "app/components/tenant-status.tsx": 1,
     "app/lib/api-docs.ts": 58,
-    "app/lib/canonical-model.ts": 116,
+    "app/lib/canonical-model.ts": 123,
     "app/lib/fallback.ts": 2,
     "app/lib/field-synonyms.ts": 40,
     "app/lib/knowledge-source.ts": 2,
