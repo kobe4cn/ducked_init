@@ -296,6 +296,8 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  * 一轮开始时解析一次 reasoning 档位的路由（#531）：整轮所有请求用同一个模型，中途改配置不影响本轮（tool_call 历史对模型敏感）。
  * signal 是这一轮的外部中止（#1248，路由传 request.signal）：客户端中止后不再发后续模型请求、不执行后续工具，抛 400 的
  * AssistantError（不返回 ERROR_REPLY），本轮已存下的草稿与审计照常保留
+ * answered 是上一轮问过的组的候选 id（#1513）：路由在成员点选候选时记下点选组的候选传进来，经 ToolCtx 给 validate_plan /
+ * 存草稿 / 填工作台的校验（与 priorPlan 自带的 selected / excluded 合并，见 tools.ts 的 answeredFor），问过的组选一排余放行
  * 兜底（#1441，决议 #1431）：模型本该出计划卡却只回了文字（missedPlan，#1467 补齐路径：本轮没拿到结构合格的计划、没走起草 / 保存 /
  * 填工作台，且检索过新条目 / 只看了目录 / 试过校验），或选了 clarify 而 validate_plan 判定不必追问（ctx.clarifyNeeded false）时，
  * 把退回提示放进本轮 messages 再请求一次（每轮最多 1 次，不算工具调用次数）；没出计划卡的 assistant_no_plan 日志按路径带 reason：
@@ -304,7 +306,7 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  * 一轮正常结束时打一行 assistant_turn 结构化日志（#1442）：planPromptVersion、租户、本轮工具次数与本轮计划的模式，不记对话内容；抛错的轮次不打
  */
 export async function assistantTurn(
-  actor: CurrentMember, history: ChatTurn[], page: AssistantPage, priorPlan?: AnalysisPlan, signal?: AbortSignal,
+  actor: CurrentMember, history: ChatTurn[], page: AssistantPage, priorPlan?: AnalysisPlan, signal?: AbortSignal, answered?: string[],
 ): Promise<{
   reply: string; toolsUsed: string[]; plan?: AnalysisPlan; planStatus?: PlanStatus; planIssues?: PlanIssue[]; workbenchSql?: string; choices?: ChoiceGroup[];
   retried?: boolean; retryReason?: 'no_plan' | 'extra_ask'; searched?: true; modelError?: LlmError;
@@ -339,7 +341,7 @@ export async function assistantTurn(
     // priorPlan 是对话里最近一份计划，plan 由本轮 validate_plan 写进（不带 priorPlan 初始化，免得每轮把旧计划再存一遍）；
     // memberText 是本轮最后一条成员消息的原文（#1476）：checkHistory 保证最后一条是成员的问题，validate_plan / 存草稿 / 填工作台
     // 拿它判「点了名的口径」（interpretation 的结果解读在历史里是 assistant 消息，不是最后一条，组 messages 时才包 wrapInterpretation）
-    const ctx: ToolCtx = { retrieved: new Set(priorPlan ? planRetrievedIds(priorPlan) : []), priorPlan, memberText: history.at(-1)!.content };
+    const ctx: ToolCtx = { retrieved: new Set(priorPlan ? planRetrievedIds(priorPlan) : []), priorPlan, memberText: history.at(-1)!.content, answered };
     // 「本轮检索过」的判断（#1441）：开局从 priorPlan 预填的不算，只看这轮新加的（catalog_search / catalog_expand 会写）
     const preloaded = ctx.retrieved.size;
     // 经助手的操作在审计里注明（只加在这里传给工具的 actor 上）

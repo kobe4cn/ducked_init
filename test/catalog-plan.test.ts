@@ -952,4 +952,70 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       .toEqual([{ text: '按统一消费者计人数', confirmed: false }]);
     expect(check(plan).plan!.assumptions).toEqual([{ text: '按统一消费者计人数', confirmed: true }]);
   });
+
+  describe('问过的组放行（#1513，ADR-0047 修订）：上一轮问过的组选一排余不再追问', () => {
+    /** 「营收」挂在两条指标上的歧义组（照上面 revenueGroup 的判法）：指标组 #1499 不豁免，问过（answered）才放行 */
+    const group: AmbiguityGroup = {
+      term: '营收',
+      candidates: ['metric:revenue_30d', 'metric:revenue_paid_30d'],
+      diffs: [{ dimension: 'filter', label: '过滤', values: { 'metric:revenue_30d': '无', 'metric:revenue_paid_30d': '订单状态：已支付' } }],
+      questions: ['营收的过滤条件是订单状态：已支付还是无？'],
+    };
+    const ambiguity: Ambiguity = { ambiguous: true, groups: [group], defaults: [] };
+    const ref = (id: string) => {
+      const e = entryOf(RETRIEVAL_CATALOG, id) as MetricEntry;
+      return { id, version: e.version, semanticHash: semanticHash(e) };
+    };
+    /** 选一个指标、排除另一个的计划（模型照成员的回答选一排余），questions 默认空 */
+    const pickedPlan = (questions: string[] = []): AnalysisPlan => ({
+      schemaVersion: 1,
+      mode: 'reuse_result',
+      selected: [ref('metric:revenue_30d')],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:revenue_30d'] }],
+      assumptions: [],
+      questions,
+      excluded: [{ id: 'metric:revenue_paid_30d', reason: '成员回答的是含已支付订单的口径' }],
+    });
+    const run = (plan: AnalysisPlan, answered?: string[]) => validatePlan(plan, {
+      catalog: RETRIEVAL_CATALOG,
+      retrieved: new Set(['metric:revenue_30d', 'metric:revenue_paid_30d']),
+      ambiguity,
+      ...(answered && { answered }),
+    });
+    const understood = (r: ReturnType<typeof run>) => r.plan!.assumptions.filter(a => a.text.includes('理解『'));
+
+    it('① 指标组问过后选一排余：valid、clarifyNeeded false，补「按成员回答的 <名称> 理解『营收』」的未确认假设', () => {
+      const r = run(pickedPlan(), group.candidates);
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      const name = entryOf(RETRIEVAL_CATALOG, 'metric:revenue_30d').name;
+      expect(r.plan!.assumptions).toContainEqual({ text: `按成员回答的 ${name} 理解『营收』`, confirmed: false });
+    });
+
+    it('② 不带 answered、或 answered 与组候选无交集时仍追问', () => {
+      for (const r of [run(pickedPlan()), run(pickedPlan(), ['field:order.channel'])]) {
+        expect(r.status).toBe('needs_clarification');
+        expect(r.clarifyNeeded).toBe(true);
+        expect(understood(r)).toEqual([]);
+      }
+    });
+
+    it('③ 问过的组内选了两条时仍追问', () => {
+      const both: AnalysisPlan = { ...pickedPlan(), selected: [ref('metric:revenue_30d'), ref('metric:revenue_paid_30d')], excluded: [] };
+      const r = run(both, group.candidates);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(understood(r)).toEqual([]);
+    });
+
+    it('④ 模型照抄上一轮的组问题时放行后 questions 为空、status valid；自己写的别的问题保留、照旧被收口（#1501）', () => {
+      const r = run(pickedPlan(group.questions), group.candidates);
+      expect(r.status).toBe('valid');
+      expect(r.plan!.questions).toEqual([]);
+      const own = run(pickedPlan(['模型自己写的问题']), group.candidates);
+      expect(own.status).toBe('needs_clarification');
+      expect(own.plan!.questions).toEqual(['模型自己写的问题']);
+    });
+  });
 });

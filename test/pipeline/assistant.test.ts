@@ -658,6 +658,59 @@ describe('本轮校验状态随答复返回（#1451）', () => {
     expect(turn.plan).toMatchObject({ mode: 'reuse_result', selected: [{ id: 'metric:paid_revenue' }], request: { unit: 'currency_major' } });
     expect(turn.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
   });
+
+  it('上一轮问过的组按成员的文字回答放行（#1513）：priorPlan 带着没答的问题时它的 selected 与 excluded 作为 answered 传给 validate_plan，本轮选一排余 planStatus 是 valid', async () => {
+    platformDefault();
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    // 两个营收指标同挂别名「营收」（照上面的夹具）：上一轮问过「按哪个时间字段」，成员这轮用文字回答
+    const BY_CREATED = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n';
+    const BY_PAID = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    for (const [key, yaml] of [['revenue_created', BY_CREATED], ['revenue_paid', BY_PAID]] as const) {
+      await createDefinition(author, 'metric', key, yaml);
+      await publishDefinition(reviewer, 'metric', key, 1);
+    }
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:revenue_created', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+      { tenantId: acme, targetId: 'metric:revenue_paid', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+    const catalog = await catalogFor(analyst);
+    const ref = (id: string) => {
+      const entry = catalog.entries.find(e => e.id === id)!;
+      if (entry.kind !== 'metric') throw new Error(`${id} 发布后不在目录里`);
+      return { id, version: entry.version, semanticHash: semanticHash(entry) };
+    };
+    // 上一轮存下的计划：问过「营收按哪个时间字段算」（questions 非空），selected 与 excluded 覆盖组里的两个候选
+    const priorPlan: AnalysisPlan = {
+      schemaVersion: 1, mode: 'reuse_result',
+      selected: [ref('metric:revenue_created')],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['metric:revenue_created'] }],
+      assumptions: [], questions: ['营收按 created_at 还是 paid_at 算？'],
+      excluded: [{ id: 'metric:revenue_paid', reason: '口径待成员澄清' }],
+    };
+    // 本轮成员文字回答，模型换成选 revenue_paid、排除 revenue_created（选一排余，且选的不是上一轮选的那条）
+    const plan: AnalysisPlan = {
+      schemaVersion: 1, mode: 'reuse_result',
+      selected: [ref('metric:revenue_paid')],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['metric:revenue_paid'] }],
+      assumptions: [], questions: [],
+      excluded: [{ id: 'metric:revenue_created', reason: '成员回答的是按已支付时间' }],
+    };
+    fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: '营收' } }, TOOL_USAGE);
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE);
+      return text('按支付口径算好了', TEXT_USAGE);
+    });
+
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '按已支付时间的那种' }], PAGE, priorPlan);
+    expect(turn.planStatus).toBe('valid');
+    expect(turn.plan).toMatchObject({ mode: 'reuse_result', selected: [{ id: 'metric:revenue_paid' }] });
+    expect(turn.plan!.questions).toEqual([]);
+    expect(turn.plan!.assumptions).toContainEqual({ text: '按成员回答的 revenue_paid 理解『营收』', confirmed: false });
+    expect(turn.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
+  });
 });
 
 const COUNT_MEMBERS = 'base: customer\nmeasure: { agg: count }\n';
