@@ -141,4 +141,14 @@ describe('toBaseline（#1453 验收标准 1）', () => {
     expect(b.groups?.holdout).toEqual({ total: 1, passed: 1, counts: zeroCounts(7) });
     expect(b.counts).toEqual(prev.counts);
   });
+
+  it('上一份是旧格式基线（没有 groups）时 holdoutOnly 先用它补出 human 组，门槛照旧比 human 组的多余追问（#1507）', () => {
+    const old = bl({ a: true, b: false }, 1);
+    const b = toBaseline(summary({ h1: 3 }, 0, 3, { h1: 'holdout' }, { holdout: 5 }), old, { holdoutOnly: true });
+    expect(b.groups?.human).toEqual({ total: 2, passed: 1, counts: old.counts });
+    expect(b.cases.a).toMatchObject({ group: 'human', passed: true });
+    expect(b.cases.b).toMatchObject({ group: 'human', passed: false });
+    const current = toBaseline(summary({ a: 3, b: 1 }, 3, 3, {}, { human: 3 }));
+    expect(compareBaseline(b, current)).toMatchObject({ ok: false, overClarifyDelta: 2 });
+  });
 });
