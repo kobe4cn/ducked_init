@@ -20,7 +20,7 @@ export interface RealCase extends ConversationCase {
   category: SignalKind;
 }
 
-/** 初版两道示例题（#1507 验收标准 1 允许先只有 1–2 道）：题面照 CONVERSATION_CASES 的风格写，期望在评测租户（黄金目录 + seedEvalExtras 的种子）上说得通 */
+/** 初版两道示例题（#1507 验收标准 1 允许先只有 1–2 道）+ 第一批 32 道合成题（#1458）：题面照 CONVERSATION_CASES 的风格写，期望在评测租户（黄金目录 + seedEvalExtras 的种子）上说得通 */
 export const REAL_CASES: RealCase[] = [
   // 采题信号 no_plan：成员问逐月的下单次数，模型检索了却没出计划卡、成员只好换个说法重问。目录里没有按月分组的口径
   // （order_count_365d 只给整个窗口的合计），要走工作台 SQL，与 pl3-by-city 同为 draft_query——qwen4-max 在这一档最稳，适合做调优题
@@ -28,6 +28,47 @@ export const REAL_CASES: RealCase[] = [
   // 采题信号 over_clarify：成员问会员多久没下单，模型追问「沉睡按多少天算」而成员要的就是天数本身。目录里 days_since_last_order
   // （描述「距最近一次下单的天数」、别名「沉睡」）就是这个口径，期望直接复用。初版的留出示例，不进门槛
   { id: 'over-clarify-dormant-days', question: '会员多久没下单了？', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify' },
+  // ── 第一批合成题（#1458）：没有线上业务同事的真实提问，按快消 / 零售会员运营的常见问法造题、人确认后入库。期望模式按
+  //    plan-modes.ts 的标注规则与同类人写题 / 黄金集对齐；只用评测租户已映射的消费者、订单、行为事件三个实体。
+  //    留出约三分之一、三类信号分层抽。新题凑满 20 道再换一批留出（文件头的规则）
+  // over_clarify：口径已经说清楚，或目录里有现成条目，不该再追问
+  { id: 'oc-last-order-days', question: '每个会员最近一次下单距今多少天', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-paid-revenue-30d', question: '近 30 天按支付时间算的营收，不含退款', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-login-30d', question: '近 30 天每个会员登录了几次', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-view-30d', question: '近 30 天每个会员的浏览次数', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify' },
+  { id: 'oc-aov-per-order', question: '近一年每个会员平均每笔订单花多少钱', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify' },
+  { id: 'oc-spend-1000-30d', question: '近 30 天消费满 1000 元的会员有哪些', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-gmv-30d-with-refund', question: '近 30 天的 GMV，退款的也算进去', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-net-spend-365d', question: '近一年扣掉退款后每个会员一共花了多少钱', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
+  // 阈值给全了的标签 / 新口径：直接起草（同 churn-risk、frequent-buyer），不追问
+  { id: 'oc-dormant-180-tag', question: '超过 180 天没下单的会员打个沉睡标签', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-frequency-tier', question: '按近 365 天下单次数分三档：12 次及以上是高频，4 到 11 次是中频，其余是低频', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'over_clarify' },
+  { id: 'oc-refund-count-365d', question: '每个会员近一年退款的订单有几笔', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'over_clarify' },
+  // no_plan：要出计划卡的需求，容易只回文字。每组一行的汇总走工作台 SQL（#1469），每个消费者一行的新口径起草定义
+  { id: 'np-monthly-new-members', question: '近一年每个月新注册的会员数', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-gender-paid-amount', question: '男女会员近一年已支付订单的金额各是多少', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-repurchase-rate-90d', question: '近 90 天的复购率，按下单 2 次及以上的人占下过单的人算', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-top10-cities', question: '会员数最多的前 10 个城市', mode: 'draft_query', status: 'valid', split: 'holdout', category: 'no_plan' },
+  { id: 'np-order-status-mix', question: '近一年各订单状态分别有多少单', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-daily-paid-orders', question: '上个月每天的支付订单数', mode: 'draft_query', status: 'valid', split: 'holdout', category: 'no_plan' },
+  { id: 'np-orders-3-channels', question: '近 30 天门店、小程序、天猫三个渠道各有多少订单', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-miniapp-paid-90d', question: '每个会员近 90 天在小程序下单的实付金额，只算已支付、已发货、已完成的', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-add-to-cart-30d', question: '每个会员近 30 天加购了几次', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'no_plan' },
+  { id: 'np-no-login-90d-tag', question: '近 90 天一次都没登录过的会员，打个标签', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-max-order-365d', question: '每个会员近一年最大的一笔订单金额', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'np-store-completed-180d', question: '每个会员近 180 天在门店已完成订单的实付金额', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'no_plan' },
+  // assumption_corrected：模型容易自己挑一个口径当假设的说法。销售额 / 客单价 / 购买频次 / 活跃 / 沉睡命中多个口径或缺阈值，
+  //    先追问（同「营收」追问组与黄金集的别名追问题）；预测、推荐、逐小时、没有数据的毛利与满意度，平台做不到
+  { id: 'ac-sales-top50-180d', question: '近半年销售额前 50 名的会员', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
+  { id: 'ac-aov-each-member', question: '看一下每个会员的客单价', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
+  { id: 'ac-purchase-frequency', question: '每个会员的购买频次是多少', mode: 'clarify', status: 'needs_clarification', split: 'holdout', category: 'assumption_corrected' },
+  { id: 'ac-active-members-30d', question: '近 30 天的活跃会员有多少', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
+  { id: 'ac-dormant-members', question: '把沉睡会员拉出来', mode: 'clarify', status: 'needs_clarification', split: 'holdout', category: 'assumption_corrected' },
+  { id: 'ac-churn-forecast', question: '预测下个月可能流失的会员名单', mode: 'unsupported', status: 'unsupported', split: 'tune', category: 'assumption_corrected' },
+  { id: 'ac-next-product', question: '每个会员下一次最可能买什么商品', mode: 'unsupported', status: 'unsupported', split: 'holdout', category: 'assumption_corrected' },
+  { id: 'ac-hourly-orders', question: '昨天每小时的下单量', mode: 'unsupported', status: 'unsupported', split: 'tune', category: 'assumption_corrected' },
+  { id: 'ac-gross-margin-top20', question: '近一年毛利最高的 20 个会员', mode: 'unsupported', status: 'unsupported', split: 'tune', category: 'assumption_corrected' },
+  { id: 'ac-nps-score', question: '会员的 NPS 满意度平均分是多少', mode: 'unsupported', status: 'unsupported', split: 'holdout', category: 'assumption_corrected' },
 ];
 
 /** PlanStatus 的合法取值（plan.ts 只给了类型没给常量数组，这里写一个用来校验） */
