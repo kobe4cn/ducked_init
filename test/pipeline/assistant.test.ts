@@ -716,7 +716,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     ];
     fakeLlm(setLlmFetch, n => steps[n - 1] ?? new Response('boom', { status: 500 }));
     const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE);
-    expect(turn).toMatchObject({ reply: ERROR_REPLY, toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid', searched: true });
+    expect(turn).toEqual({ reply: ERROR_REPLY, toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid', searched: true, modelError: expect.any(LlmError) });
     // ERROR_REPLY 同时带出原始 LlmError（#1508）：5xx 是 transient，评测层据此记基础设施错误原样重跑
     expect(turn.modelError).toBeInstanceOf(LlmError);
     expect(turn.modelError!.transient).toBe(true);

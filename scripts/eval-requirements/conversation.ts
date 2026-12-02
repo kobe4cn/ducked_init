@@ -466,7 +466,7 @@ export async function runConversationEval(modelsArg = '', casesArg = '', holdout
         const grp = groups[g];
         if (!grp) continue;
         const infraTotal = cases.filter(c => c.group === g).reduce((n, c) => n + c.infraErrors, 0);
-        console.log(`[${model}] ${GROUP_LABEL[g]}：过了 ${grp.passed} / ${grp.total}，多余追问 ${grp.counts.overClarify}，漏追问 ${grp.counts.underClarify}，没出计划卡 ${grp.counts.noPlan}，退回 ${grp.counts.retried}${infraTotal ? `，基础设施错误 ${infraTotal}` : ''}`);
+        console.log(`[${model}] ${GROUP_LABEL[g]}：过了 ${grp.passed} / ${grp.total}，多余追问 ${grp.counts.overClarify}，漏追问 ${grp.counts.underClarify}，没出计划卡 ${grp.counts.noPlan}，退回 ${grp.counts.retried}${infraTotal ? `，基础设施错误 ${infraTotal} 次` : ''}`);
       }
       summaries.push({ model, cases, groups, counts, infraErrors: cases.reduce((n, c) => n + c.infraErrors, 0) });
     }
