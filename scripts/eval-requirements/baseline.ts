@@ -1,29 +1,47 @@
-// scripts/eval-requirements/baseline.ts —— 对话评测的基线（#1453，决议 #1429 第 5、6 条，#1436 的 knownFailing）：
+// scripts/eval-requirements/baseline.ts —— 对话评测的基线（#1453，决议 #1429 第 5、6 条，#1436 的 knownFailing，#1507 分组）：
 // --write-baseline 把一轮评测按模型写进 baseline/<模型名>.json（真实基线由 #1445 跑出来，基线文件只能由专门更新基线的 PR 修改），
 // --compare-baseline 用 compareBaseline 判退步与多余追问的增加。只值导入 node 内置模块与 tools.ts（planPromptVersion）；
-// ModelSummary 用 import type 取自 conversation.ts——它顶层 import conversation-env.ts（会改写连接串环境变量），值导入会把这层副作用带进来
+// ModelSummary 用 import type 取自 conversation.ts、CaseGroup 取自 real-cases.ts——前者顶层 import conversation-env.ts
+// （会改写连接串环境变量），值导入会把这层副作用带进来
 import { execSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { planPromptVersion } from '../../app/.server/assistant/tools';
 import type { CaseSignals, ModelSummary } from './conversation';
+import type { CaseGroup } from './real-cases';
 
-/** 一份基线：逐题的通过次数（runs 是跑的次数、passed 是 3 次里过 2 次）、四项计数与已知失败的题（knownFailing 不参与比较，#1436） */
+/** 一份基线：逐题的通过次数（runs 是跑的次数、passed 是 3 次里过 2 次）与分组、四项计数和已知失败的题（knownFailing 不参与比较，#1436）。
+ *  #1507 起逐题带 group、另有按组的汇总 groups，顶层 counts 只算人写题 + 调优集（留出集不进门槛）；旧基线没有这两个字段，
+ *  逐题结果全当 human 组、顶层 counts 就是 human 组（compareBaseline 兼容读） */
 export interface Baseline {
   model: string;
   planPromptVersion: string;
   commit: string | null;
   writtenAt: string;
-  cases: Record<string, { passes: number; runs: number; pass3: boolean; passed: boolean }>;
+  cases: Record<string, { passes: number; runs: number; pass3: boolean; passed: boolean; group?: CaseGroup }>;
+  groups?: Partial<Record<CaseGroup, { total: number; passed: number; counts: CaseSignals }>>;
   counts: CaseSignals;
   knownFailing: string[];
 }
 
-/** 一个模型的评测汇总写成基线（纯函数，不落盘）：knownFailing 从上一份基线原样保留，没有上一份时为空 */
-export function toBaseline(summary: ModelSummary, prev?: Baseline): Baseline {
+/** 一个模型的评测汇总写成基线（纯函数，不落盘）：knownFailing 从上一份基线原样保留，没有上一份时为空。
+ *  #1507 默认（human + tune 的一轮）重写非留出的逐题结果与组汇总、保留上一份基线的留出组；opts.holdoutOnly（--holdout --write-baseline）
+ *  反过来只重写留出组，人写题 / 调优的逐题结果、组汇总与顶层 counts 从上一份原样保留（没有上一份由调用处拦住，eval-requirements.ts） */
+export function toBaseline(summary: ModelSummary, prev?: Baseline, opts: { holdoutOnly?: boolean } = {}): Baseline {
   const cases: Baseline['cases'] = {};
-  for (const c of summary.cases) {
-    cases[c.id] = { passes: c.passes, runs: c.runs.length, pass3: c.pass3, passed: c.passes >= 2 };
+  if (opts.holdoutOnly) {
+    Object.assign(cases, Object.fromEntries(Object.entries(prev?.cases ?? {}).filter(([, c]) => c.group !== 'holdout')));
+    for (const c of summary.cases) cases[c.id] = { passes: c.passes, runs: c.runs.length, pass3: c.pass3, passed: c.passes >= 2, group: 'holdout' };
+  } else {
+    for (const c of summary.cases) cases[c.id] = { passes: c.passes, runs: c.runs.length, pass3: c.pass3, passed: c.passes >= 2, group: c.group };
+    for (const [id, c] of Object.entries(prev?.cases ?? {})) if (c.group === 'holdout') cases[id] = c;
+  }
+  const groups: Baseline['groups'] = { ...prev?.groups };
+  if (opts.holdoutOnly) {
+    if (summary.groups.holdout) groups.holdout = summary.groups.holdout;
+    else delete groups.holdout;
+  } else {
+    for (const g of ['human', 'tune'] as const) if (summary.groups[g]) groups[g] = summary.groups[g];
   }
   return {
     model: summary.model,
@@ -31,17 +49,29 @@ export function toBaseline(summary: ModelSummary, prev?: Baseline): Baseline {
     commit: gitCommit(),
     writtenAt: new Date().toISOString(),
     cases,
-    counts: summary.counts,
+    counts: opts.holdoutOnly ? (prev?.counts ?? summary.counts) : summary.counts,
+    groups,
     knownFailing: prev?.knownFailing ?? [],
   };
 }
 
+/** 一份基线里某一组的四项计数（#1507）：新格式从 groups 取，旧格式没有 groups 时顶层 counts 就是 human 组 */
+const countsOf = (b: Baseline, g: CaseGroup): CaseSignals | null => b.groups?.[g]?.counts ?? (g === 'human' && !b.groups ? b.counts : null);
+
 /** 基线与这一轮的比较（纯函数）：基线里过了、这次没过的题算退步（这次没跑到也算）；基线没有、这次新增的题不算。
- *  knownFailing 里的题退步被忽略；多余追问比基线多也算不通过（减少与持平不记） */
+ *  knownFailing 里的题退步被忽略；多余追问比基线多也算不通过（减少与持平不记）。
+ *  #1507 起留出集不进门槛：任一方标了 holdout 的题跳过，多余追问的增量按组算——只看人写题与调优集，且只有基线里有这一组才比，
+ *  这样新加的调优题不会让旧基线判失败；旧基线没有 groups 时拿 base.counts 与 current 的 human 组比 */
 export function compareBaseline(base: Baseline, current: Baseline): { ok: boolean; regressions: string[]; overClarifyDelta: number } {
   const regressions = Object.keys(base.cases)
-    .filter(id => !base.knownFailing.includes(id) && base.cases[id].passed && !current.cases[id]?.passed);
-  const overClarifyDelta = current.counts.overClarify - base.counts.overClarify;
+    .filter(id => !base.knownFailing.includes(id) && base.cases[id]!.passed && !current.cases[id]?.passed)
+    .filter(id => base.cases[id]!.group !== 'holdout' && current.cases[id]?.group !== 'holdout');
+  let overClarifyDelta = 0;
+  for (const g of ['human', 'tune'] as const) {
+    const b = countsOf(base, g);
+    const c = countsOf(current, g);
+    if (b && c) overClarifyDelta += c.overClarify - b.overClarify;
+  }
   return { ok: regressions.length === 0 && overClarifyDelta <= 0, regressions, overClarifyDelta };
 }
 

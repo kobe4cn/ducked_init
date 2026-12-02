@@ -108,7 +108,7 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 
 ## 对话评测基线（#1445 第二版，2026-12-02，main 18c3f0cf，planPromptVersion 3992d626）
 
-#1467–#1472、#1484、#1486、#1499 合并后重记的基线，替换下面的首版。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`。knownFailing 按本次结果重写（3 次里过不了 2 次的题），没有沿用首版的名单。控费起见（2026-12-01 起门槛只跑 qwen4-max 对话评测），这一版没有重跑单次评测。
+#1467–#1472、#1484、#1486、#1499 合并后重记的基线，替换下面的首版。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`。knownFailing 按本次结果重写（3 次里过不了 2 次的题），没有沿用首版的名单。控费起见（2026-12-01 起门槛只跑 qwen4-max 对话评测），这一版没有重跑单次评测。这一版写于 #1507 之前（基线只有人写题的旧格式）；#1507 起对话评测分「人写题 / 真实题·调优 / 真实题·留出」三组，默认题集 = 人写题 + 调优，留出集单列在 `--holdout` 跑出来的 `groups.holdout` 里、不进 Sandcastle 门槛。
 
 ```sh
 pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-plus   # 每题 3 次，2/3 算过；结果 out/2026-12-01T14-44-37-919Z-conversation.json
@@ -228,8 +228,8 @@ qwen-plus 其余 3 次都错的：clarify 类（active / aov / revenue / sales-a
 1. 逐条过候选：`question` 是不是一道值得进集合的题（原话被遮敏破坏语境的、太依赖当轮目录状态的，不收）；`duplicateOf` 非空的直接丢弃。
 2. 按验收计划与决议标期望：`id`（`<信号或主题>-<短语>`，如 `over-clarify-revenue-top`）、`question`、`mode` / `status`（以人工判断为准，别照抄近似 status）、`unconfirmedAssumption` / `excludes`（要断言未确认假设 / 排除口径时）。沿用对话评测的单题判定格式，需要时加 `coversGroup` / `notAssumes` 等断言。
 3. **agent 先标、人工确认后才算数**（#1458 判题决定）：agent 按候选与当时的验收计划拟一版期望，人逐条确认；有争议的题不进集合，开决策票。
-4. 不加进 `scripts/eval-requirements/conversation-cases.ts` 的表 1（`test/eval-requirements-metrics.test.ts` 断言表 1 正好是验收计划 AI-PL1–7、AI-A2 那 8 道）：标好的真实题单独存一个文件、每题带 `split: 'tune' | 'holdout'`，由对话评测加载，见 #1507。
-5. **留出集**（#1458 留出决定）：每批新题按类别分层抽 30% 作留出，只用来检验、不用于调提示词或判定逻辑；留出集分数在评测输出与本文档里单列，不进 Sandcastle 门槛（门槛只用调优集与人写题）。新题攒满 20 道换一批留出。
+4. 不加进 `scripts/eval-requirements/conversation-cases.ts` 的表 1（`test/eval-requirements-metrics.test.ts` 断言表 1 正好是验收计划 AI-PL1–7、AI-A2 那 8 道）：标好的真实题写进 `scripts/eval-requirements/real-cases.ts`（#1507）。格式沿用对话评测的单题判定（`id` / `question` / `mode` / `status`，断言字段照 `ConversationCase`），每题另带 `split: 'tune' | 'holdout'`（进哪个集合）与 `category`（采题信号三类之一，留出按它分层）；`validateRealCases` 会在评测启动时校验（id 不与人写题重复、split / category / mode / status 合法等）。
+5. **留出集**（#1458 留出决定，#1507 落地）：每批新题按 `category` 分层抽 30% 作留出。默认题集 = 人写题 + 真实题·调优；`pnpm eval:requirements --conversation --holdout` 只跑留出集（不能和 `--cases` / `--compare-baseline` 同用；`--holdout --write-baseline` 只更新基线里的留出组，人写题 / 调优部分与顶层 counts 原样保留）。留出集分数在评测输出、基线（`groups.holdout`）与本文档里单列，不进 Sandcastle 门槛（门槛只跑默认题集，只用调优集与人写题比较）。**不得根据留出集的结果改提示词或判定逻辑**——留出集只用来检验调优后的泛化，看了留出分数再调就失去意义；新题攒满 20 道换一批留出。
 
 ## 起草
 
