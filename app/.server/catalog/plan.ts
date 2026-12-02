@@ -96,6 +96,9 @@ export interface AnalysisPlan {
 
 export type PlanStatus = 'valid' | 'needs_clarification' | 'unsupported' | 'invalid';
 
+/** 未确认假设的来源：waived 是字段组豁免（#1499）、answered 是问过的组按成员回答放行（#1513）、default 是按默认指向作答 */
+type AssumedKind = 'waived' | 'answered' | 'default';
+
 /** 一条问题：path 是 JSON 路径（点分隔，如 selected.0.version），entryId 是涉及的目录条目，next 是建议的下一步；
  *  kind 是问题类型，给助手按结构判断用（isHiddenIssue），不随 message 文字翻译（ADR-0060） */
 export interface PlanIssue { path: string; entryId?: string; message: string; next?: string; kind?: 'hidden' }
@@ -108,6 +111,8 @@ export interface PlanCheck {
   /** 代码判定必须追问（#1438）：选中的条目落在没有生效默认指向的歧义组里，或点名的口径在定义上未知 / 待复核。
    *  模型自己选 clarify 不算，供兜底票 #1441 区分两种 needs_clarification */
   clarifyNeeded: boolean;
+  /** 问过的组放行（#1513）：被放行的组的候选 id（成员回答过、这轮计划选一排余的组）；助手循环用它把放行的组从追问候选里去掉 */
+  released?: string[];
 }
 
 /** 语义哈希：去掉统计后的条目（stripEntryStats）稳定 JSON 的 sha256 */
@@ -262,7 +267,9 @@ export const fitIssues = (request: PlanRequest, e: MetricEntry | TagEntry, catal
  * 外部 MCP 调用，沿用 request 字段判。有原话时点名不看 request 字段：原话点了、request 没填，待复核 / 未知声明照样追问；
  * 原话没点、request 却填了，待复核声明补未确认假设。两处都只改「必须追问」的判定，口径相容性照旧只在 request 字段写了具体值时比较
  * status 收口（#1501）：valid 且输出计划的 questions 非空一律收成 needs_clarification——计划卡 / 存草稿 / 填工作台的
- * 不带歧义的重算（拿不到本轮的歧义分组）靠存下的问题保持追问，不再出现「status valid 但带追问问题」的卡片
+ * 不带歧义的重算（拿不到本轮的歧义分组）靠存下的问题保持追问，不再出现「status valid 但带追问问题」的卡片。
+ * ctx.answered 是上一份计划问过的组的候选 id（#1513）：成员回答追问后助手循环带上它，上一轮问过的组这一轮选一排余
+ * 就放行（不再 needs_clarification，补「按成员回答的 … 理解『…』」的未确认假设，输出计划里去掉照抄的组问题）
  */
 export function validatePlan(input: unknown, ctx: {
   catalog: Catalog;
@@ -270,6 +277,8 @@ export function validatePlan(input: unknown, ctx: {
   ambiguity?: Ambiguity;
   /** 成员本轮的原话：判「点了名的口径」用，只影响「必须追问」（#1475） */
   memberText?: string;
+  /** 上一轮问过的组的候选 id（#1513）：组的 candidates 与它有交集即视为问过，问过的组选一排余放行（补「按成员回答的 …」假设） */
+  answered?: string[];
 }): PlanCheck {
   const issues: PlanIssue[] = [];
   if (!validateSchema(input)) {
@@ -436,7 +445,10 @@ export function validatePlan(input: unknown, ctx: {
   // 没用到的歧义词不算。默认指向的组不追问，计划按默认条目作答（selected 里有 defaults 里的条目）时补一条「按默认口径 …」的假设。
   // 字段组豁免（#1499，ADR-0047 修订）：组内全是字段、只差粒度、原话没点实体时点名排除用不上，成员已显式排除组内其余
   // 候选、按选中的字段起草新定义（draft_definition）就不追问，补一条未确认假设；指标组与标签组照旧追问（口径不同的
-  // 同名指标必须先问，#1430 / ADR-0047），豁免条件里不放宽「组内全是字段」以外的类型
+  // 同名指标必须先问，#1430 / ADR-0047），豁免条件里不放宽「组内全是字段」以外的类型。
+  // 问过的组放行（#1513）：成员回答过上一轮的追问（文字回答，或点候选按钮）后，下一轮对这个组选一排余（组内只选一条、
+  // 其余候选全在 selected 或 excluded）就不再追问，补「按成员回答的 … 理解『…』」的未确认假设；没问过的组、选多条或
+  // 没排除干净的照旧追问。问过与否由 ctx.answered（上一份计划问过的组的候选 id）与组候选的交集判定，不限 mode 与种类
   const picked = new Set(plan.selected.map(s => s.id));
   const excludedIds = new Set(plan.excluded?.map(x => x.id) ?? []);
   /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined */
@@ -447,19 +459,35 @@ export function validatePlan(input: unknown, ctx: {
     if (pickedInGroup.length !== 1) return undefined;
     return g.candidates.every(id => picked.has(id) || excludedIds.has(id)) ? pickedInGroup[0] : undefined;
   };
-  const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g => g.candidates.some(id => picked.has(id)) && waivedFieldPick(g) === undefined);
+  /** 问过的组放行（#1513）：ctx.answered 与组候选有交集（上一轮问过）、组内恰好选一条、其余候选全在 picked 或 excluded 时放行，
+   *  返回选中的那条候选；不限 mode、不限字段 / 指标（与 #1499 的字段组豁免互不影响） */
+  const answeredPick = (g: AmbiguityGroup): string | undefined => {
+    if (!ctx.answered?.some(id => g.candidates.includes(id))) return undefined;
+    const pickedInGroup = g.candidates.filter(id => picked.has(id));
+    if (pickedInGroup.length !== 1) return undefined;
+    return g.candidates.every(id => picked.has(id) || excludedIds.has(id)) ? pickedInGroup[0] : undefined;
+  };
+  const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g => g.candidates.some(id => picked.has(id)) && waivedFieldPick(g) === undefined && answeredPick(g) === undefined);
   // mode 是 unsupported 的计划在说明做不到，不再把选中条目落在歧义组里当成要追问（#1475）；clarify 模式照旧
   if (askedGroups.length && plan.mode !== 'unsupported') {
     clarifyNeeded = true;
     raise('needs_clarification');
   }
-  // 先补字段组豁免的假设，再补按默认口径作答的假设；两种共用一个句式，只差「默认口径」几个字
-  const assumed = [
-    ...(ctx.ambiguity?.groups ?? []).flatMap(g => { const entryId = waivedFieldPick(g); return entryId === undefined ? [] : [{ term: g.term, entryId, isDefault: false }]; }),
-    ...(ctx.ambiguity?.defaults ?? []).filter(d => picked.has(d.entryId)).map(d => ({ ...d, isDefault: true })),
+  // 先补字段组豁免与问过组放行的假设（同一组两个字段只取其一：豁免优先，不再重复补「按成员回答的」），再补按默认口径作答的假设；
+  // 三种共用一个句式，只差「默认口径 / 成员回答的」几个字（前两种的文案与现状逐字一致，已有用例断言）
+  const assumed: { term: string; entryId: string; kind: AssumedKind }[] = [
+    ...(ctx.ambiguity?.groups ?? []).flatMap((g): typeof assumed => {
+      const waived = waivedFieldPick(g);
+      if (waived !== undefined) return [{ term: g.term, entryId: waived, kind: 'waived' }];
+      const answered = answeredPick(g);
+      return answered === undefined ? [] : [{ term: g.term, entryId: answered, kind: 'answered' }];
+    }),
+    ...(ctx.ambiguity?.defaults ?? []).filter(d => picked.has(d.entryId)).map(d => ({ ...d, kind: 'default' as const })),
   ];
-  for (const { term, entryId, isDefault } of assumed) {
-    assumptions.push({ text: `按${isDefault ? '默认口径' : ''} ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
+  // 句式里只差「默认口径 / 成员回答的」几个字（waived 为空串，与 #1499 落地时的文案逐字一致）
+  const ASSUMED_LABEL: Record<AssumedKind, string> = { waived: '', answered: '成员回答的', default: '默认口径' };
+  for (const { term, entryId, kind } of assumed) {
+    assumptions.push({ text: `按${ASSUMED_LABEL[kind]} ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
   }
 
   // 可加性检查（ADR-0050）：比率、平均值、去重计数、最新 / 最早值不能在分组上直接求和或平均（平均值也不能再平均，#1503）——
@@ -547,9 +575,14 @@ export function validatePlan(input: unknown, ctx: {
       if (fit.length) supplemented.push({ id, reason: fit[0]!.message });
     }
   }
+  // 放行的组（#1513）不再出现在输出计划的问题里：模型照抄上一轮的组问题时逐字去掉，否则下面 #1501 的收口会把刚放行的计划
+  // 再判成 needs_clarification；模型自己写的别的问题保留、照旧被收口。released 带出被放行的组的候选 id，助手循环据此把
+  // 放行的组从追问候选（choices）里去掉
+  const released = (ctx.ambiguity?.groups ?? []).flatMap(g => (answeredPick(g) === undefined ? [] : g.candidates));
+  const answeredQuestions = new Set((ctx.ambiguity?.groups ?? []).flatMap(g => (answeredPick(g) === undefined ? [] : g.questions)));
   const planOut = ctx.ambiguity === undefined ? plan : {
     ...plan,
-    questions: status === 'needs_clarification' && askedGroups.length ? askedGroups.flatMap(g => g.questions) : plan.questions,
+    questions: status === 'needs_clarification' && askedGroups.length ? askedGroups.flatMap(g => g.questions) : plan.questions.filter(q => !answeredQuestions.has(q)),
     assumptions: [...plan.assumptions.map(a => a.confirmed ? { ...a, confirmed: false } : a), ...assumptions],
     ...(supplemented.length ? { excluded: [...(plan.excluded ?? []), ...supplemented] } : {}),
   };
@@ -557,5 +590,5 @@ export function validatePlan(input: unknown, ctx: {
   // needs_clarification。计划卡读时的重算（plan-card.ts）不传 ambiguity，规则 (a) 看不到歧义组，靠这一条兜住存下来的
   // 问题；clarifyNeeded 不动（它是「代码判定必须追问」的信号，模型自写的问题不算，#1441 的兜底票靠它区分）
   if (status === 'valid' && planOut.questions.length > 0) raise('needs_clarification');
-  return { status, plan: planOut, issues, clarifyNeeded };
+  return { status, plan: planOut, issues, clarifyNeeded, ...(released.length ? { released } : {}) };
 }

@@ -14,6 +14,8 @@ import { decryptForTenant } from '../../app/.server/secrets';
 import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
 import { listProposals, proposeKnowledge, rejectProposal } from '../../app/.server/knowledge/proposals';
 import { memberOf, newTenant } from '../pipeline/fixtures';
+import { catalogFor } from '../../app/.server/assistant/tools';
+import { semanticHash } from '../../app/.server/catalog/plan';
 import { publishedIdentitySources } from '../pipeline/identity-fixtures';
 import { fakeLlm, platformDefault, text, toolCalls } from '../pipeline/llm-fixtures';
 import { loginAs, resetDb, startApp, type Client, type TestApp } from './harness';
@@ -171,6 +173,34 @@ describe('记为知识提案', () => {
     // 别人的对话：有权限但没被分享（管理员也一样）按 404，不泄露存在性
     const admin = await loginAs(app, 'admin@acme.com');
     expect((await post(admin, { intent: 'knowledge.propose', conversationId: id, index: 2 })).status).toBe(404);
+  });
+});
+
+describe('问过的组放行（#1513）', () => {
+  it('点选歧义候选后这一轮不再追问：假模型重新检索并按点选的条目选一排余校验计划，POST 返回的计划卡 status 是 valid、没有 choices，假设里带「按成员回答的 … 理解『营收』」', async () => {
+    const { analyst, client } = await askAmbiguousRevenue();
+    const id = await askAmbiguous(client);
+    // 这轮成员点选 revenue_paid：假模型照常先检索『营收』（会再判一次歧义），再按点选的条目校验计划——选它、排除另一个（选一排余）
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:revenue_paid')!;
+    if (entry.kind !== 'metric') throw new Error('revenue_paid 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:revenue_paid', version: entry.version, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:revenue_paid'] }],
+      assumptions: [], questions: [],
+      excluded: [{ id: 'metric:revenue_created', reason: '成员点选的是按支付时间的口径' }],
+    };
+    fakeLlm(f => app.setLlmFetch(f), n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: '营收' } });
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan } });
+      return text('按支付口径算好了');
+    });
+    const second = await (await post(client, { conversationId: id, choice: { entryId: 'metric:revenue_paid' } })).json();
+    expect(second.planCard.status).toBe('valid');
+    expect(second.planCard.questions).toEqual([]);
+    expect(second.planCard.assumptions).toContainEqual({ text: '按成员回答的 revenue_paid 理解『营收』', confirmed: false });
+    expect(second).not.toHaveProperty('choices');
   });
 });
 
