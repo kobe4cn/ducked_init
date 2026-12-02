@@ -1,5 +1,5 @@
 // app/components/knowledge-panel.tsx —— 业务知识面板（ADR-0046）：左边是系统事实（目录条目的只读内容、系统口径文字与派生的口径声明），右边是成员写的知识
-// （待确认的知识提案、别名、口径声明、业务说明、分析主题）。提案可以接受、修改后接受、填理由拒绝（主题归属与词的默认指向只有接受与拒绝，分别显示主题名、「『词』默认指这一条」）。每个表单都带 intent 与 targetId，交给路由 action 里的 handleKnowledgeIntent；不能编辑时不渲染任何表单和按钮。
+// （待确认的知识提案、别名、词的默认指向、口径声明、业务说明、分析主题）。提案可以接受、修改后接受、填理由拒绝（主题归属与词的默认指向只有接受与拒绝，分别显示主题名、「『词』默认指这一条」）。每个表单都带 intent 与 targetId，交给路由 action 里的 handleKnowledgeIntent；不能编辑时不渲染任何表单和按钮。
 // 需复核的知识配 amber 图标与「待复核」，生效的配 emerald；待复核的别名多一个「确认」按钮（alias.confirm），确认后换一依据行、不再待复核。panel 为 null（定义从未发布过）时只提示发布后才能添加
 // 界面文字按界面语言翻译（ADR-0060，#1016）：写死的文字走 t()；口径类型 / 取值标签经 claim-labels 按界面语言显示（#1048）、
 // error 与成员 / 模型写的条目内容（别名、说明正文、主题名、证据文字）不翻，条目内容保持原文
@@ -249,6 +249,30 @@ function Aliases({ panel, targetId }: { panel: Panel; targetId: string }) {
   );
 }
 
+/** 词的默认指向（ADR-0056，#1514）：指向本条目、当前生效的词，每个带「停用」（termDefault.retire）；没有时不渲染小节 */
+function TermDefaults({ panel, targetId }: { panel: Panel; targetId: string }) {
+  const t = useT();
+  if (!panel.termDefaults.length) return null;
+  return (
+    <div className="space-y-2">
+      <h4 className="text-sm text-slate-500">{t('默认指向')}</h4>
+      <ul className="flex flex-wrap gap-2">
+        {panel.termDefaults.map(d => (
+          <li key={d.id} data-term-default={d.term} className="flex items-center gap-2 rounded-full border px-3 py-1 text-sm">
+            {d.term}
+            {panel.canEdit && (
+              <KnowledgeForm intent="termDefault.retire" targetId={targetId}>
+                <input type="hidden" name="termDefaultId" value={d.id} />
+                <Button type="submit" size="xs" variant="ghost">{t('停用')}</Button>
+              </KnowledgeForm>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function Claims({ panel, targetId }: { panel: Panel; targetId: string }) {
   const t = useT();
   return (
@@ -392,6 +416,7 @@ export function KnowledgePanel({ panel, system, targetId, error, hideNote = fals
             {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
             <Proposals panel={panel} targetId={targetId} />
             <Aliases panel={panel} targetId={targetId} />
+            <TermDefaults panel={panel} targetId={targetId} />
             <Claims panel={panel} targetId={targetId} />
             {!hideNote && <Note panel={panel} targetId={targetId} />}
             <Subjects panel={panel} targetId={targetId} />

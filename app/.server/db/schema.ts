@@ -880,6 +880,7 @@ export const knowledgeTermDefaults = platform.table('knowledge_term_defaults', {
   createdByEmail: text('created_by_email').notNull(),
   createdAt: createdAt(),
   retiredAt: timestamp('retired_at', { withTimezone: true }),
+  retiredByEmail: text('retired_by_email'),
 }, t => [
   uniqueIndex('knowledge_term_defaults_active_uq').on(t.tenantId, sql`lower(${t.term})`).where(sql`retired_at is null`),
 ]);
