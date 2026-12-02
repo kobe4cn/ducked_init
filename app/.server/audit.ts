@@ -408,7 +408,7 @@ const ACTIONS = {
   'assistant.conversation_shared': { label: '分享助手对话', describe: (d: Detail) => `分享给 ${d.member}` },
   'assistant.conversation_unshared': { label: '撤销分享助手对话', describe: (d: Detail) => `不再分享给 ${d.member}` },
   // 「这次回答不对」反馈（#1506）：只记第几条与原因，不记 note 原文、标题与内容（ADR-0043）；label 与 describe 同一行，棘轮只涨这一行
-  'assistant.feedback': { label: '反馈助手回答不对', describe: (d: Detail) => `第 ${d.index} 条：${d.reason === 'needless_clarify' ? '不该追问' : d.reason === 'no_plan' ? '没出计划' : d.reason === 'wrong_definition' ? '口径不对' : '其他'}` },
+  'assistant.feedback': { label: '反馈助手回答不对', describe: (d: Detail) => `第 ${d.index} 条：${({ needless_clarify: '不该追问', no_plan: '没出计划', wrong_definition: '口径不对' } as Record<string, string>)[String(d.reason)] ?? '其他'}` },
   // 平台级事件：不属于任何租户，只在运营后台可见
   'operator.created': { label: '新增运营者', describe: (d: Detail) => `${d.email}` },
   'operator.totp_bound': { label: '绑定 TOTP', describe: (d: Detail) => `${d.email}` },
