@@ -3,8 +3,8 @@
 import { describe, expect, it } from 'vitest';
 import { REAL_CATALOG, REAL_GOLDEN, recallAtK, runCase } from '../scripts/eval-retrieval/real-golden';
 
-/** 仅关键词的下限：2026-12-02 实测 23/42 = 54.76% / 29/42 = 69.05%（#1537 口语问法补「单数 / 天数」后），向下取两位小数 */
-const FLOOR = { at5: 0.54, at20: 0.69 };
+/** 仅关键词的下限：2026-12-02 实测 23/42 = 54.76% / 30/42 = 71.43%（#1540 窗口对齐后「近 7 天浏览次数」的金标进前 20），向下取两位小数 */
+const FLOOR = { at5: 0.54, at20: 0.71 };
 
 describe('真实目录检索黄金集', () => {
   it('42 题，金标条目都在目录快照里', () => {

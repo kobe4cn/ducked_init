@@ -5,11 +5,13 @@
 // 度量说法（#1192）：查询含度量词时外键字段不进关键词一路，度量字段被命中的指标进 measure 一路；不含度量词时两样都不生效。
 // 口语扩展（#1537）：查询含「几单 / 多少单」时关键词一路补「单数」，含「多久 / 多少天 / 几天」时补「天数」，让口语问法命中计数、天数类的中文口径；
 // 查询里没有口语说法时不生效，命中的词都在 terms(query) 里。
+// 窗口对齐（#1540）：查询里的窗口说法（queryWindowDays：近一年 / 最近 365 天 / 过去三个月……）与指标 window.days 不一致时，
+// 在关键词一路的同分比较、度量说法一路关键词命中数之后的第二级里排后；查询没有窗口说法、条目没有 window 时排序与原来相同。
 // 依赖展开（expand.ts）：带「近 7 天」时补锚点实体的时间字段，「每个城市」补锚点到 customer 的关系，都标 expand、排在直接命中之后；两种词都没有时与不截断的结果的前 limit 个相同
 import { describe, expect, it } from 'vitest';
 import { buildCatalog, terms, type CatalogInput } from '../app/.server/catalog';
 import { deriveProjection } from '../app/.server/catalog/projection';
-import { LANE_WEIGHTS, MEASURE_WORDS, RRF_K, SCOPE_BOOST, rank } from '../app/.server/catalog/rank';
+import { LANE_WEIGHTS, MEASURE_WORDS, RRF_K, SCOPE_BOOST, queryWindowDays, rank } from '../app/.server/catalog/rank';
 
 const SPACE_A = '00000000-0000-0000-0000-00000000000a';
 const SPACE_B = '00000000-0000-0000-0000-00000000000b';
@@ -213,5 +215,38 @@ describe('检索排序 rank()', () => {
         for (const h of x.reasons) if (h.lane === 'keyword') expect(h.matched.every(w => ts.has(w)), q).toBe(true);
       }
     }
+  });
+
+  /** 窗口对齐（#1540）的目录：两个指标在「近一年 / 近三十天」两种问法下关键词命中数都相同——
+   *  gross_amount_30d 的说明写「对照近一年」，补上 365 天口径的中文口径行「最近一年」里「近一 / 一年」那两个命中；
+   *  revenue_365d 的说明写「不含已退款」，补上 30 天口径的说明里「退款 / 款的」那两个命中 */
+  const winCatalog = buildCatalog({
+    definitions: [
+      { kind: 'metric' as const, key: 'gross_amount_30d', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\ndescription: 近 30 天营收（含已退款的订单，对照近一年的口径）\n', spaceId: SPACE_A },
+      { kind: 'metric' as const, key: 'revenue_365d', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 365 }\ndescription: 不含已退款的订单\n', spaceId: SPACE_A },
+    ],
+  });
+  const winRows = deriveProjection(winCatalog, 'full');
+  const kwHits = (r: ReturnType<typeof rank>, id: string) => r.find(x => x.entry.id === id)?.reasons.find(h => h.lane === 'keyword')?.matched?.length;
+
+  it('窗口对齐：关键词命中数相同时，查询的窗口说法（近一年 / 近三十天）与 window.days 对得上的排第 1', () => {
+    for (const [q, first] of [['近一年扣除退款的消费金额在哪里看', 'metric:revenue_365d'], ['近三十天扣除退款的消费金额在哪里看', 'metric:gross_amount_30d']] as const) {
+      const r = rank(winRows, winCatalog, q, {}, 10_000);
+      expect(kwHits(r, 'metric:gross_amount_30d'), q).toBe(kwHits(r, 'metric:revenue_365d'));
+      expect(r[0]!.entry.id, q).toBe(first);
+    }
+  });
+
+  it('窗口对齐：查询没有窗口说法时不生效，同分按标识排；queryWindowDays 识别几种窗口写法，没有窗口说法返回 undefined', () => {
+    expect(queryWindowDays('近一年')).toBe(365);
+    expect(queryWindowDays('最近365天')).toBe(365);
+    expect(queryWindowDays('过去三个月')).toBe(90);
+    expect(queryWindowDays('近7日')).toBe(7);
+    expect(queryWindowDays('近半年')).toBe(180);
+    expect(queryWindowDays('扣除退款的消费金额')).toBeUndefined();
+    const r = rank(winRows, winCatalog, '扣除退款的消费金额', {}, 10_000);
+    expect(kwHits(r, 'metric:gross_amount_30d')).toBe(kwHits(r, 'metric:revenue_365d'));
+    // 没有窗口说法时 windowFit 全是 1，同分比较退回按标识排，与改前相同
+    expect(r.findIndex(x => x.entry.id === 'metric:gross_amount_30d')).toBeLessThan(r.findIndex(x => x.entry.id === 'metric:revenue_365d'));
   });
 });
