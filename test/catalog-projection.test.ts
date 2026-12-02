@@ -114,4 +114,29 @@ describe('检索投影的派生', () => {
     expect(text('entity:order')).toBe(haystack(c.entries.find(e => e.id === 'entity:order')!));
     expect(text('field:order.x_extra')).toBe(haystack(c.entries.find(e => e.id === 'field:order.x_extra')!));
   });
+
+  it('标签的中文口径把指标键换成指标名称；指标名称等于键时不加这一行，文字与 haystack 相同', () => {
+    const built = buildCatalog({
+      ...input(),
+      definitions: [
+        { kind: 'metric', key: 'order_cnt', version: 1, yaml: 'base: order\nmeasure: { agg: count }\n', spaceId: SPACE },
+        { kind: 'metric', key: 'plain_cnt', version: 1, yaml: 'base: order\nmeasure: { agg: count }\n', spaceId: SPACE },
+        { kind: 'tag', key: 'buyer', version: 1, yaml: 'metric: order_cnt\nrules:\n  - { value: high, when: { gte: 3 } }\ndefault: low\n', spaceId: SPACE },
+        { kind: 'tag', key: 'plain_buyer', version: 1, yaml: 'metric: plain_cnt\nrules:\n  - { value: high, when: { gte: 3 } }\ndefault: low\n', spaceId: SPACE },
+      ],
+    });
+    // buildCatalog 给指标的名称就是键；中文名在已发布条目上设（标签口径改写只看条目名称）
+    const c = { ...built, entries: built.entries.map(e => (e.id === 'metric:order_cnt' ? { ...e, name: '下单次数' } : e)) };
+    const entry = (id: string) => c.entries.find(e => e.id === id)!;
+    const text = (id: string) => deriveProjection(c, 'full').find(r => r.entryId === id)!.text;
+    const tag = entry('tag:buyer');
+    if (tag.kind !== 'tag') throw new Error('tag:buyer 不是标签');
+    expect(tag.system.text).toContain('order_cnt');
+    // 原口径照旧在前，后面多一行：指标键换成指标名称
+    expect(text('tag:buyer')).toBe(`${haystack(tag)}\n${tag.system.text.replaceAll('order_cnt', '下单次数').toLowerCase()}`);
+    expect(text('tag:buyer').split('\n').at(-1)).toContain('下单次数');
+    expect(text('tag:buyer').split('\n').at(-1)).not.toContain('order_cnt');
+    // 指标名称等于键：没有可替换内容，不加中文口径行
+    expect(text('tag:plain_buyer')).toBe(haystack(entry('tag:plain_buyer')));
+  });
 });
