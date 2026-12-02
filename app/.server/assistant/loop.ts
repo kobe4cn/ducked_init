@@ -371,6 +371,8 @@ export async function assistantTurn(
     // 不用 ctx.plan 判断：status 不是 valid 时 validate_plan 也会写它
     let planValid = false;
     let freePrefills = 0;
+    // 本轮插过 LAST_TOOLS_PROMPT 就不再插（#1511）：只在剩 2 次还没出计划时插一次
+    let lastHinted = false;
     for (;;) {
       // 客户端中止（#1248）：不再发后续模型请求（chatToolsWith 里也会先查一次，这里在工具执行完的间隙也拦下）
       if (signal?.aborted) throw new AssistantError(ABORTED, 400);
@@ -410,6 +412,15 @@ export async function assistantTurn(
           console.info(JSON.stringify({ event: 'assistant_no_plan', tenantId, retried, toolsUsed, reason: 'retried' }));
           return { reply: `${response.content}\n${NO_PLAN_SUFFIX}`, toolsUsed, ...extras(ctx) };
         }
+        // 零工具文字回答（#1511）：成员原话按 catalog_search 同源检索能命中条目（memberHasHits）说明本该先查目录，按 no_plan 退回一次；
+        // 打招呼等命不中的（原话为空、投影回退都算命不中）照旧算闲聊。退回后仍只答文字会落到上面的 retried && !ctx.plan 分支，不用另写
+        if (!retried && !toolsUsed.length && await memberHasHits(via, ctx)) {
+          retried = true;
+          retryReason = 'no_plan';
+          messages.push({ role: 'assistant', content: response.content ?? '' });
+          messages.push({ role: 'system', content: NO_PLAN_PROMPT });
+          continue;
+        }
         // 一个工具都没调（闲聊，#1467）：不退回、答复不变，只打 reason: 'chat' 的日志——没出计划卡但也不该出
         if (!toolsUsed.length) console.info(JSON.stringify({ event: 'assistant_no_plan', tenantId, retried, toolsUsed, reason: 'chat' }));
         return { reply: response.content!, toolsUsed, ...extras(ctx) };
@@ -442,6 +453,12 @@ export async function assistantTurn(
         // 保存成功后再起草下一份，重新计修正次数与通过的那版
         if (result.saved) { failures = 0; lastValid = undefined; }
         messages.push({ role: 'tool', tool_call_id: c.id, content: wrapToolResult(c.name, result.text) });
+      }
+      // 工具次数只剩 2 次还没出计划（#1511）：一批工具执行完、下一次请求前插一条 system 提示，把模型引到收尾（validate_plan 或 unsupported）；
+      // 只插一次（lastHinted）、不算工具次数（不进 toolsUsed）；上限不大于 2 时剩下的次数从来不大于 2，不插（避免开局就插）
+      if (!lastHinted && !ctx.plan && toolLimit > 2 && toolLimit - (toolsUsed.length - freePrefills) <= 2) {
+        messages.push({ role: 'system', content: LAST_TOOLS_PROMPT });
+        lastHinted = true;
       }
     }
   });

@@ -663,6 +663,109 @@ describe('以 invalid 收尾、工具次数将用完、零工具文字回答也�
       info.mockRestore();
     }
   });
+
+  it('工具次数只剩 2 次还没出计划：一批工具执行完、下一次请求前插一条 LAST_TOOLS_PROMPT，只插一次、不算工具次数；重试出了计划就照常返回', async () => {
+    vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '4');
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const { received } = fakeLlm(setLlmFetch, n => {
+      if (n <= 3) return toolCalls({ name: 'catalog_search', args: { query: 'customer' } }, TOOL_USAGE);
+      if (n === 4) return toolCalls({ name: 'validate_plan', args: { plan: emptyPlan } }, TOOL_USAGE);
+      return text('计划已出', TEXT_USAGE);
+    });
+
+    const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+    // 第 2 次工具调完剩 2 次（4 − 2）：提示插进第 3 次请求末尾；不算工具次数（4 次工具照常执行完），第 4 次出计划后剩下几次也不再插
+    expect(turn).toEqual({
+      reply: '计划已出', toolsUsed: ['catalog_search', 'catalog_search', 'catalog_search', 'validate_plan'],
+      plan: emptyPlan, planStatus: 'valid', searched: true,
+    });
+    expect(received).toHaveLength(5);
+    expect(received[2].body.messages.at(-1)).toEqual({ role: 'system', content: LAST_TOOLS_PROMPT });
+    // 插进 messages 的这一条留在本轮后续请求里（模型要看得见），但整个轮次只插过一次：前面的请求没有、后面的请求各只有这一条
+    expect(received[1].body.messages.filter(m => m.content === LAST_TOOLS_PROMPT)).toHaveLength(0);
+    for (const r of received.slice(2)) expect(r.body.messages.filter(m => m.content === LAST_TOOLS_PROMPT)).toHaveLength(1);
+  });
+
+  it('已有计划时哪怕只剩 2 次也不插 LAST_TOOLS_PROMPT；上限本身不大于 2 时从头就不插（避免开局就插）', async () => {
+    vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '4');
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    // 校验过计划（ctx.plan 有值）后虽然只剩 2 次，但已经走在收尾上，不插提示
+    const planned = fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: 'customer' } }, TOOL_USAGE);
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan: emptyPlan } }, TOOL_USAGE);
+      return text('计划已出', TEXT_USAGE);
+    });
+    const plannedTurn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+    expect(plannedTurn).toEqual({ reply: '计划已出', toolsUsed: ['catalog_search', 'validate_plan'], plan: emptyPlan, planStatus: 'valid', searched: true });
+    expect(planned.received).toHaveLength(3);
+    expect(planned.received.flatMap(r => r.body.messages).filter(m => m.content === LAST_TOOLS_PROMPT)).toHaveLength(0);
+
+    // 上限 ≤ 2：剩下的次数从来不大于 2，插了等于开局就催收尾，不插（照 #1225 用例的形态撞上限走总结）
+    vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '2');
+    const SUMMARY = '已查到客户相关分组；回复「继续」接着做';
+    const limited = fakeLlm(setLlmFetch, (_n, body) => body.tools
+      ? toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE)
+      : text(SUMMARY, TEXT_USAGE));
+    const limitedTurn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+    expect(limitedTurn).toEqual({ reply: `${SUMMARY}\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_overview', 'catalog_overview'] });
+    expect(limited.received).toHaveLength(4);
+    expect(limited.received.flatMap(r => r.body.messages).filter(m => m.content === LAST_TOOLS_PROMPT)).toHaveLength(0);
+  });
+
+  it('一个工具都没调就答文字、但成员原话按 catalog_search 同源检索能命中条目：按 no_plan 退回一次；同目录下打招呼命不中仍算闲聊、只请求一次', async () => {
+    platformDefault();
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    // 只挂一个别名「复购率」的指标（不造两个，免得原话判成歧义组、计划被提成 needs_clarification）：成员原话含这个词就能命中
+    const REPURCHASE = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    await createDefinition(author, 'metric', 'repurchase_30d', REPURCHASE);
+    await publishDefinition(reviewer, 'metric', 'repurchase_30d', 1);
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:repurchase_30d', alias: '复购率', basedOn: [], createdByEmail: 'de2@acme.com' },
+    ]);
+    const repurchase = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:repurchase_30d')!;
+    if (repurchase.kind !== 'metric') throw new Error('repurchase_30d 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:repurchase_30d', version: repurchase.version, semanticHash: semanticHash(repurchase) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:repurchase_30d'] }],
+      assumptions: [], questions: [],
+    };
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const { received } = fakeLlm(setLlmFetch, n => {
+        if (n === 1) return text('复购率大概 23%', TEXT_USAGE);
+        if (n === 2) return toolCalls({ name: 'catalog_search', args: { query: '复购率' } }, TOOL_USAGE);
+        if (n === 3) return toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE);
+        return text('计划已出', TEXT_USAGE);
+      });
+      const turn = await assistantTurn(analyst, [{ role: 'user', content: '近 30 天的复购率是多少？' }], PAGE);
+      // 命中条目的零工具文字回答按 no_plan 退回一次；重试检索并校验出计划就照常结束
+      expect(turn).toEqual({
+        reply: '计划已出', toolsUsed: ['catalog_search', 'validate_plan'], plan, planStatus: 'valid',
+        retried: true, retryReason: 'no_plan', searched: true,
+      });
+      expect(received).toHaveLength(4);
+      // 退回请求末尾是模型的文字加 system 退回提示（与 #1441 的形态一致），原话命中的条目不进本轮候选集合
+      expect(received[1].body.messages.at(-2)).toEqual({ role: 'assistant', content: '复购率大概 23%' });
+      expect(received[1].body.messages.at(-1)).toEqual({ role: 'system', content: NO_PLAN_PROMPT });
+
+      // 同一个目录下打招呼：命不中（ranked 为空），照旧算闲聊、只请求一次、打 reason: chat 的日志
+      const chat = fakeLlm(setLlmFetch, () => text('你好，我是数据助手', TEXT_USAGE));
+      const idle = await assistantTurn(analyst, [{ role: 'user', content: '你好' }], PAGE);
+      expect(idle).toEqual({ reply: '你好，我是数据助手', toolsUsed: [] });
+      expect(chat.received).toHaveLength(1);
+      expect(JSON.parse(info.mock.calls.at(-2)![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: false, toolsUsed: [], reason: 'chat' });
+      expect(JSON.parse(info.mock.calls.at(-1)![0] as string)).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 0 });
+    } finally {
+      info.mockRestore();
+    }
+  });
 });
 
 describe('本轮校验状态随答复返回（#1451）', () => {

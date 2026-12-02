@@ -115,6 +115,9 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(invalid).toMatchObject({ validated: true, mode: 'reuse_result', status: 'invalid' });
     // 问题码记 path（下标换成 *，#1466）：同一条目的版本不一致
     expect(invalid.issues).toEqual(['selected.*.version']);
+    // 以 invalid 收尾被退回一次（#1511）：retried 记 true、原因记 invalid（四项计数里「退回」照常统计）
+    expect(invalid.retried).toBe(true);
+    expect(invalid.retryReason).toBe('invalid');
     expect(passed(invalid, GMV)).toBe(false);
 
     // #1484 修好的失败形态：期望追问的题直接复用、检索词绕开「营收」（搜条目名「revenue_30d」，条目的 name 就是键，只命中它自己），
@@ -346,6 +349,13 @@ describe('报告里不过的题列出三项（#1466 验收标准 1）', () => {
   it('不过且没退回、issues 与 selected 都空：显示「退回 无」，空列表显示「—」', () => {
     const lines = failureLines([run({ mode: 'clarify', status: 'invalid', issues: [], selected: [], retryReason: null })], GMV);
     expect(lines).toEqual(['第 1 次不过：issues —，selected —，退回 无']);
+  });
+
+  it('以 invalid 收尾被退回的一次（#1511）：报告里显示「退回 以 invalid 收尾」，四项计数里「退回」照常统计、没出计划卡不计', () => {
+    const runs = [run({ status: 'invalid', issues: ['selected.*.version'], selected: ['metric:gross_revenue_30d'], retryReason: 'invalid', retried: true })];
+    expect(failureLines(runs, GMV)).toEqual(['第 1 次不过：issues selected.*.version，selected metric:gross_revenue_30d，退回 以 invalid 收尾']);
+    // 拿到了结构合格的计划（mode 非 null）：不算没出计划卡，只记退回
+    expect(countSignals(runs, GMV)).toEqual({ overClarify: 0, underClarify: 0, noPlan: 0, retried: 1 });
   });
 });
 
