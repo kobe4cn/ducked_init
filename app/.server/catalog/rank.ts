@@ -14,6 +14,11 @@
 // 只在 rank() 的关键词一路与别名次级比较里生效：terms()、search() 回退路径与投影文字都不动；measureMode 仍只看查询原文，补词不会让查询进度量说法模式。
 // 窗口对齐（#1540）：查询里的窗口说法（queryWindowDays：近一年 / 最近 365 天 / 过去三个月……）与指标 window.days 不一致时排后——
 // 只当关键词一路的同分比较、度量说法一路关键词命中数之后的第二级，不加分：窗口一致的、没有 window 的条目（字段等）、查询没有窗口说法时排序都与原来相同。
+// 命中词的稀有度（#1550）：关键词一路同分时先按命中词的稀有度（目录投影行里包含该词的行数，越少越稀有）排，再按窗口对齐——
+// 「男女」命中性别说明的条目与十几个只中「金额」这类泛词的条目同分（分数都是命中词数），按标识排会停在泛词后面进不了前 20。
+// 行数压成 log2 的数量级再比（子线性缩放，见 rank() 内的注释）：差在一倍以内算同分，只有数量级差才改变排序，免得二元组粒度的
+// 噪声挤掉本该靠前的条目。稀有度在排序时刻对传入的投影行现算（每个检索词数一遍 row.text.includes 的行数），不落库、不进投影文字。
+// 只影响同分条目的先后：不改命中集合、不改分数、不动别的路（度量一路的同分比较仍按 #1192/#1540 的两级）。
 // 纯函数，不读库；能力条目不特殊处理，由调用方过滤
 import { cmp } from '../../lib/compare';
 import { expand } from './expand';
@@ -54,7 +59,7 @@ export interface RankScope {
 
 interface LaneHit { entryId: string; score: number; matched: string[] }
 
-/** 一路的名次：只留得分 > 0 的，按分降序、同分按 tie 降序（别名一路是别名以外的文字里的关键词命中数，关键词一路是窗口对齐 windowFit，
+/** 一路的名次：只留得分 > 0 的，按分降序、同分按 tie 降序（别名一路是别名以外的文字里的关键词命中数，关键词一路是命中词稀有度与 windowFit 编码成的两级，
  *  度量说法一路是关键词命中数与 windowFit 编码成的两级）、再按 entryId 升序，取前 LANE_LIMIT */
 const ordered = (hits: LaneHit[], tie?: (entryId: string) => number) => hits
   .filter(h => h.score > 0)
@@ -166,6 +171,13 @@ export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: Ra
     const matched = measureMode && isForeignKey(entry, entityKeys) ? [] : words.filter(w => r.text.includes(w));
     return { entryId: r.entryId, score: matched.length, matched };
   });
+  // 命中词的稀有度（#1550）：每个检索词出现在多少行投影里（越少越稀有），条目的稀有度是它 matched 里各词的行数之和，
+  // 再取 log2 向下取整压成数量级：和差在一倍以内算同分，免得「下单」16 行与「的订」11 行这类二元组粒度的噪声改变排序
+  // （「各下单渠道的订单数」里 order.created_at 会被 relation:*.order_id 挤出前 20）；数量级差才生效（只有一行的「男女」
+  // 对上十几行都有的「金额」），子线性缩放在 IR 里是常规做法。排序时刻对传入的行现算，不落库、不进投影文字；
+  // 口语扩展补进的词（「单数」「天数」）也在 words 里，照样计数。matched 非空时和至少是 1，log2 不会取到负无穷
+  const rowsWith = new Map(words.map(w => [w, present.filter(({ row }) => row.text.includes(w)).length]));
+  const rarity = new Map(keywordHits.map(h => [h.entryId, Math.floor(Math.log2(Math.max(1, h.matched.reduce((s, w) => s + (rowsWith.get(w) ?? 0), 0))))]));
   // 别名一路的次级比较：别名以外的文字里命中的关键词数。别名本身已经在别名一路记过分，再算进来会让只靠别名带上这个词的条目多一票
   const evidence = new Map(present.map(({ row: r }) => {
     const aliases = new Set(r.aliases.map(a => a.toLowerCase()));
@@ -196,7 +208,9 @@ export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: Ra
     id: idHits,
     alias: aliasHits,
     name: ordered(nameHits),
-    keyword: ordered(keywordHits, windowFit),
+    // 关键词一路的同分比较有两级（#1550）：先按命中词稀有度的数量级（上面 log2 后的整数，越小越靠前，取负让大者在前）、
+    // 再按窗口对齐（#1540），两者都相同时退回按标识排。稀有度是整数、windowFit 是 0/1，× 2 编码成一级数值，不会串级
+    keyword: ordered(keywordHits, id => -(rarity.get(id) ?? 0) * 2 + windowFit(id)),
     // 向量一路的名次就是传入顺序（vectorLane 已按相似度排好）：过滤不在本目录里的 entryId，保持顺序截到 LANE_LIMIT；matched 是两位相似度
     vector: vector.filter(h => presentIds.has(h.entryId)).slice(0, LANE_LIMIT).map(h => ({ entryId: h.entryId, score: h.similarity, matched: [h.similarity.toFixed(2)] })),
     // 度量一路的同分比较有两级：先关键词命中数、再窗口对齐。关键词分是整数，× 2 加上 0/1 的 windowFit 就编码成一级数值，不会串级
