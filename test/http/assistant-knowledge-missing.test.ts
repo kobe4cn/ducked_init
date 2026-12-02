@@ -33,7 +33,7 @@ const post = (client: Client, body: unknown) =>
   client.request('/assistant', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
 /** 夹具：orders: true 的身份打通租户（订单字段已进目录），没有别名与指标。「实际支付」不在任何名称或别名里，
- * 关键词「实际」「际支」「支付」只命中描述里有这些词的字段（field:order.amount 实付金额、field:coupon.discount_amount 抵扣金额、field:order.paid_at 支付时间），
+ * 关键词「实际」「际支」「支付」只命中描述里有这些词的字段（field:order.amount 实付金额、field:coupon.discount_amount 抵扣金额、field:order.paid_at 支付时间，field:order.status 的枚举中文名「已支付」），
  * catalog_search 判它为未命中 */
 async function ordersTenant() {
   const { acme } = await publishedIdentitySources({ orders: true });
@@ -191,7 +191,7 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     expect(group.kind).toBe('missing');
     for (const c of group.candidates) expect(c.entryId).toMatch(/^(metric|tag|entity|field):/);
     expect(group.candidates.map((c: { entryId: string }) => c.entryId).sort()).toEqual(
-      ['field:coupon.discount_amount', 'field:order.amount', 'field:order.paid_at']);
+      ['field:coupon.discount_amount', 'field:order.amount', 'field:order.paid_at', 'field:order.status']); // order.status 因枚举中文名「已支付」沾上
     expect(group.candidates.find((c: { entryId: string }) => c.entryId === 'field:order.amount').name).toBe('实付金额');
 
     // ?id= 读回：同一条 assistant 消息带一样的视图，user 消息没有这个键
@@ -209,7 +209,7 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
       term: '实际支付', kind: 'missing',
       candidates: expect.arrayContaining(['field:order.amount', 'field:coupon.discount_amount', 'field:order.paid_at']),
     }]);
-    expect(stored[0].candidates).toHaveLength(3);
+    expect(stored[0].candidates).toHaveLength(4);
 
     // 续写一轮：交给模型的历史不含 choices（问的那轮退回多了一次，#1441，续写是第 4 次请求）
     expect((await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).status).toBe(200);

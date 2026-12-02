@@ -1288,7 +1288,7 @@
      "name": "gender",
      "label": "性别",
      "type": "string",
-     "description": "性别"
+     "description": "性别（男女 / 未知）"
     },
     {
      "name": "birthday",
@@ -1390,7 +1390,7 @@
      "name": "event_type",
      "label": "事件类型",
      "type": "string",
-     "description": "如 view、add_to_cart、login"
+     "description": "如 浏览页面 view、加购物车 add_to_cart、登录 login"
     },
     {
      "name": "occurred_at",
@@ -2010,6 +2010,14 @@
     "app",
     "other"
    ],
+   "enumLabels": {
+    "sms": "短信",
+    "email": "邮件",
+    "push": "推送",
+    "wechat": "微信",
+    "app": "App",
+    "other": "其他"
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -2159,6 +2167,10 @@
     "granted",
     "revoked"
    ],
+   "enumLabels": {
+    "granted": "同意",
+    "revoked": "撤回"
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -2603,6 +2615,12 @@
     "expired",
     "voided"
    ],
+   "enumLabels": {
+    "issued": "已发放",
+    "redeemed": "已核销",
+    "expired": "已过期",
+    "voided": "已作废"
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -2792,6 +2810,13 @@
     "shipping",
     "other"
    ],
+   "enumLabels": {
+    "cash": "代金",
+    "discount": "折扣",
+    "gift": "赠品",
+    "shipping": "免运费",
+    "other": "其他"
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -4882,7 +4907,7 @@
    "kind": "field",
    "id": "field:customer.gender",
    "name": "性别",
-   "description": "性别",
+   "description": "性别（男女 / 未知）",
    "entity": "entity:customer",
    "field": "gender",
    "type": "string",
@@ -4891,6 +4916,11 @@
     "female",
     "unknown"
    ],
+   "enumLabels": {
+    "male": "男",
+    "female": "女",
+    "unknown": "未知"
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -5766,7 +5796,7 @@
    "kind": "field",
    "id": "field:event.event_type",
    "name": "事件类型",
-   "description": "如 view、add_to_cart、login",
+   "description": "如 浏览页面 view、加购物车 add_to_cart、登录 login",
    "entity": "entity:event",
    "field": "event_type",
    "type": "string",
@@ -6677,6 +6707,12 @@
     "expired",
     "cancelled"
    ],
+   "enumLabels": {
+    "active": "有效",
+    "frozen": "冻结",
+    "expired": "过期",
+    "cancelled": "注销"
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -7400,6 +7436,14 @@
     "cancelled",
     "refunded"
    ],
+   "enumLabels": {
+    "created": "已下单",
+    "paid": "已支付",
+    "shipped": "已发货",
+    "completed": "已完成",
+    "cancelled": "已取消",
+    "refunded": "已退款"
+   },
    "note": "订单状态：WAIT_PAY 待支付、PAID 已支付、SHIPPED 已发货、FINISHED 已完成、CLOSED 已关闭、REFUNDED 已退款",
    "lineage": [
     {
@@ -8467,6 +8511,13 @@
     "expire",
     "adjust"
    ],
+   "enumLabels": {
+    "earn": "获得",
+    "spend": "消费抵扣",
+    "redeem": "兑换",
+    "expire": "过期",
+    "adjust": "人工调整"
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -9344,6 +9395,14 @@
     "app",
     "other"
    ],
+   "enumLabels": {
+    "sms": "短信",
+    "email": "邮件",
+    "push": "推送",
+    "wechat": "微信",
+    "app": "App",
+    "other": "其他"
+   },
    "lineage": [
     {
      "source": "wecom_duckdb",
@@ -9421,6 +9480,13 @@
     "clicked",
     "failed"
    ],
+   "enumLabels": {
+    "sent": "已发送",
+    "delivered": "已送达",
+    "opened": "已打开",
+    "clicked": "已点击",
+    "failed": "失败"
+   },
    "lineage": [
     {
      "source": "wecom_duckdb",
