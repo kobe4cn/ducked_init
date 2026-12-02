@@ -264,8 +264,9 @@ describe('助手对话', () => {
       assumptions: [{ text: '金额按下单时间统计', confirmed: true }, { text: '退款另算', confirmed: false }],
       questions: [],
     };
+    // 三个条目都要在本轮检索 / 展开过，计划在轮内才是 valid（以 invalid 收尾会被 #1511 兜底退回一次）
     const replies = [
-      toolCalls({ name: 'catalog_search', args: { query: '订单金额' } }),
+      toolCalls([{ name: 'catalog_search', args: { query: '订单金额' } }, { name: 'catalog_expand', args: { id: 'entity:customer' } }, { name: 'catalog_expand', args: { id: 'table:CRM/orders' } }]),
       toolCalls({ name: 'validate_plan', args: { plan } }),
       text('可以复用现有结果'),
       text('收到'),
@@ -273,7 +274,7 @@ describe('助手对话', () => {
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
     const first = await (await post(client, { message: '统计各金额的订单', page: PAGE })).json();
     // POST 返回的卡片：按分析师自己的目录重新校验是 valid，条目带名称与说明、数据截至（实体取最近一次合并时间），窗口取指标的 window.days
-    expect(first).toMatchObject({ reply: '可以复用现有结果', toolsUsed: ['catalog_search', 'validate_plan'] });
+    expect(first).toMatchObject({ reply: '可以复用现有结果', toolsUsed: ['catalog_search', 'catalog_expand', 'catalog_expand', 'validate_plan'] });
     expect(first.planCard).toEqual({
       status: 'valid', mode: 'reuse_result', resultHref: '/analytics/definitions/metric/revenue_30d',
       selected: [
@@ -318,7 +319,8 @@ describe('助手对话', () => {
     expect(body).not.toContain('计划已通过校验');
 
     // 也不进发给模型的历史：续写一轮，这轮发给模型的历史里上一条 assistant 的 content 原样是答复正文，不带卡片
-    const next = await (await post(client, { conversationId: first.conversationId, message: '好的', page: PAGE })).json();
+    // 续写的原话用「谢谢」：「好的」会按关键词命中「偏好的取值」，零工具回答被 #1511 兜底退回
+    const next = await (await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).json();
     expect(next).toMatchObject({ reply: '收到' });
     const history = received[3].body.messages;
     const sent = JSON.stringify(history);
@@ -403,8 +405,9 @@ describe('助手对话', () => {
         { id: 'entity:customer', reason: '消费者实体不带金额，回答用不着' },
       ],
     };
+    // excluded 的两个条目也要在本轮展开过，计划在轮内才是 valid（以 invalid 收尾会被 #1511 兜底退回一次）
     const replies = [
-      toolCalls({ name: 'catalog_search', args: { query: '订单金额' } }),
+      toolCalls([{ name: 'catalog_search', args: { query: '订单金额' } }, { name: 'catalog_expand', args: { id: 'entity:customer' } }, { name: 'catalog_expand', args: { id: 'table:CRM/orders' } }]),
       toolCalls({ name: 'validate_plan', args: { plan } }),
       text('可以复用现有结果'),
       // 第二轮：不再检索校验，直接存草稿（走对话里最近一份计划重新校验）
@@ -413,7 +416,7 @@ describe('助手对话', () => {
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
     const first = await (await post(client, { message: '统计近 30 天的订单金额', page: PAGE })).json();
-    expect(first).toMatchObject({ reply: '可以复用现有结果', toolsUsed: ['catalog_search', 'validate_plan'] });
+    expect(first).toMatchObject({ reply: '可以复用现有结果', toolsUsed: ['catalog_search', 'catalog_expand', 'catalog_expand', 'validate_plan'] });
     // 主人的卡片：重新校验 valid（excluded 的 id 也算检索过），两项 excluded 都带 id 与名称
     expect(first.planCard.status).toBe('valid');
     expect(first.planCard.excluded).toEqual([
@@ -571,12 +574,14 @@ describe('助手对话', () => {
       toolCalls({ name: 'catalog_search', args: { query: '营收' } }),
       text('营收按哪个时间字段算？'),
       text('好的，按支付时间算'),
+      // 点选这一轮零工具答文字、原话点了条目能命中：#1511 兜底退回一次，模型仍只答文字 → 答复末尾带固定提示
+      text('好的，按支付时间算'),
       text('好的，按支付时间算'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
     const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
     const picked = await (await post(client, { conversationId: first.conversationId, choice: { entryId: 'metric:revenue_paid' } })).json();
-    expect(picked).toMatchObject({ conversationId: first.conversationId, reply: '好的，按支付时间算' });
+    expect(picked).toMatchObject({ conversationId: first.conversationId, reply: `好的，按支付时间算\n${NO_PLAN_SUFFIX}` });
 
     // 服务端生成的用户消息：词从存着的 choices 反查、名称从自己的目录取（不收客户端传来的词或候选列表）
     const GENERATED = '『营收』按 〈revenue_paid〉（metric:revenue_paid）理解';

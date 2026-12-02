@@ -306,8 +306,8 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     expect((await post(client, { conversationId: ambiguousId, choice: { entryId: null } })).status).toBe(400);
     const plainId = await appendTurn(analyst, null, { userText: '客户是什么', reply: '客户是消费者实体', toolsUsed: ['catalog_search'] });
     expect((await post(client, { conversationId: plainId, choice: { entryId: null } })).status).toBe(400);
-    // 这两条 400 都没请求模型（问的那轮退回多了一次，「都不是」再加一次）
-    expect(received).toHaveLength(4);
+    // 这两条 400 都没请求模型（问的那轮退回多了一次；「都不是」这轮零工具答文字、原话命中条目，#1511 兜底再退回一次，共两次）
+    expect(received).toHaveLength(5);
   });
 
   it('choice 核对：点选不在候选里 / 不在自己目录里的条目、与 message 同给、entryId 不是字符串也不是 null 时 400 且不请求模型；别人的对话 404', async () => {
