@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { REAL_CATALOG, REAL_GOLDEN, recallAtK, runCase } from '../scripts/eval-retrieval/real-golden';
 
 /** 仅关键词的下限：2026-12-02 实测 48% / 64%（#1533 指标与标签加中文口径后），向下取两位小数 */
-const FLOOR = { at5: 0.47, at20: 0.63 };
+const FLOOR = { at5: 0.47, at20: 0.64 };
 
 describe('真实目录检索黄金集', () => {
   it('42 题，金标条目都在目录快照里', () => {
