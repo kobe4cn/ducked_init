@@ -1,6 +1,6 @@
-// scripts/eval-retrieval/real-golden.ts —— 真实目录检索黄金集：fmcglab 租户目录快照（fmcglab-catalog.json，271 条，2026-12-02 导出）上的 42 道快消会员运营常见问法，
+// scripts/eval-retrieval/real-golden.ts —— 真实目录检索黄金集：fmcglab 租户目录快照（fmcglab-catalog.json，271 条，2026-12-03 导出：已采纳补全中文名称生成的 70 个条目的中文名与说明）上的 42 道快消会员运营常见问法，
 // 每题标出正确答案必须用到的条目（`a|b` 表示任一即可）。与 scripts/eval-requirements/golden.ts 的区别：那边是手写的 130 条固定目录，Recall@20 接近 100% 已分不出好坏；
-// 这里用真实租户的目录（指标只有英文键、扩展字段 x_* 没有中文名、说明稀疏），量的是产品检索在真实条件下的名次。
+// 这里用真实租户的目录（初版快照指标只有英文键、扩展字段 x_* 没有中文名、说明稀疏；「加企微群的次数」原写成「参加拼团」，group_joins 实为企微入群，已改正），量的是产品检索在真实条件下的名次。
 // rank 与产品 rankedSearch 的非回退路径一致：同一份 deriveProjection('full') 的行、不传作用域、不去掉能力行（catalog_search 返回给模型的就是这样）。纯函数，不读库、不走模型
 import { readFileSync } from 'node:fs';
 import type { Catalog } from '../../app/.server/catalog';
@@ -46,7 +46,7 @@ export const REAL_GOLDEN: RealCase[] = [
   { q: '今年新入会的会员数', gold: ['field:membership.joined_at'] },
   { q: '近 7 天浏览次数', gold: ['metric:views_7d'] },
   { q: '领过试用装的人', gold: ['metric:trial_received'] },
-  { q: '参加拼团的次数', gold: ['metric:group_joins'] },
+  { q: '加企微群的次数', gold: ['metric:group_joins'] },
   { q: '各销售大区的扫码量', gold: ['metric:scan_by_sales_region_90d'] },
   { q: '各门店每周的终端动销', gold: ['entity:custom_sellout|field:custom_sellout.qty'] },
   { q: '每个网点所在城市', gold: ['entity:custom_station|field:custom_station.city'] },
