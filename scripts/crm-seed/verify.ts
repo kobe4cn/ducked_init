@@ -171,7 +171,7 @@ try {
     // 事件的 user_id 是商城的用户 ID（customer_source: mall_pg）；匿名事件计入设备主人：设备全局最近一次登录的人（#154，ADR-0025）
     const events = facts(`(SELECT e.*, coalesce(e.customer_id, o.customer_id) AS owner_id FROM t.event e LEFT JOIN
       (SELECT device_id, arg_max(customer_id, occurred_utc) AS customer_id FROM t.event WHERE event_type = 'login' GROUP BY 1) o
-      ON e.customer_id IS NULL AND o.device_id = e.device_id)`, `'mall'`, 'owner_id');
+      ON o.device_id = CASE WHEN e.customer_id IS NULL THEN e.device_id END)`, `'mall'`, 'owner_id');
     /** 每个指标的期望：列为 consumer_id、维度…、value；dims 是维度列名 */
     const EXPECTED: Record<string, { dims: string[]; sql: (asOf: string) => string }> = {
       revenue_365d: { dims: [], sql: a => `SELECT consumer_id, sum(amount) AS value FROM ${orders} o WHERE ${PAID} AND ${win('created_utc', 365, a)} GROUP BY 1` },

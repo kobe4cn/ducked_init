@@ -692,7 +692,8 @@ export function compileMetric(spec: MetricSpec, ctx: DslContext, asOf: string): 
     ...(hop ? [`INNER JOIN ${silverTable(hop.entity)} ${HOP} ON ${HOP}.${ident(hop.key)} = b.${ident(hop.field)}${hop.bySource ? ` AND ${HOP}._source = b._source` : ''}`] : []),
     ...(byDevice
       ? [`LEFT JOIN ${IDENTITIES} i ON ${identityOn}`,
-        `LEFT JOIN ${DEVICE_OWNER} o ON b.customer_id IS NULL AND o.device_id = b.device_id`]
+        // 连接键写成 CASE 而不是在 ON 里另加 b.customer_id IS NULL：后者让 DuckDB 规划成嵌套循环连接，千万档扫码跑超 2 小时（#1518）
+        `LEFT JOIN ${DEVICE_OWNER} o ON o.device_id = CASE WHEN b.customer_id IS NULL THEN b.device_id END`]
       : [`INNER JOIN ${IDENTITIES} i ON ${identityOn}`]),
     ...joins,
     ...(where.length ? [`WHERE ${where.join('\n  AND ')}`] : []),
