@@ -289,4 +289,64 @@ describe('业务知识集中页', () => {
     expect(viewerHtml).not.toContain('应用标准模板包');
     expect((await viewer.post('/knowledge', { intent: 'apply-pack' })).status).toBe(403);
   }, 180_000); // 每个用例都跑 publishedIdentitySources（平均 26.8 s、中位 30.1 s，docs/test-plans/test-duration-report.md），还有 2 次登录与约 7 次请求，4 个 worker 并行时超过默认的 90 s
+
+  it('页头有「补全中文名称」按钮（#1539，仅管理员）：假模型按批回中文名称与说明，提交 302 回集中页带 labelsFilled 计数、页顶提示新建与跳过、新提案落在条目上；再点条目已带待审提议、不调模型', async () => {
+    await setup();
+    const admin = await loginAs(app, 'admin@acme.com'); // newTenant 开通的管理员
+
+    platformDefault();
+    // 目录里唯一没有中文名的条目是 metric:paid_revenue（标准字段的名称是中文标签）：一批一条，回中文名称与说明各成一条提议
+    const { f } = fakeLlm(f => app.setLlmFetch(f), (_n, body) => {
+      const batch = JSON.parse(body.messages[1]!.content) as { items: { id: string; name: string }[] };
+      return json({ items: batch.items.map(i => ({ targetId: i.id, alias: `${i.name}中文名`, note: `${i.name}的说明` })) });
+    });
+    let html = await pageOf(admin);
+    expect(html).toContain('name="intent" value="fill-labels"');
+    expect(html).toContain('补全中文名称');
+
+    let res = await admin.post('/knowledge', { intent: 'fill-labels' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/knowledge?labelsFilled=2&labelsSkipped=0');
+    html = await pageOf(admin, res.headers.get('location')!);
+    expect(html).toContain('已补全中文名称：新建 2 条提案，跳过 0 条');
+    expect(statOf(html, '待确认提案')).toBe('2');
+    expect(itemOf(groupOf(html, 'none'), TARGET)).toContain('2 条待确认');
+
+    // 条目已带待审的 alias / note 提议：调模型前剔光，不发请求、不新建（labelsFilled=0 不是 fresh=0，口径同服务）
+    res = await admin.post('/knowledge', { intent: 'fill-labels' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/knowledge?labelsFilled=0&labelsSkipped=0');
+    html = await pageOf(admin, res.headers.get('location')!);
+    expect(html).toContain('已补全中文名称：新建 0 条提案，跳过 0 条');
+    expect(f).toHaveBeenCalledTimes(1);
+  }, 180_000); // 每个用例都跑 publishedIdentitySources（平均 26.8 s、中位 30.1 s，docs/test-plans/test-duration-report.md），还有 1 次模型替身与约 6 次请求，4 个 worker 并行时超过默认的 90 s
+
+  it('没配模型服务时「补全中文名称」按钮禁用、旁边写明原因，直接提交 409 返回同样原因；数据工程师、分析师、查看者看不到按钮、直接提交 403', async () => {
+    await setup();
+    // 平台没配默认模型服务（租户也没配过：resetDb 之后没有租户级的模型服务行）
+    vi.stubEnv('LLM_BASE_URL', '');
+    vi.stubEnv('LLM_MODEL', '');
+    vi.stubEnv('LLM_API_KEY', '');
+    const admin = await loginAs(app, 'admin@acme.com');
+
+    const html = await pageOf(admin);
+    const at = html.indexOf('value="fill-labels"');
+    expect(at).toBeGreaterThan(-1);
+    // 按钮禁用：取 fill-labels 表单里那个 button 的完整开始标签（class 很长，disabled 在末尾）
+    const button = html.indexOf('<button', at);
+    expect(html.slice(button, html.indexOf('>', button) + 1)).toMatch(/ disabled(="")?( |>)/);
+    expect(html).toContain('未配置模型服务，请先到「模型服务」页配置'); // 旁边写明原因
+    const res = await admin.post('/knowledge', { intent: 'fill-labels' });
+    expect(res.status).toBe(409);
+    expect(decode(await res.text())).toMatch(/role="alert"[^>]*>[\s\S]*?未配置模型服务：请在「模型服务」页填写端点/);
+
+    // 数据工程师 / 分析师（页头有「粘贴导入」「应用标准模板包」但没有这个按钮）、查看者：提交 403
+    for (const email of ['de@acme.com', 'an@acme.com', 'view@acme.com']) {
+      const m = await loginAs(app, email);
+      const page = await pageOf(m);
+      expect(page).not.toContain('fill-labels');
+      expect(page).not.toContain('补全中文名称');
+      expect((await m.post('/knowledge', { intent: 'fill-labels' })).status).toBe(403);
+    }
+  }, 180_000); // 每个用例都跑 publishedIdentitySources（平均 26.8 s、中位 30.1 s，docs/test-plans/test-duration-report.md），还有 4 次登录与约 9 次请求，4 个 worker 并行时超过默认的 90 s
 });
