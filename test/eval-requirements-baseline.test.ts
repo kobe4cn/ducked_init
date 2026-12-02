@@ -2,11 +2,14 @@
 // toBaseline 把一个模型的汇总写成基线（runs 取 runs 数组长度、passed 是 3 次里过 2 次、knownFailing 从上一份基线原样保留，
 // #1507 起逐题带 group、按组写 groups，默认写基线保留上一份的留出组，holdoutOnly 反过来只重写留出组），
 // compareBaseline 判退步与多余追问的增加（knownFailing 的题不参与，基线没有的新题不算退步；#1507 起跳过留出题、
-// 多余追问的增量按组算只看人写题与调优集，旧格式基线把顶层 counts 当 human 组；#1508 起未判定的题单进 undetermined）。
+// 多余追问按组算只看人写题与调优集，旧格式基线把顶层 counts 当 human 组；#1508 起未判定的题单进 undetermined）。
+// #1509 起多余追问改成按比率比（overClarifyRate：分子是比到的组的多余追问之和、分母是这些组的题的 Σ有效运行数，
+// 只有更高才不通过）；退步题由 mergeRecheck（两轮相加、合计 6 次有效过 4 判通过）与 applyRecheck
+// （通过移出退步、未判定并入 undetermined、没跑到的留在退步）复核再判。
 // 只 import baseline.ts，不放进 eval-requirements-conversation.test.ts：那个文件顶层 beforeAll 要建评测租户，纯函数用例不想白等
 import { describe, expect, it } from 'vitest';
 import type { CaseSignals, ConversationRun, ModelSummary } from '../scripts/eval-requirements/conversation';
-import { compareBaseline, toBaseline, type Baseline } from '../scripts/eval-requirements/baseline';
+import { applyRecheck, compareBaseline, mergeRecheck, overClarifyRate, toBaseline, type Baseline } from '../scripts/eval-requirements/baseline';
 import type { CaseGroup } from '../scripts/eval-requirements/real-cases';
 import { planPromptVersion } from '../app/.server/assistant/tools';
 
@@ -58,20 +61,32 @@ const summary = (
   return { model: 'm', cases: cs, groups, counts: zeroCounts(overClarify), infraErrors: cs.reduce((n, c) => n + c.infraErrors, 0) };
 };
 
-describe('compareBaseline（#1453 验收标准 3）', () => {
+describe('compareBaseline（#1453 验收标准 3，#1509 起多余追问按比率）', () => {
   it('有题退步（基线过了、这次没过或没跑到）记进 regressions，ok 为假', () => {
     const regressed = compareBaseline(bl({ a: true, b: true }), bl({ a: false, b: true }));
-    expect(regressed).toMatchObject({ ok: false, regressions: ['a'], overClarifyDelta: 0 });
+    expect(regressed).toMatchObject({ ok: false, regressions: ['a'], overClarify: { worse: false } });
     // 这次没跑到这道题（cases 里没有）同样算退步
     const missing = compareBaseline(bl({ a: true }), bl({}));
     expect(missing).toMatchObject({ ok: false, regressions: ['a'] });
   });
 
-  it('多余追问比基线多时 overClarifyDelta 为正、ok 为假；持平与减少不记退步', () => {
-    const more = compareBaseline(bl({ a: true }, 1), bl({ a: true }, 3));
-    expect(more).toMatchObject({ ok: false, overClarifyDelta: 2, regressions: [] });
-    expect(compareBaseline(bl({ a: true }, 2), bl({ a: true }, 2)).ok).toBe(true);
-    expect(compareBaseline(bl({ a: true }, 3), bl({ a: true }, 1)).ok).toBe(true);
+  it('多余追问率比基线高时 ok 为假；分母不同但比率持平或更低、完全持平都不记（#1509 验收标准 2）', () => {
+    // 更高：基线两题 1/6、这次同两题 4/6
+    const higher = compareBaseline(bl({ a: true, b: true }, 1), toBaseline(summary({ a: 3, b: 3 }, 0, 3, {}, { human: 4 })));
+    expect(higher.overClarify).toMatchObject({ base: { count: 1, runs: 6 }, current: { count: 4, runs: 6 }, worse: true });
+    expect(higher.ok).toBe(false);
+    // 分母不同、比率持平：基线两题 1/6、这次四题 2/12——绝对次数变多不算退步（旧口径会误判）
+    const flat = compareBaseline(bl({ a: true, b: true }, 1), toBaseline(summary({ a: 3, b: 3, c: 3, d: 3 }, 0, 3, {}, { human: 2 })));
+    expect(flat.overClarify).toMatchObject({ base: { count: 1, runs: 6 }, current: { count: 2, runs: 12 }, worse: false });
+    expect(flat.ok).toBe(true);
+    // 分母不同、比率更低：基线两题 4/6、这次四题（多两道新题）5/12
+    expect(compareBaseline(bl({ a: true, b: true }, 4), toBaseline(summary({ a: 3, b: 3, c: 3, d: 3 }, 0, 3, {}, { human: 5 }))).ok).toBe(true);
+    // 完全持平：两边都是 2/6
+    const same = compareBaseline(bl({ a: true, b: true }, 2), toBaseline(summary({ a: 3, b: 3 }, 0, 3, {}, { human: 2 })));
+    expect(same).toMatchObject({ ok: true, regressions: [], overClarify: { base: { count: 2, runs: 6 }, current: { count: 2, runs: 6 }, worse: false } });
+    // 这次的分母是 0（3 次全碰上基础设施错误）时比率没有意义，不判
+    const noRuns = compareBaseline(bl({ a: true }, 1), toBaseline(summary({ a: 0 }, 0, 3, {}, { human: 0 }, { a: 3 })));
+    expect(noRuns.overClarify).toMatchObject({ current: { count: 0, runs: 0 }, worse: false });
   });
 
   it('knownFailing 里的题退步被忽略（#1436），其余题退步照算', () => {
@@ -82,30 +97,30 @@ describe('compareBaseline（#1453 验收标准 3）', () => {
   it('留出集的题退步、留出组多余追问变多都不判门槛失败（#1507 验收标准 2）', () => {
     const base = toBaseline(summary({ a: 3, h1: 3 }, 1, 3, { h1: 'holdout' }, { human: 1, holdout: 1 }));
     const current = toBaseline(summary({ a: 3, h1: 0 }, 1, 3, { h1: 'holdout' }, { human: 1, holdout: 4 }));
-    expect(compareBaseline(base, current)).toMatchObject({ ok: true, regressions: [], overClarifyDelta: 0 });
+    expect(compareBaseline(base, current)).toMatchObject({ ok: true, regressions: [], overClarify: { worse: false } });
     // 只有一方标了 holdout 同样跳过：基线里是普通题、这次按留出跑的，不参与比较
     const movedOut = toBaseline(summary({ h1: 0 }, 0, 3, { h1: 'holdout' }, { holdout: 2 }));
     expect(compareBaseline(bl({ h1: true }), movedOut)).toMatchObject({ ok: true, regressions: [] });
   });
 
-  it('旧格式基线（没有 group / groups）对上新格式当前结果：增量只算 human 组，新加的调优题不判失败（#1507）', () => {
+  it('旧格式基线（没有 group / groups）对上新格式当前结果：比率只比 human 组，新加的调优题不判失败（#1507、#1509）', () => {
     const old = bl({ a: true }, 2);
     const even = toBaseline(summary({ a: 3, t1: 3 }, 5, 3, { t1: 'tune' }, { human: 2, tune: 3 }));
-    expect(compareBaseline(old, even)).toMatchObject({ ok: true, regressions: [], overClarifyDelta: 0 });
-    // human 组本身变多才算：tune 再多也不记，human 从 2 到 4 记 +2
+    expect(compareBaseline(old, even)).toMatchObject({ ok: true, regressions: [], overClarify: { base: { count: 2, runs: 3 }, current: { count: 2, runs: 3 }, worse: false } });
+    // human 组本身变高才算：tune 再多也不记，human 从 2/3 到 4/3 判更高
     const worse = toBaseline(summary({ a: 3, t1: 3 }, 5, 3, { t1: 'tune' }, { human: 4, tune: 3 }));
-    expect(compareBaseline(old, worse)).toMatchObject({ ok: false, overClarifyDelta: 2 });
+    expect(compareBaseline(old, worse)).toMatchObject({ ok: false, overClarify: { current: { count: 4, runs: 3 }, worse: true } });
   });
 
   it('全部持平（基线没有、这次新增的题不参与比较）ok 为真、regressions 为空', () => {
     const same = compareBaseline(bl({ a: true, b: false }), bl({ a: true, b: false, c: true }));
-    expect(same).toMatchObject({ ok: true, regressions: [], overClarifyDelta: 0 });
+    expect(same).toMatchObject({ ok: true, regressions: [], overClarify: { worse: false } });
   });
 
   it('未判定的题进 undetermined、不进 regressions、ok 为假；knownFailing 的题未判定不算；旧基线缺字段按 false 读（#1508）', () => {
     // 基线过了 a、这次 a 的 3 次里 1 次基础设施错误（未判定）：不报「退步」，报「评测基础设施失败、请重跑」
     const current = toBaseline(summary({ a: 2 }, 0, 3, {}, {}, { a: 1 }));
-    expect(compareBaseline(bl({ a: true }), current)).toMatchObject({ ok: false, undetermined: ['a'], regressions: [], overClarifyDelta: 0 });
+    expect(compareBaseline(bl({ a: true }), current)).toMatchObject({ ok: false, undetermined: ['a'], regressions: [], overClarify: { worse: false } });
     // knownFailing 里的题未判定也不算基础设施失败
     expect(compareBaseline(bl({ a: true }, 0, ['a']), current)).toMatchObject({ ok: true, undetermined: [], regressions: [] });
     // 两边都是旧格式（没有 undetermined 字段）照常比：不报未判定
@@ -113,6 +128,67 @@ describe('compareBaseline（#1453 验收标准 3）', () => {
     // 退步与未判定同时有：各自都报
     const both = compareBaseline(bl({ a: true, b: true }), toBaseline(summary({ a: 2, b: 0 }, 0, 3, {}, {}, { a: 1 })));
     expect(both).toMatchObject({ ok: false, undetermined: ['a'], regressions: ['b'] });
+  });
+});
+
+describe('overClarifyRate（#1509 验收标准 2）', () => {
+  it('分子是比到的组的多余追问之和、分母是这些组的题的有效运行之和：holdout 不计、没标 group 的题按 human', () => {
+    const b = toBaseline(summary({ a: 2, t1: 1, h1: 3 }, 0, 3, { t1: 'tune', h1: 'holdout' }, { human: 1, tune: 2, holdout: 4 }));
+    expect(overClarifyRate(b)).toEqual({ count: 3, runs: 6 });
+    // 旧格式基线（没有 groups、各题也没有 group）：顶层 counts 就是 human 组
+    expect(overClarifyRate(bl({ a: true, b: false }, 2))).toEqual({ count: 2, runs: 6 });
+    // 分组集合由传入的 groups 决定（compareBaseline 拿基线有的组算两边）：只给 human 时 tune 的计数与题都不进
+    expect(overClarifyRate(b, ['human'])).toEqual({ count: 1, runs: 3 });
+  });
+});
+
+describe('mergeRecheck（#1509 验收标准 1）', () => {
+  /** 手写一条逐题结果：只看 passes 与 runs（3 次里过 2 的 passed 判定第一轮已经做过，复核只合并数字） */
+  const entry = (passes: number, runs: number) => ({ passes, runs, pass3: false, passed: false });
+
+  it('两轮的 passes / runs 相加，合计有效 ≥6 才判：过 ≥4 算通过、否则仍退步；有效 <6 或缺复核一轮按未判定', () => {
+    // 3+3 过 4：通过
+    expect(mergeRecheck(entry(1, 3), entry(3, 3))).toEqual({ passes: 4, runs: 6, verdict: 'pass' });
+    // 3+3 过 3：仍退步
+    expect(mergeRecheck(entry(1, 3), entry(2, 3))).toEqual({ passes: 3, runs: 6, verdict: 'regressed' });
+    // 3+2（复核那次碰上基础设施错误）：合计 5 次有效，未判定
+    expect(mergeRecheck(entry(2, 3), entry(1, 2))).toEqual({ passes: 3, runs: 5, verdict: 'undetermined' });
+    // 复核缺失（被跳过或抛错）：只有第一轮的 3 次有效，未判定
+    expect(mergeRecheck(entry(1, 3), undefined)).toEqual({ passes: 1, runs: 3, verdict: 'undetermined' });
+  });
+});
+
+describe('applyRecheck（#1509 验收标准 1）', () => {
+  it('复核通过移出 regressions、未判定并入 undetermined；这次没跑到的题不复核、留在 regressions', () => {
+    const base = bl({ a: true, b: true, c: true });
+    const current = toBaseline(summary({ a: 1, b: 1 })); // c 这次根本没跑到
+    const r = compareBaseline(base, current);
+    expect(r.regressions).toEqual(['a', 'b', 'c']);
+    // a 复核 3/3：合计 4/6 过 4，通过；b 复核那次 1 次基础设施错误：合计 5 次有效，未判定
+    const recheck = toBaseline(summary({ a: 3, b: 1 }, 0, 3, {}, {}, { b: 1 }));
+    const merged = applyRecheck(r, current, recheck);
+    expect(merged.rechecks).toEqual([
+      { id: 'a', passes: 4, runs: 6, verdict: 'pass' },
+      { id: 'b', passes: 2, runs: 5, verdict: 'undetermined' },
+    ]);
+    expect(merged.regressions).toEqual(['c']);
+    expect(merged.undetermined).toEqual(['b']);
+    expect(merged.ok).toBe(false);
+  });
+
+  it('复核全过时移出退步、ok 为真（多余追问率没有变高）', () => {
+    const base = bl({ a: true });
+    const current = toBaseline(summary({ a: 1 }));
+    const merged = applyRecheck(compareBaseline(base, current), current, toBaseline(summary({ a: 3 })));
+    expect(merged).toMatchObject({ ok: true, regressions: [], undetermined: [], rechecks: [{ id: 'a', passes: 4, runs: 6, verdict: 'pass' }] });
+  });
+
+  it('复核一轮为 null（被跳过或抛错）：这次跑到了的退步题都按未判定', () => {
+    const base = bl({ a: true, c: true });
+    const current = toBaseline(summary({ a: 1 })); // c 没跑到，留在 regressions
+    const merged = applyRecheck(compareBaseline(base, current), current, null);
+    expect(merged).toMatchObject({ ok: false, regressions: ['c'], undetermined: ['a'] });
+    expect(merged.rechecks).toEqual([{ id: 'a', passes: 1, runs: 3, verdict: 'undetermined' }]);
   });
 });
 
@@ -180,6 +256,6 @@ describe('toBaseline（#1453 验收标准 1）', () => {
     expect(b.cases.a).toMatchObject({ group: 'human', passed: true });
     expect(b.cases.b).toMatchObject({ group: 'human', passed: false });
     const current = toBaseline(summary({ a: 3, b: 1 }, 3, 3, {}, { human: 3 }));
-    expect(compareBaseline(b, current)).toMatchObject({ ok: false, overClarifyDelta: 2 });
+    expect(compareBaseline(b, current)).toMatchObject({ ok: false, overClarify: { worse: true } });
   });
 });

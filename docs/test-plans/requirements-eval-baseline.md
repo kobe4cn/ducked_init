@@ -110,12 +110,6 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 
 #1467–#1472、#1484、#1486、#1499 合并后重记的基线，替换下面的首版。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`。knownFailing 按本次结果重写（3 次里过不了 2 次的题），没有沿用首版的名单。控费起见（2026-12-01 起门槛只跑 qwen4-max 对话评测），这一版没有重跑单次评测。这一版写于 #1507 之前（基线只有人写题的旧格式）；#1507 起对话评测分「人写题 / 真实题·调优 / 真实题·留出」三组，默认题集 = 人写题 + 调优，留出集单列在 `--holdout` 跑出来的 `groups.holdout` 里、不进 Sandcastle 门槛。
 
-### 基础设施错误与未判定（#1508）
-
-模型服务的瞬时错误（transient 的 `LlmError`：连接超时、拒绝连接、429、5xx、单次调用超时）不算模型判错：`assistantTurn` 在返回 `ERROR_REPLY` 时把原始 `LlmError` 挂在 `modelError`、转 422 的 `AssistantError` 把它作为 `cause` 带出；评测层（`runConversationCase`）据此把这次运行记成 `infraError`——不算通过也不算不通过、不进四项计数，也不列进「不过的每次各一行」。驱动循环对这样的运行**原样重跑，最多再跑 2 次**（`INFRA_RETRIES`，日志写「第 i 次（基础设施错误重跑 k）」），重跑成功的那次替代它；连这次在内 3 次尝试都失败才把带 `infraError` 的运行记进结果，逐题与按组的汇总里单列「基础设施错误 N 次」。非 transient 的错误（如 400 不支持工具调用）照旧记 `failed`，算模型 / 配置失败。
-
-有效运行（3 次里去掉基础设施错误）不足 3 次的题标**未判定**（`undetermined`）：写基线时 `runs` 记有效运行数、`passed` 记 false、逐题带 `infraErrors` / `undetermined`（顶层另带 `infraErrors` 合计；旧基线没有这些字段，读时按 0 / false）；`--write-baseline` 会打印「&lt;模型&gt;：X 未判定（基础设施错误），基线里记为未通过」。`--compare-baseline` 碰到未判定的题不报「退步」，输出行（仍以 `<模型>：` 开头）第一项写「评测基础设施失败、请重跑（未判定 …）」并以非 0 退出——knownFailing 里的题未判定不算。
-
 ```sh
 pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-plus   # 每题 3 次，2/3 算过；结果 out/2026-12-01T14-44-37-919Z-conversation.json
 ```
@@ -148,6 +142,18 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 **pl2-draft-def**：同日 adb64563 上的一轮两个模型都是 0/3，全部是模式对、被判必须追问——#1484 起按原话判歧义，原话「天猫渠道」把 order / consent / touch 三个「渠道」字段判成一组。#1499 只对字段组放宽：新建定义选中其一、其余都显式排除时补未确认假设，不再追问；本版 qwen4-max 回到 2/3。qwen-plus 仍 0/3：2 次没出完整计划，1 次没把另两个渠道字段列进 excluded（不满足豁免条件，按设计仍追问）。
 
 **qwen-plus 波动大**：同一天 adb64563 那一轮 qwen-plus 是 8/14（pl3 3/3、pl4 2/3、pl5 2/3、active 3/3、purchase-frequency 3/3），本版 4/14，题间分数在 0–3 之间来回。qwen-plus 只作参考、不进门槛，knownFailing 记了 10 题。
+
+### 基础设施错误与未判定（#1508）
+
+模型服务的瞬时错误（transient 的 `LlmError`：连接超时、拒绝连接、429、5xx、单次调用超时）不算模型判错：`assistantTurn` 在返回 `ERROR_REPLY` 时把原始 `LlmError` 挂在 `modelError`、转 422 的 `AssistantError` 把它作为 `cause` 带出；评测层（`runConversationCase`）据此把这次运行记成 `infraError`——不算通过也不算不通过、不进四项计数，也不列进「不过的每次各一行」。驱动循环对这样的运行**原样重跑，最多再跑 2 次**（`INFRA_RETRIES`，日志写「第 i 次（基础设施错误重跑 k）」），重跑成功的那次替代它；连这次在内 3 次尝试都失败才把带 `infraError` 的运行记进结果，逐题与按组的汇总里单列「基础设施错误 N 次」。非 transient 的错误（如 400 不支持工具调用）照旧记 `failed`，算模型 / 配置失败。
+
+有效运行（3 次里去掉基础设施错误）不足 3 次的题标**未判定**（`undetermined`）：写基线时 `runs` 记有效运行数、`passed` 记 false、逐题带 `infraErrors` / `undetermined`（顶层另带 `infraErrors` 合计；旧基线没有这些字段，读时按 0 / false）；`--write-baseline` 会打印「&lt;模型&gt;：X 未判定（基础设施错误），基线里记为未通过」。`--compare-baseline` 碰到未判定的题不报「退步」，输出行（仍以 `<模型>：` 开头）第一项写「评测基础设施失败、请重跑（未判定 …）」并以非 0 退出——knownFailing 里的题未判定不算。
+
+### 复核与多余追问率（#1509）
+
+`--compare-baseline` 第一轮比完不直接判退步，先**复核**：退步题（`regressions`）不超过 3 道（`RECHECK_MAX_CASES`）且这次跑到了的，逐模型再跑一轮（每题 3 次，`runConversationEval(model, ids)` 只传本模型；`runConversationEval` 可以重复调用——finally 里的 `closeDb()` 会把连接池置空、下次重建，评测租户复用同一个）。两轮合计**6 次有效运行里过 ≥4 次**就算通过、移出退步；过不了仍算退步；合计有效不足 6 次（复核那次也碰上基础设施错误）沿 #1508 判未判定、报「评测基础设施失败、请重跑」。复核抛错或被跳过（返回 null）同样按未判定处理。退步题**超过 3 道时不复核**——真退步太多，复核只会多花模型费用——直接报退步并注明「退步题超过 3 道，未复核」；这次根本没跑到的题无从再跑，留在退步里。每道复核过的题在总结行之前各打一行「&lt;模型&gt;：复核 &lt;题&gt;：6 次过 n 次，通过 / 仍退步」（未判定写「有效 n 次，未判定」，之后进总结行的未判定列表），行首仍带 `<模型>：`，门槛的 grep（`GATE_EVAL_SCRIPT`）照常带出。
+
+多余追问的比较改成**按比率**，不再比绝对次数——题数（分母）变了以后绝对次数没有可比性。沿用 #1507 的分组口径：只看人写题与调优集、基线里有这一组才比（旧基线没有 groups 时只比 human 组）；分子是比到的组的多余追问次数之和，分母是这些组的题的 Σ有效运行数（`overClarifyRate`，留出题一律不计、没标 group 的旧基线题按 human 算），与基线同样算出的比率比，**只有更高才算不通过**（交叉相乘比较避免浮点，任一方分母为 0 不判）。比率只用第一轮全量运行算，复核运行不计入。总结行的括号写「多余追问率 a/b → c/d」（a/b 是基线、c/d 是这次）。
 
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 

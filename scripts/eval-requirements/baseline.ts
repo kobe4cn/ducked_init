@@ -78,26 +78,94 @@ export function toBaseline(summary: ModelSummary, prev?: Baseline, opts: { holdo
 /** 一份基线里某一组的四项计数（#1507）：新格式从 groups 取，旧格式没有 groups 时顶层 counts 就是 human 组 */
 const countsOf = (b: Baseline, g: CaseGroup): CaseSignals | null => b.groups?.[g]?.counts ?? (g === 'human' && !b.groups ? b.counts : null);
 
+/** 多余追问率（#1509）：分子是比到的组的多余追问次数之和，分母是这些组的题的 Σ有效运行数（留出题一律不计，
+ *  没标 group 的题按 human 算——旧基线的题都没有这个字段）。groups 缺省取这份基线里有的组；比较时由基线的组算两边，
+ *  新加的调优题不会把旧基线判失败（沿用 #1507 的分组口径） */
+export function overClarifyRate(b: Baseline, groups: readonly CaseGroup[] = (['human', 'tune'] as const).filter(g => countsOf(b, g) !== null)): { count: number; runs: number } {
+  let count = 0;
+  let runs = 0;
+  for (const g of groups) {
+    const c = countsOf(b, g);
+    if (c) count += c.overClarify;
+  }
+  for (const c of Object.values(b.cases)) {
+    // 留出题一律不计（groups 由调用方给，防混进 holdout）；旧基线的题没有 group 字段，按 human 算
+    if (c.group !== 'holdout' && groups.includes(c.group ?? 'human')) runs += c.runs;
+  }
+  return { count, runs };
+}
+
 /** 基线与这一轮的比较（纯函数）：基线里过了、这次没过的题算退步（这次没跑到也算）；基线没有、这次新增的题不算。
- *  knownFailing 里的题退步被忽略；多余追问比基线多也算不通过（减少与持平不记）。
- *  #1507 起留出集不进门槛：任一方标了 holdout 的题跳过，多余追问的增量按组算——只看人写题与调优集，且只有基线里有这一组才比，
- *  这样新加的调优题不会让旧基线判失败；旧基线没有 groups 时拿 base.counts 与 current 的 human 组比。
+ *  knownFailing 里的题退步被忽略；多余追问按「每次有效运行的多余追问率」与基线比、只有更高才算不通过（#1509 起不再比绝对次数——
+ *  题数变了以后绝对次数没有可比性；沿用 #1507 的分组口径：只看人写题与调优集，且只有基线里有这一组才比，旧基线没有 groups 时
+ *  拿 base.counts 与 current 的 human 组比）。#1507 起留出集不进门槛：任一方标了 holdout 的题跳过。
  *  #1508 起未判定的题（这次有效运行不足 3 次）不进 regressions——那不是模型的退步——单进 undetermined，非空时 ok 为假，
  *  提示评测基础设施失败、请重跑；knownFailing 的题未判定不算；旧基线没有这些字段按 0 / false 读 */
-export function compareBaseline(base: Baseline, current: Baseline): { ok: boolean; regressions: string[]; overClarifyDelta: number; undetermined: string[] } {
+export function compareBaseline(base: Baseline, current: Baseline): {
+  ok: boolean;
+  regressions: string[];
+  undetermined: string[];
+  overClarify: { base: { count: number; runs: number }; current: { count: number; runs: number }; worse: boolean };
+} {
   const regressions = Object.keys(base.cases)
     .filter(id => !base.knownFailing.includes(id) && base.cases[id]!.passed && !current.cases[id]?.passed)
     .filter(id => base.cases[id]!.group !== 'holdout' && current.cases[id]?.group !== 'holdout')
     .filter(id => !current.cases[id]?.undetermined);
   const undetermined = Object.keys(current.cases)
     .filter(id => current.cases[id]!.undetermined && !base.knownFailing.includes(id));
-  let overClarifyDelta = 0;
-  for (const g of ['human', 'tune'] as const) {
-    const b = countsOf(base, g);
-    const c = countsOf(current, g);
-    if (b && c) overClarifyDelta += c.overClarify - b.overClarify;
+  // 比率的分组集合由基线决定，再算到这一轮上；交叉相乘比较避免浮点，任一方分母为 0（没跑成有效运行）不判
+  const groups = (['human', 'tune'] as const).filter(g => countsOf(base, g) !== null);
+  const b = overClarifyRate(base, groups);
+  const c = overClarifyRate(current, groups);
+  const worse = b.runs > 0 && c.runs > 0 && c.count * b.runs > b.count * c.runs;
+  return { ok: regressions.length === 0 && undetermined.length === 0 && !worse, regressions, undetermined, overClarify: { base: b, current: c, worse } };
+}
+
+/** 复核的题数上限（#1509）：退步题超过这个数时不复核——真退步太多，复核只会多花模型费用，直接报退步 */
+export const RECHECK_MAX_CASES = 3;
+
+/** 一道题的复核结果：两轮合计的通过与有效运行次数、与判出的结论 */
+export interface RecheckResult {
+  id: string;
+  passes: number;
+  runs: number;
+  verdict: 'pass' | 'regressed' | 'undetermined';
+}
+
+/** 复核的合并（#1509，纯函数）：第一轮与复核两轮的 passes / runs 相加（缺的一方按 0——复核被跳过或抛错时整轮为
+ *  undefined、没跑到的题只剩第一轮）。合计有效运行 ≥6 才判（RUNS_PER_MODEL 是 3，两轮全跑成正好 6）：过 ≥4 算通过、
+ *  过不了仍退步；有效不足 6 次（复核也碰上基础设施错误）沿 #1508 判未判定 */
+export function mergeRecheck(first: Baseline['cases'][string] | undefined, recheck: Baseline['cases'][string] | undefined): Omit<RecheckResult, 'id'> {
+  const passes = (first?.passes ?? 0) + (recheck?.passes ?? 0);
+  const runs = (first?.runs ?? 0) + (recheck?.runs ?? 0);
+  let verdict: RecheckResult['verdict'];
+  if (runs < 6) verdict = 'undetermined';
+  else if (passes >= 4) verdict = 'pass';
+  else verdict = 'regressed';
+  return { passes, runs, verdict };
+}
+
+/** 把复核一轮合并进比较结果（#1509，纯函数）：只复核 regressions 里这次跑到了的题（这次根本没跑到的无从再跑，
+ *  留在退步里）；通过移出 regressions，未判定移出 regressions 并并入 undetermined（沿用 #1508 的「评测基础设施失败、
+ *  请重跑」）。多余追问率不重算——只用第一轮全量运行，复核运行不计入。返回前按同一口径重算 ok */
+export function applyRecheck(
+  r: ReturnType<typeof compareBaseline>,
+  current: Baseline,
+  recheck: Baseline | null,
+): { ok: boolean; regressions: string[]; undetermined: string[]; rechecks: RecheckResult[] } {
+  const rechecks: RecheckResult[] = [];
+  const passed = new Set<string>();
+  const undetermined = [...r.undetermined];
+  for (const id of r.regressions) {
+    const first = current.cases[id];
+    if (!first) continue;
+    const m = mergeRecheck(first, recheck?.cases[id]);
+    rechecks.push({ id, ...m });
+    if (m.verdict === 'pass') passed.add(id);
+    else if (m.verdict === 'undetermined') undetermined.push(id);
   }
-  return { ok: regressions.length === 0 && overClarifyDelta <= 0 && undetermined.length === 0, regressions, overClarifyDelta, undetermined };
+  const regressions = r.regressions.filter(id => !passed.has(id) && !undetermined.includes(id));
+  return { ok: regressions.length === 0 && undetermined.length === 0 && !r.overClarify.worse, regressions, undetermined, rechecks };
 }
 
 /** 当前提交的短哈希（git 不可用时为 null）：写进基线，方便对照数字是哪次提交跑出来的 */
