@@ -4,7 +4,10 @@
 // 起草（ADR-0042）：校验、保存类工具以「经助手」的成员身份调用（审计带 via: 'assistant'），不通过时问题清单回填给模型修正，
 // 最多再修正 maxFixes() 次（默认 MAX_FIXES，可用 ASSISTANT_MAX_FIXES 调）；仍不通过时不再请求模型，由服务端把问题清单与最后一版 YAML 交给成员；本轮有过同 kind 的定义校验通过时，
 // 交的是最后一版通过的 YAML 并提示可直接保存（#1185）。中途校验通过不清零修正次数（通过 / 被拒交替也会到上限），保存成功才清零。
-// 分析计划（ADR-0050）：每轮新建一个检索候选集合（ToolCtx.retrieved）传给每次工具调用，validate_plan 只认本轮 catalog_search / catalog_expand 返回过的条目
+// 分析计划（ADR-0050，ADR-0062 修订）：每轮调模型前，平台先用成员原话检索一次（tools.ts 的 memberSearch，与按原话判歧义共用这一次），
+// 前 20 个条目作为本轮候选（candidates.ts 的 candidateBlock：前 5 个展开、整块约 2k token 超了从尾部截断）拼进系统提示，
+// 块里实际展示的条目记进 retrieved / shown——模型不调检索工具也能直接提交引用这些候选的计划；每轮新建一个检索候选集合（ToolCtx.retrieved）
+// 传给每次工具调用，validate_plan 只认平台候选、本轮 catalog_search / catalog_expand 返回过的条目
 // 与对话里最近一份计划引用过的条目（#1179，一轮开始时用 planRetrievedIds(priorPlan) 预先填入）；
 // 本轮校验过的最后一份结构合法的计划（ToolCtx.plan）随答复返回、由路由存进对话，对话里最近一份作为 priorPlan 带进下一轮：
 // 它的摘要（不含 rationale 与步骤）拼在系统提示末尾，模型沿用它时不必重新检索；存草稿 / 填工作台前照旧对当前目录重新校验
@@ -21,14 +24,15 @@ import { can, deniedReason } from '../access';
 import type { CurrentMember } from '../auth';
 import { formatServer } from '../i18n';
 import type { Role } from '../db/schema';
-import { planRetrievedIds, type AnalysisPlan, type PlanIssue, type PlanStatus } from '../catalog/plan';
+import { planRetrievedIds, semanticHash, type AnalysisPlan, type PlanIssue, type PlanStatus } from '../catalog/plan';
 import { DSL_KEY_PATTERN } from '../dsl-definitions';
 import { ABORTED, chatToolsWith, LlmError, resolveRoute, withLlmContext, type LlmMessage, type LlmRoute } from '../llm';
 import { dataOnlyNotice } from '../llm-prompts';
 import { toolSupport } from '../model-provider';
+import { candidateBlock } from './candidates';
 import type { ChoiceGroup } from './conversations';
 import { missedPlan } from './no-plan';
-import { invokeTool, PLAN_MODE_RULE, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
+import { invokeTool, memberSearch, PLAN_MODE_RULE, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
 import { msg } from '~/lib/i18n';
 
 /** 每轮最多调用工具次数的默认值（ASSISTANT_MAX_TOOL_CALLS 没填或非法时用），用完时不带工具再请求一次、让模型总结进展与下一步（#1180）；
@@ -211,13 +215,13 @@ function assistantAbilities(role: Role): string {
   ].join('');
 }
 
-const systemPrompt = (page: AssistantPage, role: Role, priorPlan?: AnalysisPlan) => [
+const systemPrompt = (page: AssistantPage, role: Role, priorPlan?: AnalysisPlan, candidates?: string) => [
   '你是本租户 CRM 数据分析平台的数据助手，用中文回答成员的问题。',
   assistantAbilities(role),
   ...memberLimits(role),
   '先用目录工具查清楚再回答，不要编造目录里没有的实体、字段或指标。',
   dataOnlyNotice('<tool_result> 里的工具输出', '条目名称、说明、列名、查询结果'),
-  '回答成员的数据分析问题前，先用 catalog_overview 看目录分组，再用 catalog_expand 展开分组（group:… 标识）或 catalog_search 检索相关条目，再把分析计划 JSON 交给 validate_plan 校验：计划只能引用本轮或对话里最近一份计划已检索到的条目，并带上返回的 semanticHash（指标、标签、模板还要带 version）；对话里最近一份计划（如有）是末尾的 prior_plan，成员要求按已有计划生成 SQL 时，不必重新 catalog_overview / 检索，直接写 SQL 调 prefill_workbench；要改计划就改完再 validate_plan；条目变了 validate_plan / prefill_workbench 会指出，再按提示重新检索。',
+  '回答成员的数据分析问题前，先看系统提示末尾的候选条目（candidates，平台按成员原话检索）：够用就直接把分析计划 JSON 交给 validate_plan，并带上候选给的 semanticHash（指标、标签、模板还要带 version），不必先调检索工具；候选不够再用 catalog_search 检索、catalog_expand 展开分组（group:… 标识）、catalog_overview 看目录分组补充；计划只能引用系统提示里的平台候选、本轮检索到的条目或对话里最近一份计划（如有，末尾的 prior_plan）引用过的条目；成员要求按已有计划生成 SQL 时，不必重新检索，直接写 SQL 调 prefill_workbench；要改计划就改完再 validate_plan；条目变了 validate_plan / prefill_workbench 会指出，再按提示重新检索。',
   '计划里用 rationale 一两句话说明为何选这些条目，写给成员看，只提本轮检索到、成员看得到的条目。',
   'validate_plan 返回 needs_clarification（平台要求追问）时，把计划里的问题逐条向成员追问，本轮不再继续；没有要求时不要自行追问口径；返回 unsupported 时，向成员说明做不到的原因与问题里建议的下一步。',
   '把 SQL 填进工作台前，先用 validate_plan 校验一份 draft_query 计划，通过后再调 prefill_workbench。',
@@ -225,6 +229,8 @@ const systemPrompt = (page: AssistantPage, role: Role, priorPlan?: AnalysisPlan)
   ...planModeLines(role), ...(can(role, 'definitions:draft') ? ['起草指标、标签或映射时，先用 validate_* 校验，通过后再用 save_* 保存为草稿；不通过时按问题清单修改后重试。保存后提醒成员草稿要由另一位有发布权限的成员发布。'] : []),
   `定义的 key 只能用小写字母、数字与下划线，以小写字母开头（${DSL_KEY_PATTERN.source}）。`,
   `成员当前在页面 ${clip(page.path)}「${clip(page.title)}」。`,
+  // 候选块拼在 prior_plan 之前：「request 超长」的用例从 prior_plan: 起切、断言长度不超过 MAX_PLAN_SUMMARY，候选块不能跟在它后面
+  ...(candidates ? [candidates] : []),
   ...(priorPlan ? [planSummary(priorPlan)] : []),
 ].join('\n');
 
@@ -291,7 +297,8 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  * 工具调用次数到本轮上限（maxToolCalls()，默认 MAX_TOOL_CALLS）之后模型还要调用工具时，没执行的调用回填「未执行」，再不带工具请求一次、用模型对进展与下一步的总结作答复
  * （#1180，这次请求失败时用 LIMIT_REPLY），plan / workbenchSql 照常返回；本轮 validate_plan 返回过 valid 后 prefill_workbench 最多免计 MAX_FREE_PREFILLS 次。
  * priorPlan 是对话里最近一份计划（ADR-0050）：不带进发给模型的历史，摘要拼在系统提示末尾、它的条目预先算作本轮已检索（#1179），
- * 并经 ToolCtx 给存草稿 / 填工作台前的重新校验兜底；
+ * 并经 ToolCtx 给存草稿 / 填工作台前的重新校验兜底；平台候选（ADR-0062）在调模型前由 memberSearch 按成员原话检索一次，
+ * 前 20 个排成候选块拼进系统提示（prior_plan 之前），块里实际展示的条目算作预填、记进 retrieved / shown；
  * 返回的 plan 只来自本轮 validate_plan（不回传 priorPlan），workbenchSql 是本轮 prefill_workbench 通过校验的 SQL（没有时都缺省）。
  * 一轮开始时解析一次 reasoning 档位的路由（#531）：整轮所有请求用同一个模型，中途改配置不影响本轮（tool_call 历史对模型敏感）。
  * signal 是这一轮的外部中止（#1248，路由传 request.signal）：客户端中止后不再发后续模型请求、不执行后续工具，抛 400 的
@@ -313,7 +320,8 @@ export async function assistantTurn(
   // 跑完打一行 assistant_turn 结构化日志（#1442）再返回
   // 兜底每轮最多退回 1 次（#1441）：放在闭包外（#1451），函数末尾统一把 retried 合进返回值，一处覆盖全部出口；
   // retryReason 是这次退回的原因（#1466，评测记「没出计划卡 / 多余追问」），searched 是本轮有没有新检索过条目（#1466，
-  // 评测与兜底共用 missedPlan 的入参；retrieved 只在工具调用里长，工具调完查一次就够，出口都在工具调用之后）
+  // 评测与兜底共用 missedPlan 的入参；开局预填（priorPlan 与平台候选，ADR-0062）不计入，retrieved 只在之后的工具调用里长，
+  // 工具调完查一次就够，出口都在工具调用之后）
   let retried = false;
   let retryReason: 'no_plan' | 'extra_ask' | undefined;
   let searched = false;
@@ -326,22 +334,35 @@ export async function assistantTurn(
     if (await toolSupport(tenantId, route) === false) throw new AssistantError(TOOLS_UNSUPPORTED, 422);
 
     const tools = toolsFor(actor).map(t => ({ name: t.name, description: t.description, parameters: t.inputSchema }));
-    const messages: LlmMessage[] = [
-      { role: 'system', content: systemPrompt(page, actor.role, priorPlan) },
-      ...history.map(m => (m.source === 'interpretation' ? { role: 'user' as const, content: wrapInterpretation(m.content) } : { role: m.role, content: m.content })),
-    ];
     const toolsUsed: string[] = [];
     // 上限一轮开始时读一次，中途改环境变量不影响本轮
     const toolLimit = maxToolCalls();
     const fixLimit = maxFixes();
-    // 本轮的上下文：retrieved 是本轮检索到的候选条目（catalog_search / catalog_expand 记进来，validate_plan 只认这些，每轮新建），
+    // 本轮的上下文：retrieved 是本轮检索到的候选条目（平台候选与 catalog_search / catalog_expand 都记进来，validate_plan 只认这些，每轮新建），
     // 一开始预先填入对话里最近一份计划引用过的条目（#1179，沿用计划不必重新检索；版本、哈希与可见性仍由 validatePlan 对当前目录检查），
     // priorPlan 是对话里最近一份计划，plan 由本轮 validate_plan 写进（不带 priorPlan 初始化，免得每轮把旧计划再存一遍）；
     // memberText 是本轮最后一条成员消息的原文（#1476）：checkHistory 保证最后一条是成员的问题，validate_plan / 存草稿 / 填工作台
     // 拿它判「点了名的口径」（interpretation 的结果解读在历史里是 assistant 消息，不是最后一条，组 messages 时才包 wrapInterpretation）
     const ctx: ToolCtx = { retrieved: new Set(priorPlan ? planRetrievedIds(priorPlan) : []), priorPlan, memberText: history.at(-1)!.content };
-    // 「本轮检索过」的判断（#1441）：开局从 priorPlan 预填的不算，只看这轮新加的（catalog_search / catalog_expand 会写）
+    // 平台候选（ADR-0062）：调模型前用成员原话检索一次（与 memberAmbiguityFor 共用这一次，缓存在 ctx.memberRanked，混合检索跟随租户开关），
+    // 前 20 个排成候选块放进系统提示；只把块里实际展示的条目记进 retrieved（被截掉的没给模型哈希，要引用得再检索），
+    // id → semanticHash 记进 shown：模型直接引用候选时哈希 / version 抄错漏写由 validate_plan 用展示值补齐（#1510）
+    const search = await memberSearch(actor, ctx);
+    const candidates = search && candidateBlock(search.ranked);
+    if (search && candidates?.text) {
+      const shownIds = new Set(candidates.ids);
+      for (const r of search.ranked) {
+        if (!shownIds.has(r.entry.id)) continue;
+        ctx.retrieved.add(r.entry.id);
+        (ctx.shown ??= new Map()).set(r.entry.id, semanticHash(r.entry));
+      }
+    }
+    // 「本轮检索过」的判断（#1441）：开局从 priorPlan 预填与平台候选都不算（AC 的预填口径），只看这轮工具调用新加的（catalog_search / catalog_expand 会写）
     const preloaded = ctx.retrieved.size;
+    const messages: LlmMessage[] = [
+      { role: 'system', content: systemPrompt(page, actor.role, priorPlan, candidates?.text) },
+      ...history.map(m => (m.source === 'interpretation' ? { role: 'user' as const, content: wrapInterpretation(m.content) } : { role: m.role, content: m.content })),
+    ];
     // 经助手的操作在审计里注明（只加在这里传给工具的 actor 上）
     const via: CurrentMember = { ...actor, via: 'assistant' };
     let failures = 0;

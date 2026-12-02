@@ -15,7 +15,7 @@
 // prefill_workbench（#424 选 A）把 draft_query 计划写好的 SQL 准备填进工作台：同样对最新目录重新校验计划（没有计划时拒绝，与存草稿不同），
 // SQL 经 checkDraftedSql 按工作台白名单检查、不执行（ADR-0043），通过后经 ToolCtx.workbenchSql 随本轮返回，由成员自己执行；它不对外开放（external: false，外部没有计划上下文）。
 // 这三处校验（validate_plan、存草稿、填工作台）都带成员本轮原话（ToolCtx.memberText，#1476）：口径点名判原话，派生的 unknown 不追问；
-// validate_plan 判歧义也以原话为准（#1484）：有原话时按原话对当前目录做一次与 catalog_search 同源的歧义判定（混合检索同样跟随租户开关，条目不记进 retrieved），
+// validate_plan 判歧义也以原话为准（#1484）：有原话时按原话对当前目录做一次与 catalog_search 同源的歧义判定（混合检索同样跟随租户开关，候选由助手循环记进 retrieved，ADR-0062），
 // 与最后一次检索的判定合并后传给 validatePlan——模型没调 catalog_search 或检索词不含歧义词时，原话判出的组照样触发必须追问
 import { Ajv, type ValidateFunction } from 'ajv';
 import { createHash } from 'node:crypto';
@@ -92,8 +92,10 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * 与 ambiguity（最后一次 catalog_search 的结果）经 mergeAmbiguity 合并后才传给 validatePlan，原话判出的组不进 ambiguity
  * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043）
  * shown 是本轮目录工具展示过的条目 id → 展示时的语义哈希（#1510）：模型抄 64 位哈希容易抄错，本轮刚展示过的条目哈希只可能是抄错，
- * validate_plan 用它把计划里写错 / 漏写的 semanticHash（和漏写的 version）补成展示的值再校验；助手循环预载的上一份计划条目只进 retrieved，不进 shown */
-export interface ToolCtx { retrieved: Set<string>; shown?: Map<string, string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity }
+ * validate_plan 用它把计划里写错 / 漏写的 semanticHash（和漏写的 version）补成展示的值再校验；助手循环预载的上一份计划条目只进 retrieved，不进 shown
+ * memberRanked 是按成员原话检索的结果缓存（ADR-0062）：助手循环开局做一次平台候选检索、memberAmbiguityFor 复用同一次（一轮只算一次），
+ * 条目由助手循环（不是这里）记进 retrieved / shown */
+export interface ToolCtx { retrieved: Set<string>; shown?: Map<string, string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity; memberRanked?: { ranked: Ranked[]; fallback: boolean } }
 
 /** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
  * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
@@ -103,21 +105,35 @@ const TEXT = { type: 'string' };
 /** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
 const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
 
-/** 按成员原话对当前目录做一次歧义判定（#1484）：validate_plan 判「必须追问」不依赖模型有没有调 catalog_search、用什么检索词——
- * 有原话时照 catalog_search 的做法检索原话（混合检索跟随租户的 hybrid_search，#1534），判定用同一个 judgeAmbiguity（ADR-0047）；
- * 检索排到的条目不记进 retrieved（没被模型看过，不该进计划的候选集合）；投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
- * 结果缓存在 ctx.memberAmbiguity，一轮只算一次；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
-const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<Ambiguity | undefined> => {
+/** 按成员原话检索当前目录（ADR-0062，#1484）：助手循环每轮开局用成员原话（ctx.memberText）做一次平台候选检索，
+ * memberAmbiguityFor 复用同一次——照 catalog_search 的做法（空间点名 → spaceIds、catalogFor 的按角色裁剪目录、
+ * 混合检索跟随租户的 hybrid_search，#1534；limit 不传默认 20，正是候选条数）。结果缓存在 ctx.memberRanked，一轮只算一次
+ * （兜底重试属于同一轮，不会重复检索）；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
+export const memberSearch = async (actor: CurrentMember, ctx?: ToolCtx): Promise<{ ranked: Ranked[]; fallback: boolean } | undefined> => {
   const memberText = ctx?.memberText;
   if (!memberText) return undefined;
-  if (!ctx.memberAmbiguity) {
+  if (!ctx.memberRanked) {
     const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
       .filter(s => memberText.includes(s.name)).map(s => s.id);
     const c = await catalogFor(actor);
     const [tenant] = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(eq(tenants.id, actor.tenant.id));
     const { ranked, fallback } = await rankedSearch(actor.tenant.id, visibilityClass(actor.role), c, memberText,
       { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: tenant?.hybridSearch ?? false });
-    const { ambiguous, groups, defaults } = fallback ? NO_AMBIGUITY : judgeAmbiguity(ranked, c, memberText);
+    ctx.memberRanked = { ranked, fallback };
+  }
+  return ctx.memberRanked;
+};
+
+/** 按成员原话对当前目录做一次歧义判定（#1484）：validate_plan 判「必须追问」不依赖模型有没有调 catalog_search、用什么检索词——
+ * 检索与平台候选共用 memberSearch 的同一次结果，判定用同一个 judgeAmbiguity（ADR-0047）；
+ * 排到的条目由助手循环作为平台候选记进 retrieved（ADR-0062），这里不记；投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
+ * 结果缓存在 ctx.memberAmbiguity，一轮只算一次；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
+const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<Ambiguity | undefined> => {
+  if (!ctx?.memberText) return undefined;
+  if (!ctx.memberAmbiguity) {
+    const search = await memberSearch(actor, ctx);
+    if (!search) return undefined;
+    const { ambiguous, groups, defaults } = search.fallback ? NO_AMBIGUITY : judgeAmbiguity(search.ranked, await catalogFor(actor), ctx.memberText);
     ctx.memberAmbiguity = { ambiguous, groups, defaults };
   }
   return ctx.memberAmbiguity;
@@ -294,7 +310,7 @@ export const PLAN_MODE_RULE = [
 ].join('\n');
 
 /** validate_plan 的工具说明（附 PLAN_MODE_RULE 与 PLAN_EXAMPLE）：助手工具与计划模式评测（scripts/eval-requirements/score.ts）共用 */
-export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：结构、步骤与选中的目录条目、口径可加性与平台能力。计划只能引用本轮 catalog_search / catalog_expand 返回过的条目或对话里最近一份计划引用过的条目，'
+export const VALIDATE_PLAN_DESCRIPTION = '校验一份分析计划（JSON）：结构、步骤与选中的目录条目、口径可加性与平台能力。计划只能引用系统提示里的平台候选、本轮 catalog_search / catalog_expand 返回过的条目，或对话里最近一份计划引用过的条目，'
   + '并带上返回的 semanticHash（指标、标签、模板还要带 version）；可选的 excluded 列出检索到但没选的口径（id 也必须来自本轮检索或对话里最近一份计划）和原因，'
   + '可选的 rationale 说明为何选；原因里不要写目录以外的名称。request 的 tiers（成员要的档位）、measure（度量，写法如 sum(amount)）、filter（过滤条件）按成员原话填，成员没提到就不填、也不比较。'
   + '本轮检索到、与需求同种类但口径不吻合的条目，平台会自动补进 excluded 并说明原因，不必自己列全。返回 status（valid / needs_clarification / unsupported / invalid）与逐条问题。'
@@ -350,7 +366,7 @@ export const TOOLS: AssistantTool[] = [
     name: 'catalog_expand',
     description: '按标识展开一个目录条目（如 entity:customer、field:customer.city、metric:paid_revenue_30d），或展开一个分组：'
       + 'group:subject:<主题名>、group:entity:<实体名>、group:sources、group:relationships、group:templates、group:other、合并组 group:entities@<k>'
-      + '（组内放不下时分页，在标识后加 @<页>，如 group:entity:order@2）。先看 catalog_overview 的分组，再按分组展开或搜索',
+      + '（组内放不下时分页，在标识后加 @<页>，如 group:entity:order@2）。先看系统提示里的候选条目（candidates），不够再按分组展开或用 catalog_search 搜索',
     inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } }, additionalProperties: false },
     outputSchema: TEXT,
     permission: 'definitions:read',
