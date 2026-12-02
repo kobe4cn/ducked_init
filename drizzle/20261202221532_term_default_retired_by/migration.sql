@@ -1,0 +1,1 @@
+ALTER TABLE "platform"."knowledge_term_defaults" ADD COLUMN "retired_by_email" text;

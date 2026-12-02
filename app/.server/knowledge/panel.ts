@@ -1,12 +1,12 @@
 // app/.server/knowledge/panel.ts —— 业务知识面板（ADR-0046）的读模型与表单分发：一个目录条目上成员写的知识（别名带 ID 以便停用、每种类型最新的口径声明、
 // 当前业务说明与历史、本租户全部主题与已加入的那些）和待确认的知识提案，需复核标记取自 loadKnowledge，不另写一套规则。目录里的 Knowledge 只有别名字符串，所以别名直接查表。
-// 表单按 intent（alias.* / claim.* / note.* / subject.* / proposal.*）交给各领域函数，权限由它们检查（403 照抛）；输入不合法转成 400 和中文消息。本期只做 mappingId 为空的目标
+// 表单按 intent（alias.* / claim.* / note.* / subject.* / proposal.* / termDefault.*）交给各领域函数，权限由它们检查（403 照抛）；输入不合法转成 400 和中文消息。本期只做 mappingId 为空的目标
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { can } from '../access';
 import type { CurrentMember } from '../auth';
 import { BusinessNoteError, saveBusinessNote, targetNoteHistory, type NoteVersion } from '../business-notes';
 import { getDb } from '../db/client';
-import { knowledgeAliases, sources, subjectMemberships, type ProposalContentOf, type ProposalEvidence } from '../db/schema';
+import { knowledgeAliases, knowledgeTermDefaults, sources, subjectMemberships, type ProposalContentOf, type ProposalEvidence } from '../db/schema';
 import { cmpName } from '../../lib/compare';
 import { addAlias, confirmAlias, retireAlias } from './aliases';
 import { KnowledgeError } from './basis';
@@ -14,6 +14,7 @@ import { knowledgeKey, loadKnowledge, type Claim } from './catalog';
 import { saveClaim } from './claims';
 import { acceptProposal, listProposals, ProposalError, rejectProposal } from './proposals';
 import { addMembership, createSubject, listSubjects, removeMembership, type Subject } from './subjects';
+import { retireTermDefault } from './term-defaults';
 
 /** 面板里一条提案证据的展示文字与可选链接（#524）：ref 不直接下发，source_comment 在服务端按权限换成脱敏文字 */
 export interface PanelEvidence {
@@ -72,6 +73,8 @@ export interface KnowledgePanel {
   subjects: { all: Subject[]; memberOf: string[] };
   /** 本目标待确认的提案，新的在前 */
   proposals: PanelProposal[];
+  /** 指向本条目、当前生效的词的默认指向（ADR-0056，#1514）；映射字段的面板没有 */
+  termDefaults: { id: string; term: string }[];
   canEdit: boolean;
 }
 
@@ -89,6 +92,13 @@ export async function knowledgePanel(member: CurrentMember, targetId: string, ma
   const history = await targetNoteHistory(db, tenantId, targetId);
   const proposals = (await listProposals(db, tenantId, { targetId, status: 'proposed' })).filter(p => p.mappingId === mappingId);
   const evidence = await evidenceOf(member, proposals);
+  // 词的默认指向（#1514）：列出全部未停用的行，不按依据（basedOn）过滤——依据变了的默认不生效，但正是最该停用的，要能看到
+  const termDefaults = mappingId ? [] : await db.select({ id: knowledgeTermDefaults.id, term: knowledgeTermDefaults.term })
+    .from(knowledgeTermDefaults)
+    .where(and(
+      eq(knowledgeTermDefaults.tenantId, tenantId), eq(knowledgeTermDefaults.targetId, targetId),
+      isNull(knowledgeTermDefaults.retiredAt),
+    ));
   return {
     aliases: aliases.sort((a, b) => cmpName(a.alias, b.alias))
       .map(a => ({ ...a, needsReview: Boolean(k.aliasesNeedReview?.includes(a.alias)) })),
@@ -97,12 +107,13 @@ export async function knowledgePanel(member: CurrentMember, targetId: string, ma
     subjects: { all: await listSubjects(db, tenantId), memberOf: memberOf.map(r => r.id) },
     // kind 与 content 的对应在 proposeKnowledge 写入时已校验，表列类型表达不了，这里按它收窄
     proposals: proposals.map((p, i) => ({ id: p.id, kind: p.kind, content: p.content, evidence: evidence[i] }) as PanelProposal),
+    termDefaults: termDefaults.sort((a, b) => cmpName(a.term, b.term)),
     canEdit: can(member.role, mappingId ? 'sources:write' : 'definitions:draft'),
   };
 }
 
 /** 面板表单的 intent 前缀；路由据此把提交交给 handleKnowledgeIntent */
-export const isKnowledgeIntent = (intent: string) => /^(alias|claim|note|subject|proposal)\./.test(intent);
+export const isKnowledgeIntent = (intent: string) => /^(alias|claim|note|subject|proposal|termDefault)\./.test(intent);
 
 /** 「修改后接受」表单里改后的内容，按隐藏字段 kind 取对应的输入；种类与提案不符或不合法时由 acceptProposal 抛 400 */
 function editsOf(field: (name: string) => FormDataEntryValue | undefined): unknown {
@@ -128,6 +139,9 @@ export async function handleKnowledgeIntent(member: CurrentMember, form: FormDat
         break;
       case 'alias.confirm':
         await confirmAlias(member, String(field('aliasId') ?? ''));
+        break;
+      case 'termDefault.retire':
+        await retireTermDefault(member, String(field('termDefaultId') ?? ''));
         break;
       case 'claim.save':
         await saveClaim(member, { targetId, type: field('type'), value: field('value') });

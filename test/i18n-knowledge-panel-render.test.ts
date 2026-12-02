@@ -80,13 +80,14 @@ const fullPanel: Panel = {
     { id: 'p5', kind: 'subject', content: { subjectId: 'gone' }, evidence: [] },
     { id: 'p6', kind: 'term_default', content: { term: 'revenue' }, evidence: [] },
   ],
+  termDefaults: [{ id: 'd1', term: 'revenue' }],
 };
 
 /** 空面板（只读）：空态与「不能编辑时不渲染表单」 */
 const emptyPanel: Panel = {
   canEdit: false, aliases: [], claims: [],
   note: { current: '', history: [], needsReview: false },
-  subjects: { all: [], memberOf: [] }, proposals: [],
+  subjects: { all: [], memberOf: [] }, proposals: [], termDefaults: [],
 };
 
 /** 空面板但可编辑：空态下的表单（选择取值、新别名、新建主题） */
@@ -132,6 +133,11 @@ describe('知识面板的双语渲染', () => {
     expect(full).toContain('Semantic claim: Currency: US dollar');
     expect(full).toContain('value="currency_major">Major currency unit (e.g. yuan)</option>');
     expect(full).toContain('“revenue” defaults to this entry');
+    // 词的默认指向小节（#1514）：生效的词带「停用」（termDefault.retire）表单
+    expect(full).toContain('Term default');
+    expect(full).toContain('<li data-term-default="revenue"');
+    expect(full).toContain('name="intent" value="termDefault.retire"');
+    expect(full).toContain('name="termDefaultId" value="d1"');
     expect(full).toContain('Deleted subject');
     expect(full).toContain('History (2 versions)');
     expect(full).toContain('(cleared)');
@@ -167,6 +173,8 @@ describe('知识面板的双语渲染', () => {
     expect(full).toContain('币种：人民币');
     expect(full).toContain('口径声明：币种：美元');
     expect(full).toContain('『revenue』默认指这一条');
+    expect(full).toContain('默认指向');
+    expect(full).toContain('<li data-term-default="revenue"');
     expect(full).toContain('已删除的主题');
     expect(full).toContain('业务说明');
     expect(full).toContain('历史（2 版）');
