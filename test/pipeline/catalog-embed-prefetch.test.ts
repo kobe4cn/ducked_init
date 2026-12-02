@@ -42,8 +42,9 @@ describe('目录改动后提前补算检索向量', () => {
   it('开了混合检索且配了 embedding 的租户，catalogTx 记下新版本后去重排一个 catalog.embed（改动少时不排 catalog.projection）；drain 后向量覆盖全部投影哈希，再混合检索不再触发补算；没开混合检索的租户同样改动不排任务', async () => {
     const acme = await setup('acme');
     const beta = await setup('beta');
-    // 只有 acme 打开混合检索（直接改库即可，开关入口的 HTTP 行为由 ops / model-provider 测试覆盖）
+    // 只有 acme 打开混合检索（列默认已改为开，#1534；beta 显式关掉，直接改库即可，开关入口的 HTTP 行为由 ops / model-provider 测试覆盖）
     await getDb().update(tenants).set({ hybridSearch: true }).where(eq(tenants.id, acme));
+    await getDb().update(tenants).set({ hybridSearch: false }).where(eq(tenants.id, beta));
     platformEmbedding();
     fakeLlm(setLlmFetch, byLength);
     await drain(); // 清掉开通租户时排的任务
