@@ -1,15 +1,19 @@
 // test/pipeline/catalog-hybrid.test.ts —— 混合检索（ADR-0047、0049）的接缝：rankedSearch({ hybrid: true }) → vectorHits（查询 embedding + catalog_embeddings 缓存）→ rank 的向量一路；
 // embedding 超时（短超时）、5xx 或没配置时只去掉向量这一路（fallback 仍为 false、结果与关键词检索逐项相同，vectorFallback 给出原因）；换模型后这批行一个向量都没有时 vectorFallback 是 not_ready、只走关键词并入队补算，drain 后向量一路恢复；
 // 补算批量请求失败时记下 embedding_fill_error、10 分钟内检索不再入队（backoff）、catalog_search 输出 not_ready，成功后清空错误（#1172）；
-// catalog_search（内部与 MCP 同一入口）按租户 hybrid_search 开关决定是否走混合（#432）；
-// hybridReady 断言向量缓存齐全，缺了就在报错里列出诊断（#610）
+// catalog_search（内部与 MCP 同一入口）按租户 hybrid_search 开关决定是否走混合（#432）；validate_plan 按原话判追问的那次检索同口径（#1534），
+// 租户的 hybrid_search 默认开（#1534 迁移把存量租户也改开）；hybridReady 断言向量缓存齐全，缺了就在报错里列出诊断（#610）
 import { createHash } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runTool } from '../../app/.server/assistant/tools';
+import { catalogFor, invokeTool, runTool } from '../../app/.server/assistant/tools';
+import { judgeAmbiguity } from '../../app/.server/catalog/ambiguity';
 import { EMBED_FILL_BACKOFF_MS, ensureEmbeddings, QUERY_EMBED_TIMEOUT_MS } from '../../app/.server/catalog/embeddings';
 import { haystack, terms } from '../../app/.server/catalog/index';
 import { tenantCatalog } from '../../app/.server/catalog/load';
+import { semanticHash } from '../../app/.server/catalog/plan';
 import { projectionVersion, rankedSearch, refreshProjection } from '../../app/.server/catalog/projection';
 import { currentCatalogVersion } from '../../app/.server/catalog/versions';
 import { closeDb, getDb } from '../../app/.server/db/client';
@@ -20,6 +24,12 @@ import { encryptForTenant } from '../../app/.server/secrets';
 import { resetDb } from '../http/harness';
 import { drain, memberOf, newTenant } from './fixtures';
 import { embeddings, fakeLlm, platformEmbedding, type LlmBody } from './llm-fixtures';
+
+// 行为原样透传，只用来监视 memberAmbiguityFor 传给判定的排序列表（它不返回列表，只能从这里断言，#1534）
+vi.mock('../../app/.server/catalog/ambiguity', async orig => {
+  const m = await orig<typeof import('../../app/.server/catalog/ambiguity')>();
+  return { ...m, judgeAmbiguity: vi.fn(m.judgeAmbiguity) };
+});
 
 afterAll(async () => { await closeDb(); });
 beforeEach(async () => { await resetDb(); });
@@ -211,9 +221,10 @@ describe('混合检索', () => {
 
   it('catalog_search 按租户 hybrid_search 开关走混合 / 原有路径（MCP 是同一入口，开关同样作用）：关着时排到的条目与不传 hybrid 的 rankedSearch 一致、不发 embedding 请求；打开后向量一路生效', async () => {
     const { acme, c, received, analyst } = await hybridReady();
+    await getDb().update(tenants).set({ hybridSearch: false }).where(eq(tenants.id, acme)); // 列默认已改为开（#1534），「关着」这一段显式关掉
     const callsBefore = received.length;
 
-    // 开关关着（列默认 false）：输出就是关键词一路——排到的条目 id 顺序与直接 rankedSearch 不传 hybrid 时一致，不发 embedding 请求、不含只靠向量命中的条目
+    // 开关关着：输出就是关键词一路——排到的条目 id 顺序与直接 rankedSearch 不传 hybrid 时一致，不发 embedding 请求、不含只靠向量命中的条目
     const plain = await rankedSearch(acme, 'full', c, QUERY, { memberSpaceId: analyst.space.id });
     const off = await runTool(analyst, 'catalog_search', { query: QUERY });
     expect(off).not.toContain('churn_forecast');
@@ -230,6 +241,65 @@ describe('混合检索', () => {
     expect(on).toContain('语义');
     expect(on).not.toContain('vector_fallback'); // 向量一路正常时也没有这一行
     expect(received.slice(callsBefore).map(r => r.body.input)).toEqual([[QUERY]]);
+  });
+
+  it('validate_plan 按原话判追问的那次检索跟随租户 hybrid_search（#1534 验收标准 1）：默认开时原话检索并入向量一路，只靠向量命中的条目进 judgeAmbiguity 的排序列表、为原话算一次查询向量；关掉后同一次判定只剩关键词一路、不发查询 embedding', async () => {
+    const { acme, received, analyst } = await hybridReady();
+    const callsBefore = received.length;
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:churn_forecast')!;
+    if (entry.kind !== 'metric') throw new Error('churn_forecast 发布后不在目录里');
+    const plan = {
+      schemaVersion: 1 as const,
+      mode: 'reuse_result' as const,
+      selected: [{ id: entry.id, version: entry.version, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: [entry.id] }],
+      assumptions: [],
+      questions: [],
+    };
+    // 默认开：validate_plan 的原话检索走混合，只靠向量命中的条目（关键词一路分不出它）进判定的排序列表
+    vi.mocked(judgeAmbiguity).mockClear();
+    await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set([entry.id]), memberText: QUERY });
+    const onCalls = vi.mocked(judgeAmbiguity).mock.calls.filter(([, , q]) => q === QUERY);
+    expect(onCalls.length).toBeGreaterThan(0);
+    expect(onCalls.some(([ranked]) => ranked.some(r => r.entry.id === 'metric:churn_forecast')), JSON.stringify(onCalls.map(([ranked]) => ranked.map(r => r.entry.id))))
+      .toBe(true);
+    expect(received.slice(callsBefore).map(r => r.body.input)).toEqual([[QUERY]]); // 原话检索为查询算了一次向量
+
+    // 关掉开关：memberAmbiguity 缓存在 ctx 上，换新 ctx 再跑——排序列表没有该条目、不再为原话发查询 embedding
+    await getDb().update(tenants).set({ hybridSearch: false }).where(eq(tenants.id, acme));
+    vi.mocked(judgeAmbiguity).mockClear();
+    const afterOff = received.length;
+    await invokeTool(analyst, 'validate_plan', { plan }, {}, { retrieved: new Set([entry.id]), memberText: QUERY });
+    const offCalls = vi.mocked(judgeAmbiguity).mock.calls.filter(([, , q]) => q === QUERY);
+    expect(offCalls.length).toBeGreaterThan(0);
+    expect(offCalls.every(([ranked]) => !ranked.some(r => r.entry.id === 'metric:churn_forecast'))).toBe(true);
+    expect(received.slice(afterOff).map(r => r.body.input)).toEqual([]);
+  });
+
+  it('新租户的 hybrid_search 默认开（#1534 验收标准 2）：没配 embedding 时 catalog_search 照旧可用，off 不算降级、不输出 vector_fallback 行', async () => {
+    const acme = await newTenant('acme');
+    const [row] = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(eq(tenants.id, acme));
+    expect(row.hybridSearch).toBe(true);
+    const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
+    const out = await runTool(analyst, 'catalog_search', { query: QUERY });
+    expect(out.startsWith('ambiguous: ')).toBe(true);
+    expect(out).toContain('## '); // 关键词一路照常有结果（模板条目）
+    expect(out).not.toContain('vector_fallback'); // 开着混合但没配 embedding：vectorHits 返回 off，off 过滤掉、不输出这一行
+  });
+
+  it('迁移把存量租户的 hybrid_search 都改为开（#1534 验收标准 2）：回到迁移前的 false，执行 migration.sql 里的 UPDATE 后两个租户都是 true', async () => {
+    const ids = [await newTenant('acme'), await newTenant('globex')];
+    await getDb().update(tenants).set({ hybridSearch: false }).where(inArray(tenants.id, ids)); // 迁移前列默认关
+    // 直接读 migration.sql（迁移改了这里跟着变）；UPDATE 前有一行注释，先去掉每段里的注释行再挑
+    const updates = readFileSync(join(process.cwd(), 'drizzle/20261202174255_flowery_falcon/migration.sql'), 'utf8')
+      .split('--> statement-breakpoint')
+      .map(s => s.split('\n').filter(l => !l.trim().startsWith('--')).join('\n').trim())
+      .filter(s => /^UPDATE\b/i.test(s));
+    expect(updates).toHaveLength(1);
+    for (const update of updates) await getDb().execute(sql.raw(update));
+    const rows = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(inArray(tenants.id, ids));
+    expect(rows.map(r => r.hybridSearch)).toEqual([true, true]);
   });
 
   it('catalog_search 打开混合检索但向量一路没用上时，输出在 ambiguous 后紧跟一行 vector_fallback 原因（结果只来自关键词）', async () => {

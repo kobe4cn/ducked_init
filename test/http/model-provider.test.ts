@@ -156,8 +156,9 @@ describe('模型服务页', () => {
   });
 
   it('保存 embedding 配置时开了混合检索的租户提前排补算任务，没开的不排（#824）', async () => {
-    // 没开混合检索：保存配置不排任务
+    // 没开混合检索：保存配置不排任务（列默认已改为开，#1534，这一段先显式关掉）
     const acme = await newTenant('acme');
+    await getDb().update(tenants).set({ hybridSearch: false }).where(eq(tenants.id, acme));
     const admin = await loginAs(app, 'admin@acme.com');
     expect((await saveEmbedding(admin)).status).toBe(302);
     const catalogTasks = () => getDb().select().from(tasks).where(eq(tasks.tenantId, acme));

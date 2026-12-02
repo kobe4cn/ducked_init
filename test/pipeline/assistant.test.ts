@@ -90,7 +90,7 @@ describe('AI 助手的一轮问答', () => {
     const acme = await newTenant('acme');
     const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
     const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
-    // 租户开 hybrid_search（运营切换，默认关）后 catalog_search 会为查询算一次 embedding（catalog/embeddings.ts 的短超时一路）
+    // 租户开 hybrid_search（运营切换，默认开，#1534）后 catalog_search 会为查询算一次 embedding（catalog/embeddings.ts 的短超时一路）
     await getDb().update(tenants).set({ hybridSearch: true }).where(eq(tenants.id, acme));
     // 每轮第 1 次 chat 请求要 catalog_search，工具里的混合检索为查询算一次向量（body 带 input 的 /embeddings 请求），之后给文字答复
     let chats = 0;

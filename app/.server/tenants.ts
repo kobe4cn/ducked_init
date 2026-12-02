@@ -298,7 +298,7 @@ export async function setTenantQuota(operator: OperatorActor, tenantId: string, 
   });
 }
 
-/** 切换租户的混合检索开关（ADR-0049）：只有运营者能切，默认关；对之后该租户的 catalog_search 生效 */
+/** 切换租户的混合检索开关（ADR-0049）：只有运营者能切，默认开（#1534）；对之后该租户的 catalog_search 生效 */
 export async function setTenantHybridSearch(operator: OperatorActor, tenantId: string, enabled: boolean) {
   await getDb().transaction(async tx => {
     const tenant = await lockTenant(tx, tenantId);
