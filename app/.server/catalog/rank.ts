@@ -12,6 +12,8 @@
 // 口语扩展（#1537）：查询含「几单 / 多少单」时给关键词一路的检索词补「单数」，含「多久 / 多少天 / 几天」时补「天数」——都是口径文字里本来就有的词
 // （「单数」只出现在「订单数」、「天数」只在 days_since 的口径模板里），让「近一年下了几单」「过了多少天」这类口语问法命中计数、天数类指标。
 // 只在 rank() 的关键词一路与别名次级比较里生效：terms()、search() 回退路径与投影文字都不动；measureMode 仍只看查询原文，补词不会让查询进度量说法模式。
+// 窗口对齐（#1540）：查询里的窗口说法（queryWindowDays：近一年 / 最近 365 天 / 过去三个月……）与指标 window.days 不一致时排后——
+// 只当关键词一路的同分比较、度量说法一路关键词命中数之后的第二级，不加分：窗口一致的、没有 window 的条目（字段等）、查询没有窗口说法时排序都与原来相同。
 // 纯函数，不读库；能力条目不特殊处理，由调用方过滤
 import { cmp } from '../../lib/compare';
 import { expand } from './expand';
@@ -52,7 +54,8 @@ export interface RankScope {
 
 interface LaneHit { entryId: string; score: number; matched: string[] }
 
-/** 一路的名次：只留得分 > 0 的，按分降序、同分按 tie 降序（只有别名一路传，是别名以外的文字里的关键词命中数）、再按 entryId 升序，取前 LANE_LIMIT */
+/** 一路的名次：只留得分 > 0 的，按分降序、同分按 tie 降序（别名一路是别名以外的文字里的关键词命中数，关键词一路是窗口对齐 windowFit，
+ *  度量说法一路是关键词命中数与 windowFit 编码成的两级）、再按 entryId 升序，取前 LANE_LIMIT */
 const ordered = (hits: LaneHit[], tie?: (entryId: string) => number) => hits
   .filter(h => h.score > 0)
   .sort((a, b) => b.score - a.score || (tie ? tie(b.entryId) - tie(a.entryId) : 0) || cmp(a.entryId, b.entryId))
@@ -120,6 +123,24 @@ const searchWords = (query: string, q: string) => {
   return [...new Set([...terms(query), ...extra])];
 };
 
+/** 中文数字 → 数值（#1540）：只收实际问法里出现的这几种；不在表里的组合（如「二十」）识别不到，当作没有窗口说法 */
+const CN_NUMBERS: Record<string, number> = { 一: 1, 两: 2, 二: 2, 三: 3, 六: 6, 七: 7, 十: 10, 十二: 12, 三十: 30 };
+
+/** 查询里的窗口说法（#1540）：「近 / 最近 / 过去」+ 数量 + 单位换算成天数（年 365、月 30×n、周 7×n、天/日 n；「半年」按 6 个月 180），
+ *  识别不到返回 undefined。只当排序的同分比较用；不复用 expand.ts 的 WINDOW——它要求带数字、决定的是依赖展开，改了会影响别的题 */
+export function queryWindowDays(q: string): number | undefined {
+  if (q.includes('半年')) return 180;
+  const m = q.match(/(?:最近|过去|近)\s*(\d+|[一两二三六七十]+)\s*(个?月|年|周|天|日)/);
+  if (!m) return undefined;
+  const n = /^\d+$/.test(m[1]!) ? Number(m[1]) : CN_NUMBERS[m[1]!];
+  if (n === undefined) return undefined;
+  const unit = m[2]!;
+  if (unit === '年') return 365;
+  if (unit.endsWith('月')) return n * 30;
+  if (unit === '周') return n * 7;
+  return n;
+}
+
 export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: RankScope = {}, limit = 20, vector: VectorHit[] = []): Ranked[] {
   const q = query.toLowerCase();
   const byId = new Map(c.entries.map(e => [e.id, e]));
@@ -128,6 +149,14 @@ export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: Ra
     return entry ? [{ row, entry }] : [];
   });
   const presentIds = new Set(present.map(p => p.row.entryId));
+  // 窗口对齐（#1540）：查询说了窗口而指标 window.days 对不上时在两路的同分比较里排后（1 是不受影响，0 是对不上）。
+  // window 不进检索文字（index.ts），所以从条目上直接读；没有 window 的条目（字段等）与查询没有窗口说法时都是 1
+  const qDays = queryWindowDays(q);
+  const windowFit = (id: string) => {
+    if (qDays === undefined) return 1;
+    const e = byId.get(id);
+    return e?.kind === 'metric' && e.window && e.window.days !== qDays ? 0 : 1;
+  };
   const words = searchWords(query, q);
   const measureMode = MEASURE_WORDS.some(w => q.includes(w));
   const entityKeys = new Map(c.entries.flatMap(e => (e.kind === 'entity' ? [[e.entity, e.key] as const] : [])));
@@ -148,7 +177,7 @@ export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: Ra
   const idHits = ordered(present.map(({ row: r }) => contained(r.entryId, [r.entryId, r.entryId.slice(r.entryId.indexOf(':') + 1)], q)));
   const aliasHits = ordered(present.map(({ row: r }) => uncovered(contained(r.entryId, r.aliases, q), r.text, spans, q)), id => evidence.get(id) ?? 0);
   const keywordScore = new Map(keywordHits.map(h => [h.entryId, h.score]));
-  // 度量说法一路：已发布指标按度量字段的关键词命中数排，同分按指标自身的关键词命中数、再按标识；matched 是命中了的度量字段。
+  // 度量说法一路：已发布指标按度量字段的关键词命中数排，同分按指标自身的关键词命中数、再按窗口对齐（#1540）、再按标识；matched 是命中了的度量字段。
   // 度量字段的名称直接出现在查询里（「实付金额」）时成员说的是字段本身，这个字段不给指标加分；平均类度量只在查询说了平均时算（金额、次数、人数说的是合计）
   const named = new Set(nameHits.filter(h => h.score > 0).map(h => h.entryId));
   const namedHere = new Set([...named, ...idHits.map(h => h.entryId), ...aliasHits.map(h => h.entryId)]);
@@ -165,10 +194,11 @@ export function rank(rows: ProjectionRow[], c: Catalog, query: string, scope: Ra
     id: idHits,
     alias: aliasHits,
     name: ordered(nameHits),
-    keyword: ordered(keywordHits),
+    keyword: ordered(keywordHits, windowFit),
     // 向量一路的名次就是传入顺序（vectorLane 已按相似度排好）：过滤不在本目录里的 entryId，保持顺序截到 LANE_LIMIT；matched 是两位相似度
     vector: vector.filter(h => presentIds.has(h.entryId)).slice(0, LANE_LIMIT).map(h => ({ entryId: h.entryId, score: h.similarity, matched: [h.similarity.toFixed(2)] })),
-    measure: ordered(measureHits, id => keywordScore.get(id) ?? 0),
+    // 度量一路的同分比较有两级：先关键词命中数、再窗口对齐。关键词分是整数，× 2 加上 0/1 的 windowFit 就编码成一级数值，不会串级
+    measure: ordered(measureHits, id => (keywordScore.get(id) ?? 0) * 2 + windowFit(id)),
   };
 
   const fused = new Map<string, { score: number; reasons: HitReason[] }>();
