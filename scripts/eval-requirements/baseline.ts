@@ -30,7 +30,8 @@ export interface Baseline {
 export function toBaseline(summary: ModelSummary, prev?: Baseline, opts: { holdoutOnly?: boolean } = {}): Baseline {
   const cases: Baseline['cases'] = {};
   if (opts.holdoutOnly) {
-    Object.assign(cases, Object.fromEntries(Object.entries(prev?.cases ?? {}).filter(([, c]) => c.group !== 'holdout')));
+    // 旧基线（没有 group）的逐题结果全当 human 组，写出时补上标记
+    for (const [id, c] of Object.entries(prev?.cases ?? {})) if (c.group !== 'holdout') cases[id] = { ...c, group: c.group ?? 'human' };
     for (const c of summary.cases) cases[c.id] = { passes: c.passes, runs: c.runs.length, pass3: c.pass3, passed: c.passes >= 2, group: 'holdout' };
   } else {
     for (const c of summary.cases) cases[c.id] = { passes: c.passes, runs: c.runs.length, pass3: c.pass3, passed: c.passes >= 2, group: c.group };
@@ -38,6 +39,12 @@ export function toBaseline(summary: ModelSummary, prev?: Baseline, opts: { holdo
   }
   const groups: Baseline['groups'] = { ...prev?.groups };
   if (opts.holdoutOnly) {
+    // 上一份是旧格式（没有 groups）：先用它补出 human 组（顶层 counts 就是 human 组），否则写出的 groups 只有 holdout，
+    // countsOf(base, 'human') 会因 groups 已存在而返回 null，人写题的多余追问就不再比较
+    if (prev && !prev.groups) {
+      const old = Object.values(prev.cases);
+      groups.human = { total: old.length, passed: old.filter(c => c.passed).length, counts: prev.counts };
+    }
     if (summary.groups.holdout) groups.holdout = summary.groups.holdout;
     else delete groups.holdout;
   } else {
