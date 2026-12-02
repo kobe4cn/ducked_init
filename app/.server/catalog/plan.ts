@@ -96,6 +96,9 @@ export interface AnalysisPlan {
 
 export type PlanStatus = 'valid' | 'needs_clarification' | 'unsupported' | 'invalid';
 
+/** 未确认假设的来源：waived 是字段组豁免（#1499）、answered 是问过的组按成员回答放行（#1513）、default 是按默认指向作答 */
+type AssumedKind = 'waived' | 'answered' | 'default';
+
 /** 一条问题：path 是 JSON 路径（点分隔，如 selected.0.version），entryId 是涉及的目录条目，next 是建议的下一步；
  *  kind 是问题类型，给助手按结构判断用（isHiddenIssue），不随 message 文字翻译（ADR-0060） */
 export interface PlanIssue { path: string; entryId?: string; message: string; next?: string; kind?: 'hidden' }
@@ -472,8 +475,8 @@ export function validatePlan(input: unknown, ctx: {
   }
   // 先补字段组豁免与问过组放行的假设（同一组两个字段只取其一：豁免优先，不再重复补「按成员回答的」），再补按默认口径作答的假设；
   // 三种共用一个句式，只差「默认口径 / 成员回答的」几个字（前两种的文案与现状逐字一致，已有用例断言）
-  const assumed: { term: string; entryId: string; kind: 'waived' | 'answered' | 'default' }[] = [
-    ...(ctx.ambiguity?.groups ?? []).flatMap((g): { term: string; entryId: string; kind: 'waived' | 'answered' }[] => {
+  const assumed: { term: string; entryId: string; kind: AssumedKind }[] = [
+    ...(ctx.ambiguity?.groups ?? []).flatMap((g): { term: string; entryId: string; kind: AssumedKind }[] => {
       const waived = waivedFieldPick(g);
       if (waived !== undefined) return [{ term: g.term, entryId: waived, kind: 'waived' }];
       const answered = answeredPick(g);
@@ -481,8 +484,10 @@ export function validatePlan(input: unknown, ctx: {
     }),
     ...(ctx.ambiguity?.defaults ?? []).filter(d => picked.has(d.entryId)).map(d => ({ ...d, kind: 'default' as const })),
   ];
+  // 句式里只差「默认口径 / 成员回答的」几个字（waived 为空串，与 #1499 落地时的文案逐字一致）
+  const ASSUMED_LABEL: Record<AssumedKind, string> = { waived: '', answered: '成员回答的', default: '默认口径' };
   for (const { term, entryId, kind } of assumed) {
-    assumptions.push({ text: `按${kind === 'default' ? '默认口径' : kind === 'answered' ? '成员回答的' : ''} ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
+    assumptions.push({ text: `按${ASSUMED_LABEL[kind]} ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
   }
 
   // 可加性检查（ADR-0050）：比率、平均值、去重计数、最新 / 最早值不能在分组上直接求和或平均（平均值也不能再平均，#1503）——
