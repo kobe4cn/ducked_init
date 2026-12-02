@@ -356,7 +356,13 @@ async function runGate<R extends ExecResult>(
     if (code === 0) {
       const changed = (await exec(`git diff --name-only "$(git merge-base HEAD ${BASE_REF})" HEAD`))
         .stdout.split("\n").map((l) => l.trim()).filter(Boolean);
-      if (needsPlanEval(changed)) {
+      if (needsPlanEval(changed) && process.env.SANDCASTLE_PLAN_EVAL === "off") {
+        // 控费（2026-12-02）：SANDCASTLE_PLAN_EVAL=off 时不在门槛里调模型，按评测失败处理（留 PR、不开 fix 会话），
+        // 由人把几张留下的 PR 合在一起跑一次评测再合并，免得每张票各烧一轮 qwen4-max
+        console.log(`  🧪 #${issueId} 改到选模式相关代码，选模式评测已暂停（SANDCASTLE_PLAN_EVAL=off），留 PR 等人合批评测`);
+        evalOut = "\nGATE_EVAL: 选模式评测已暂停（SANDCASTLE_PLAN_EVAL=off，控费），留 PR 由人合批跑评测后合并\nGATE_EVAL_FAILED";
+        code = 1;
+      } else if (needsPlanEval(changed)) {
         console.log(`  🧪 #${issueId} 改到选模式相关代码，加跑选模式评测`);
         const e = await exec(`${envPrefix({ ...env, ...gateEvalEnv(hostEnv) })} sh -c ${shellQuote(GATE_EVAL_SCRIPT)}`);
         // 评测输出接在测试输出后面、GATE_TIME 前面；失败加一行 GATE_EVAL_FAILED（fix 会话看到它不再重跑，见 build）

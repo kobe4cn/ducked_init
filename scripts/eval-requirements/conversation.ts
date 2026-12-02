@@ -2,7 +2,8 @@
 // eval-requirements，按黄金集的固定目录灌定义、别名与业务说明（不导入 fmcg 种子），发问之前排空投影刷新任务
 // （没跑完时检索得分全 0，judgeAmbiguity 会一律判成追问），再用真实的 assistantTurn 对每道题跑一轮、按本轮 validate_plan 给出的 status 判定过没过。
 // 三个入口都可重复执行：setupEvalTenant / seedGoldenCatalog 先查再灌、只补缺的；runConversationCase 模型服务没配置时记 failed 不抛错。
-// 题面与期望在 conversation-cases.ts（#1452 起正好 14 道），驱动在 runConversationEval（scripts/eval-requirements.ts 的 --conversation 进来）。
+// 题面与期望在 conversation-cases.ts（#1452 起正好 14 道）与 real-cases.ts（#1507 起从对话采来的真实题，调优 / 留出），
+// 驱动在 runConversationEval（scripts/eval-requirements.ts 的 --conversation 进来）。
 // 环境开关在 conversation-env.ts（必须是本文件的第一个 import：source-fixtures 在模块顶层就读连接串）
 import './conversation-env';
 import pg from 'pg';
@@ -22,6 +23,7 @@ import { createDefinition, publishDefinition, saveDslDraft } from '../../app/.se
 import { addAlias } from '../../app/.server/knowledge/aliases';
 import { claimHistory, saveClaim } from '../../app/.server/knowledge/claims';
 import { currentNotes, saveBusinessNote } from '../../app/.server/business-notes';
+import { LlmError } from '../../app/.server/llm';
 import { publishedPlans } from '../../app/.server/mappings';
 import { createDispatcher } from '../../app/.server/pipeline/dispatcher';
 import { DSL_KINDS, type DslKind } from '../../app/.server/pipeline/dsl';
@@ -29,7 +31,7 @@ import { createTenant, tenantIdBySlug } from '../../app/.server/tenants';
 import { memberOf } from '../../test/pipeline/fixtures';
 import { publishedIdentitySources } from '../../test/pipeline/identity-fixtures';
 import type { ConversationCase } from './conversation-cases';
-import { CONVERSATION_CASES } from './conversation-cases';
+import { pickConversationCases, type CaseGroup } from './real-cases';
 import { CATALOG_INPUT, CONTEXT } from './golden';
 import { ALIASES, EXTRA_DEFINITIONS } from './retrieval-catalog';
 
@@ -37,6 +39,8 @@ import { ALIASES, EXTRA_DEFINITIONS } from './retrieval-catalog';
 export const EVAL_TENANT_SLUG = 'eval-requirements';
 /** 每道题每个模型跑几次 */
 export const RUNS_PER_MODEL = 3;
+/** 一次运行碰上模型服务瞬时错误（#1508）时的原样重跑次数：连这次在内 3 次尝试都失败才记基础设施错误 */
+export const INFRA_RETRIES = 2;
 /** 发问用的页面（与前端一样传 pathname 与标题，systemPrompt 只把它拼进提示） */
 const PAGE = { path: '/app/metrics', title: '指标' };
 
@@ -236,6 +240,9 @@ export interface ConversationRun {
   aggregated: string[];
   /** 本轮的退回原因（#1466）：no_plan 是没出计划卡、extra_ask 是多余追问，没退回过为 null */
   retryReason: 'no_plan' | 'extra_ask' | null;
+  /** 模型服务的瞬时错误（#1508，transient 的 LlmError）：这次运行不算通过也不算不通过、不进四项计数，驱动原样重跑；
+   *  仍失败时有效运行不足 3 次的题标「未判定」。与 failed 分开：failed 是模型 / 配置失败，照旧算 */
+  infraError?: string;
   failed?: string;
 }
 
@@ -254,7 +261,9 @@ const issueCodes = (issues: PlanIssue[]): string[] => {
  * 对一道题用真实的 assistantTurn 跑一轮（不传 priorPlan，从零开始），返回判定用的各项。
  * status 直接用本轮的 turn.planStatus（#1451）：那是 validate_plan 带着本轮歧义判定校出来的，代码判出的追问也在里面；
  * 轮外重新校验拿不到本轮的歧义分组（judgeAmbiguity 只在轮内的 catalog_search 里做），会把判出的追问记成 valid。
- * turn.plan 是本轮 validate_plan 收到的最后一份结构合法的计划；结构不合法（plan 为 undefined）时 mode / status 记 null
+ * turn.plan 是本轮 validate_plan 收到的最后一份结构合法的计划；结构不合法（plan 为 undefined）时 mode / status 记 null；
+ * 模型服务的瞬时错误（#1508）——ERROR_REPLY 带回的 modelError 或 422 的 AssistantError 的 cause 是 transient 的 LlmError——
+ * 记 infraError（错误文字）不记 failed：这次运行不算通过也不算不通过，由驱动原样重跑
  */
 export async function runConversationCase(c: ConversationCase, actor: CurrentMember): Promise<ConversationRun> {
   /** 计划步骤里被 sum / avg 的条目 id（#1503，PL5 的 notAggregated 断言用）：在 aggregate(sum / avg) 步骤上沿 inputs 逐步往回追，
@@ -284,20 +293,27 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
       issues: issueCodes(turn.planIssues ?? []),
       retryReason: turn.retryReason ?? null,
     };
-    if (!turn.plan) {
-      return { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] };
-    }
-    return {
-      ...base,
-      mode: turn.plan.mode,
-      status: turn.planStatus ?? null,
-      unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
-      excluded: (turn.plan.excluded ?? []).map(x => x.id),
-      selected: turn.plan.selected.map(s => s.id),
-      aggregated: aggregatedOf(turn.plan.steps),
-    };
+    const judged: ConversationRun = !turn.plan
+      ? { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] }
+      : {
+          ...base,
+          mode: turn.plan.mode,
+          status: turn.planStatus ?? null,
+          unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
+          excluded: (turn.plan.excluded ?? []).map(x => x.id),
+          selected: turn.plan.selected.map(s => s.id),
+          aggregated: aggregatedOf(turn.plan.steps),
+        };
+    // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：不管本轮有没有拿到计划，都记 infraError 交给驱动重跑，
+    // 不按半截计划判过或不过（计划校出问题、模型还没来得及修就 500，不能记成模型不过 / 多余追问 / 漏追问）
+    return turn.modelError?.transient ? { ...judged, infraError: turn.modelError.message } : judged;
   } catch (e) {
     if (e instanceof AssistantError) {
+      // 422 的 cause 是 transient 的 LlmError 时同样是瞬时错误（#1508）：记 infraError；非 transient 的（如 400 不支持工具调用）照旧记 failed
+      const cause = e.cause;
+      if (cause instanceof LlmError && cause.transient) {
+        return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], aggregated: [], retryReason: null, infraError: cause.message };
+      }
       return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], aggregated: [], retryReason: null, failed: e.message };
     }
     throw e;
@@ -319,9 +335,9 @@ export const passed = (r: ConversationRun, expected: ConversationCase): boolean 
   return true;
 };
 
-/** 一道题的汇总：这几次里过了几次（AC：按题打印「3 次里过了几次」） */
+/** 一道题的汇总：这几次里过了几次（AC：按题打印「3 次里过了几次」）。基础设施错误的运行不算通过也不算不通过（#1508），先滤掉 */
 export const countPassed = (runs: ConversationRun[], expected: ConversationCase): number =>
-  runs.filter(r => passed(r, expected)).length;
+  runs.filter(r => !r.infraError && passed(r, expected)).length;
 
 /** 一道题（一个模型的几次）的四项计数 */
 export interface CaseSignals { overClarify: number; underClarify: number; noPlan: number; retried: number }
@@ -333,13 +349,17 @@ export interface CaseSignals { overClarify: number; underClarify: number; noPlan
  *  （mode 为 null 时 planned 传 false，结构不合法也计入）、又没走起草 / 保存 / 填工作台，并且检索过新条目或看过目录 / 试过校验；
  *  一个工具都没调的闲聊不计入（failed 的也不算——那是评测环境的问题，不是模型的）；
  *  退回是 retried 为真，#1441 的两种退回都算：没出计划卡被退回的与多余追问被退回的。
+ *  基础设施错误的运行四项都不记（#1508）：那是模型服务的瞬时错误，不是模型的
  */
-export const countSignals = (runs: ConversationRun[], expected: Pick<ConversationCase, 'mode' | 'status'>): CaseSignals => ({
-  overClarify: runs.filter(r => expected.status !== 'needs_clarification' && (r.mode === 'clarify' || r.status === 'needs_clarification')).length,
-  underClarify: runs.filter(r => expected.status === 'needs_clarification' && r.status !== 'needs_clarification').length,
-  noPlan: runs.filter(r => !r.failed && missedPlan({ ...r, planned: r.mode !== null })).length,
-  retried: runs.filter(r => r.retried).length,
-});
+export const countSignals = (runs: ConversationRun[], expected: Pick<ConversationCase, 'mode' | 'status'>): CaseSignals => {
+  const valid = runs.filter(r => !r.infraError);
+  return {
+    overClarify: valid.filter(r => expected.status !== 'needs_clarification' && (r.mode === 'clarify' || r.status === 'needs_clarification')).length,
+    underClarify: valid.filter(r => expected.status === 'needs_clarification' && r.status !== 'needs_clarification').length,
+    noPlan: valid.filter(r => !r.failed && missedPlan({ ...r, planned: r.mode !== null })).length,
+    retried: valid.filter(r => r.retried).length,
+  };
+};
 
 /** 各题的四项相加成一个模型的合计（纯函数） */
 export const sumSignals = (parts: CaseSignals[]): CaseSignals => ({
@@ -353,22 +373,32 @@ export const sumSignals = (parts: CaseSignals[]): CaseSignals => ({
 const RETRY_LABEL = { no_plan: '没出计划卡', extra_ask: '多余追问' } as const;
 
 /** 报告里不过的每次各一行（#1466 验收标准 1）：「第 i 次不过：issues …，selected …，退回 …」——校验问题码、选中的条目、退回原因，
- *  出错时能直接查到为什么；过了的与 failed 的不列，空列表显示「—」。不带「[模型] 题号」前缀，由调用处加 */
+ *  出错时能直接查到为什么；过了的与 failed 的不列（基础设施错误的运行也不列，#1508——那不是模型不过），空列表显示「—」。
+ *  不带「[模型] 题号」前缀，由调用处加 */
 export const failureLines = (runs: ConversationRun[], c: ConversationCase): string[] =>
-  runs.flatMap((r, i) => r.failed || passed(r, c) ? [] : [
+  runs.flatMap((r, i) => r.failed || r.infraError || passed(r, c) ? [] : [
     `第 ${i + 1} 次不过：issues ${r.issues.join('、') || '—'}，selected ${r.selected.join('、') || '—'}，退回 ${r.retryReason ? RETRY_LABEL[r.retryReason] : '无'}`,
   ]);
 
-/** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用） */
+/** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用）。
+ *  #1507 起逐题带 group、另有按组的汇总（每组的题数、过了的题数与四项计数）；顶层 counts 只算人写题 + 调优集，留出集不进门槛 */
 export interface ModelSummary {
   model: string;
-  cases: { id: string; passes: number; pass3: boolean; runs: ConversationRun[] }[];
+  cases: { id: string; group: CaseGroup; passes: number; pass3: boolean; valid: number; infraErrors: number; undetermined: boolean; runs: ConversationRun[] }[];
+  groups: Partial<Record<CaseGroup, { total: number; passed: number; counts: CaseSignals }>>;
   counts: CaseSignals;
+  /** 基础设施错误的合计（#1508）：3 次尝试都碰上模型服务瞬时错误的运行次数，单列、不进四项计数 */
+  infraErrors: number;
 }
 
-/** --conversation 的驱动：建租户灌目录 → 每个模型每道题跑 RUNS_PER_MODEL 次 → 按模型打印「过了 x / N」与 pass^3、四项计数，
- *  结果文件按模型分组（out/ 已在 .gitignore），返回按模型汇总（跳过时返回 null，#1452 验收标准 2）。结束时关掉连接池 */
-export async function runConversationEval(modelsArg = '', casesArg = ''): Promise<ModelSummary[] | null> {
+/** 三组在输出里的叫法（#1507）：人写题、真实题·调优、真实题·留出 */
+const GROUP_LABEL: Record<CaseGroup, string> = { human: '人写题', tune: '真实题·调优', holdout: '真实题·留出' };
+const CASE_GROUPS: readonly CaseGroup[] = ['human', 'tune', 'holdout'];
+
+/** --conversation 的驱动：建租户灌目录 → 每个模型每道题跑 RUNS_PER_MODEL 次 → 按模型打印「过了 x / N」与 pass^3、按组的四项计数，
+ *  结果文件按模型分组（out/ 已在 .gitignore），返回按模型汇总（跳过时返回 null，#1452 验收标准 2）。holdout 是 --holdout：
+ *  只跑留出集（#1507，选题见 pickConversationCases）。结束时关掉连接池 */
+export async function runConversationEval(modelsArg = '', casesArg = '', holdout = false): Promise<ModelSummary[] | null> {
   const startedAt = new Date();
   const started = Date.now();
   try {
@@ -382,37 +412,63 @@ export async function runConversationEval(modelsArg = '', casesArg = ''): Promis
       console.log(`\n对话评测：跳过（${configured ? '没有可用模型名' : '缺少环境变量 LLM_BASE_URL、LLM_MODEL、LLM_API_KEY'}），评测租户已就绪`);
       return null;
     }
-    // --cases=a,b 只跑这几题（控制模型费用：验证单个修复时只跑受影响的题；不能和基线参数同用，见 eval-requirements.ts）
-    const wanted = casesArg.split(',').map(c => c.trim()).filter(Boolean);
-    const unknown = wanted.filter(id => !CONVERSATION_CASES.some(c => c.id === id));
-    if (unknown.length) throw new Error(`没有这些对话题：${unknown.join('、')}`);
-    const picked = wanted.length ? CONVERSATION_CASES.filter(c => wanted.includes(c.id)) : CONVERSATION_CASES;
-    console.log(`\n对话评测：模型 ${models.join('、')}，${picked.length} 题 × 每模型 ${RUNS_PER_MODEL} 次`);
+    // 选题（#1507）：默认 = 人写题 + 真实题·调优，holdout（--holdout）只跑留出集；--cases=a,b 只跑这几题（控制模型费用：
+    // 验证单个修复时只跑受影响的题；不能和基线参数同用，见 eval-requirements.ts），id 在人写题 + 调优题里找，未知 id 抛错
+    const picked = pickConversationCases({ holdout, ids: casesArg.split(',').map(c => c.trim()).filter(Boolean) });
+    console.log(`\n对话评测：模型 ${models.join('、')}，${picked.length} 题 × 每模型 ${RUNS_PER_MODEL} 次${holdout ? '（只跑留出集）' : ''}`);
     const summaries: ModelSummary[] = [];
     for (const model of models) {
       // assistant 用途走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
       process.env.LLM_REASONING_MODEL = model;
       const byCase = new Map<string, ConversationRun[]>();
-      for (const c of picked) {
+      for (const { c } of picked) {
         const runs: ConversationRun[] = [];
         for (let i = 1; i <= RUNS_PER_MODEL; i++) {
-          const r = await runConversationCase(c, analyst);
+          let r = await runConversationCase(c, analyst);
+          // 模型服务瞬时错误（#1508）原样重跑，最多再跑 INFRA_RETRIES 次：重跑成功的那次替代这次运行，
+          // 3 次尝试都失败才把带 infraError 的运行记进 runs（评测在同一成员上串行跑，重跑也串行）
+          for (let redo = 1; r.infraError && redo <= INFRA_RETRIES; redo++) {
+            console.log(`[${model}] ${c.id} 第 ${i} 次（基础设施错误重跑 ${redo}）：${r.infraError}`);
+            r = await runConversationCase(c, analyst);
+          }
           runs.push(r);
-          console.log(`[${model}] ${c.id} 第 ${i} 次：validated ${r.validated}，mode ${r.mode ?? '—'}，status ${r.status ?? '—'}，retried ${r.retried}${r.failed ? `（${r.failed}）` : ''}，tools ${r.toolsUsed.join(' → ') || '—'}`);
+          console.log(`[${model}] ${c.id} 第 ${i} 次：validated ${r.validated}，mode ${r.mode ?? '—'}，status ${r.status ?? '—'}，retried ${r.retried}${r.failed ? `（${r.failed}）` : ''}${r.infraError ? `（基础设施错误：${r.infraError}）` : ''}，tools ${r.toolsUsed.join(' → ') || '—'}`);
         }
         byCase.set(c.id, runs);
       }
-      const cases = picked.map(c => {
+      const cases = picked.map(({ c, group }) => {
         const runs = byCase.get(c.id) ?? [];
+        const infraErrors = runs.filter(r => r.infraError).length;
+        // 有效运行（#1508）：基础设施错误的运行不算，不足 RUNS_PER_MODEL 次的题未判定
+        const valid = runs.length - infraErrors;
+        const undetermined = valid < RUNS_PER_MODEL;
         const passes = countPassed(runs, c);
-        const pass3 = runs.length > 0 && passes === runs.length;
-        console.log(`[${model}] ${c.id}（期望 ${c.mode}/${c.status}）：过了 ${passes} / ${runs.length}${pass3 ? '，pass^3' : ''}`);
+        const pass3 = valid === RUNS_PER_MODEL && passes === RUNS_PER_MODEL;
+        console.log(`[${model}] ${c.id}（期望 ${c.mode}/${c.status}）：过了 ${passes} / ${valid}${infraErrors ? `（基础设施错误 ${infraErrors} 次，未判定）` : ''}${pass3 ? '，pass^3' : ''}`);
         for (const line of failureLines(runs, c)) console.log(`[${model}] ${c.id} ${line}`);
-        return { id: c.id, passes, pass3, runs };
+        return { id: c.id, group, passes, pass3, valid, infraErrors, undetermined, runs };
       });
-      const counts = sumSignals(picked.map(c => countSignals(byCase.get(c.id) ?? [], c)));
-      console.log(`[${model}] 四项计数：多余追问 ${counts.overClarify}，漏追问 ${counts.underClarify}，没出计划卡 ${counts.noPlan}，退回 ${counts.retried}`);
-      summaries.push({ model, cases, counts });
+      // 按组汇总（#1507 验收标准 2）：每组的题数、过了的题数（passes ≥ 2）与四项计数；顶层 counts 只算人写题 + 调优（留出集不进门槛）。
+      // 未判定的题不算过了（#1508），基础设施错误次数在组行里单列
+      const expected = new Map(picked.map(({ c }) => [c.id, c]));
+      const groups: ModelSummary['groups'] = {};
+      for (const g of CASE_GROUPS) {
+        const gc = cases.filter(c => c.group === g);
+        if (!gc.length) continue;
+        groups[g] = {
+          total: gc.length,
+          passed: gc.filter(c => !c.undetermined && c.passes >= 2).length,
+          counts: sumSignals(gc.map(c => countSignals(byCase.get(c.id) ?? [], expected.get(c.id)!))),
+        };
+      }
+      const counts = sumSignals([groups.human?.counts, groups.tune?.counts].filter((x): x is CaseSignals => x !== undefined));
+      for (const g of CASE_GROUPS) {
+        const grp = groups[g];
+        if (!grp) continue;
+        const infraTotal = cases.filter(c => c.group === g).reduce((n, c) => n + c.infraErrors, 0);
+        console.log(`[${model}] ${GROUP_LABEL[g]}：过了 ${grp.passed} / ${grp.total}，多余追问 ${grp.counts.overClarify}，漏追问 ${grp.counts.underClarify}，没出计划卡 ${grp.counts.noPlan}，退回 ${grp.counts.retried}${infraTotal ? `，基础设施错误 ${infraTotal} 次` : ''}`);
+      }
+      summaries.push({ model, cases, groups, counts, infraErrors: cases.reduce((n, c) => n + c.infraErrors, 0) });
     }
     const outDir = join(import.meta.dirname, 'out');
     mkdirSync(outDir, { recursive: true });

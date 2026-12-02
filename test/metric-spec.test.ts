@@ -495,6 +495,14 @@ describe('指标 DSL：编译出的 SQL 的结果', () => {
     ]);
   });
 
+  it('设备归属的连接是等值连接（哈希连接），不是嵌套循环连接（#1518）', async () => {
+    const sql = compileMetric(ok('base: event\nmeasure: { agg: count }\n'), ctx, '2024-07-01');
+    expect(sql).toContain('LEFT JOIN silver._device_owner o ON o.device_id = CASE WHEN b.customer_id IS NULL THEN b.device_id END');
+    const plan = (await con.runAndReadAll(`EXPLAIN ${sql}`)).getRows().map(r => String(r[1])).join('\n');
+    expect(plan).toContain('HASH_JOIN');
+    expect(plan).not.toMatch(/NESTED_LOOP_JOIN|BLOCKWISE_NL_JOIN|PIECEWISE_MERGE_JOIN|CROSS_PRODUCT/);
+  });
+
   it('consumer.city 维度一个人只有一个城市（不按源记录拆行），没有城市的记「未关联」；event 的匿名事件按设备主人取城市', async () => {
     expect(await run('base: order\nmeasure: { agg: max, field: amount }\nfilter:\n  - { field: status, op: eq, value: paid }\ndimensions:\n  - { name: city, path: consumer.city }\n')).toEqual([
       { consumer_id: 'c1', city: '北京', value: 1000 },

@@ -13,7 +13,8 @@
 // 的校验通过率与结构命中率；缺密钥跳过计划模式与起草。结果另存到 scripts/eval-requirements/out/<时间戳>-<模型名或 deterministic>.json。
 // 不连平台库，不进 CI；不打印也不保存 Key、完整 URL、请求与模型原文
 // 另有 --conversation（按整条对话评测，决议 #1429，见下方分支注释）与它的基线 --write-baseline / --compare-baseline（#1453）：
-// baseline/ 下的基线文件进仓库，只能由专门更新基线的 PR 修改
+// baseline/ 下的基线文件进仓库，只能由专门更新基线的 PR 修改。--conversation 默认跑人写题 + 真实题·调优（#1507 起接入 real-cases.ts），
+// 加 --holdout 只跑留出集：留出集只用来检验泛化、不进门槛，不能和 --cases / --compare-baseline 同用
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cmp } from '../app/lib/compare';
@@ -57,11 +58,14 @@ function modeTable(title: string, groups: Record<PlanMode, GroupStats>) {
 // 再用真实的 assistantTurn 按题跑一轮、按最后一份计划判定；每个模型 3 次。模型列表用 --models=a,b,c（缺省只用 reasoning 档的一个），
 // 端点与 Key 仍走平台默认三项。带 --write-baseline 时按模型把结果写进 eval-requirements/baseline/<模型名>.json（#1453，真实基线由
 // #1445 跑、基线文件只能由专门更新基线的 PR 修改），带 --compare-baseline 时跑完和基线比：有退步（knownFailing 的题除外）、
-// 某个模型没有基线文件或评测被跳过（缺模型配置）都以非 0 退出；两个参数不能同时给。动态 import：不带 --conversation 时本文件的行为完全不变
+// 某个模型没有基线文件或评测被跳过（缺模型配置）都以非 0 退出；两个参数不能同时给。
+// --holdout（#1507，#1458 拆分 3）只跑真实题的留出集：默认题集是人写题 + 真实题·调优，留出集不进门槛（不能和 --compare-baseline 同用），
+// --holdout --write-baseline 只更新基线里的留出组。动态 import：不带 --conversation 时本文件的行为完全不变
 const ARGS = process.argv.slice(2);
 if (ARGS.includes('--conversation')) {
   const writeBaselineArg = ARGS.includes('--write-baseline');
   const compareBaselineArg = ARGS.includes('--compare-baseline');
+  const holdoutArg = ARGS.includes('--holdout');
   if (writeBaselineArg && compareBaselineArg) {
     console.log('--write-baseline 和 --compare-baseline 不能同时用');
     process.exit(1);
@@ -72,8 +76,17 @@ if (ARGS.includes('--conversation')) {
     console.log('--cases 不能和 --write-baseline / --compare-baseline 同时用');
     process.exit(1);
   }
+  // 留出集不进门槛（#1507），也不和只跑部分题的 --cases 组合（--cases 的 id 只在人写题 + 调优题里找）
+  if (holdoutArg && compareBaselineArg) {
+    console.log('--holdout 不能和 --compare-baseline 同时用（留出集不进门槛）');
+    process.exit(1);
+  }
+  if (holdoutArg && casesArg) {
+    console.log('--holdout 不能和 --cases 同时用');
+    process.exit(1);
+  }
   const { runConversationEval } = await import('./eval-requirements/conversation');
-  const summaries = await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '', casesArg);
+  const summaries = await runConversationEval(ARGS.find(a => a.startsWith('--models='))?.slice('--models='.length) ?? '', casesArg, holdoutArg);
   if (writeBaselineArg || compareBaselineArg) {
     // 评测被跳过（缺模型配置或没有模型名）时既没有基线可写、也没法和基线比
     if (!summaries) {
@@ -83,10 +96,19 @@ if (ARGS.includes('--conversation')) {
     let failed = false;
     for (const s of summaries) {
       if (writeBaselineArg) {
+        const prev = readBaseline(s.model);
+        // --holdout --write-baseline 只改基线里的留出组（#1507）：没有上一份基线就没有可保留的人写题 / 调优部分
+        if (holdoutArg && !prev) {
+          console.log(`${s.model}：没有基线文件 ${baselinePath(s.model)}，--holdout --write-baseline 只更新留出组，先用默认题集写一份基线`);
+          failed = true;
+          continue;
+        }
         // 已有基线的 knownFailing（#1436）原样带进新基线，手工改过的不被冲掉
-        const b = toBaseline(s, readBaseline(s.model) ?? undefined);
+        const b = toBaseline(s, prev ?? undefined, { holdoutOnly: holdoutArg });
         writeBaseline(b);
         console.log(`基线已写出 ${baselinePath(s.model)}（${Object.keys(b.cases).length} 题，knownFailing ${b.knownFailing.length} 题）`);
+        // 未判定的题（#1508）：基线里记为未通过，写出的数字不是这题的真实水平，写明提醒人重跑
+        for (const [id, c] of Object.entries(b.cases)) if (c.undetermined) console.log(`${s.model}：${id} 未判定（基础设施错误），基线里记为未通过`);
         continue;
       }
       const base = readBaseline(s.model);
@@ -97,6 +119,8 @@ if (ARGS.includes('--conversation')) {
       }
       const r = compareBaseline(base, toBaseline(s));
       const problems: string[] = [];
+      // 未判定（#1508）放在第一项：这是评测基础设施的问题，先重跑再看有没有真的退步
+      if (r.undetermined.length) problems.push(`评测基础设施失败、请重跑（未判定 ${r.undetermined.join('、')}）`);
       if (r.regressions.length) problems.push(`退步 ${r.regressions.join('、')}`);
       if (r.overClarifyDelta > 0) problems.push(`多余追问比基线多 ${r.overClarifyDelta} 次`);
       console.log(`${s.model}：${problems.length ? problems.join('，') : '与基线持平'}（多余追问 ${r.overClarifyDelta >= 0 ? '+' : ''}${r.overClarifyDelta}）`);
