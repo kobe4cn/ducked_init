@@ -120,8 +120,9 @@ const extras = (ctx: ToolCtx) => ({
   ...(ctx.choices?.length ? { choices: ctx.choices } : {}),
 });
 
+/** cause（#1508）可选：模型服务出错转 422 时把原始 LlmError 传进去，调用方（对话评测）据此区分瞬时错误与配置失败 */
 export class AssistantError extends Error {
-  constructor(message: string, readonly status: 400 | 409 | 422 | 429) { super(message); }
+  constructor(message: string, readonly status: 400 | 409 | 422 | 429, cause?: unknown) { super(message, { cause }); }
 }
 
 /** 同一成员已有一轮进行中（#1249）：本层报错固定中文，句式走 msg() 进词典（ADR-0060，写法照 llm.ts 的 ABORTED） */
@@ -285,6 +286,8 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
 /**
  * 一轮问答：没配置模型服务 409；最近一次探测为不支持工具调用时 422（不发请求）；模型服务出错时本轮还没调用过工具 422，
  * 已调用过工具（含出错 / 被拒的调用）则返回 ERROR_REPLY 与本轮的 plan / workbenchSql / choices（#1209）；对话不合格 400。
+ * 两条出错路径都带出原始的 LlmError（#1508）：ERROR_REPLY 挂在 modelError、422 的 AssistantError 把它作为 cause，
+ * 对话评测据此把模型服务的瞬时错误（transient）记成基础设施错误原样重跑，不算模型判错。
  * 工具调用次数到本轮上限（maxToolCalls()，默认 MAX_TOOL_CALLS）之后模型还要调用工具时，没执行的调用回填「未执行」，再不带工具请求一次、用模型对进展与下一步的总结作答复
  * （#1180，这次请求失败时用 LIMIT_REPLY），plan / workbenchSql 照常返回；本轮 validate_plan 返回过 valid 后 prefill_workbench 最多免计 MAX_FREE_PREFILLS 次。
  * priorPlan 是对话里最近一份计划（ADR-0050）：不带进发给模型的历史，摘要拼在系统提示末尾、它的条目预先算作本轮已检索（#1179），
@@ -304,7 +307,7 @@ export async function assistantTurn(
   actor: CurrentMember, history: ChatTurn[], page: AssistantPage, priorPlan?: AnalysisPlan, signal?: AbortSignal,
 ): Promise<{
   reply: string; toolsUsed: string[]; plan?: AnalysisPlan; planStatus?: PlanStatus; planIssues?: PlanIssue[]; workbenchSql?: string; choices?: ChoiceGroup[];
-  retried?: boolean; retryReason?: 'no_plan' | 'extra_ask'; searched?: true;
+  retried?: boolean; retryReason?: 'no_plan' | 'extra_ask'; searched?: true; modelError?: LlmError;
 }> {
   // 整轮包进 withLlmContext（#1253）：这一轮里的所有模型调用（含工具里查询向量的 embedding）在 llm_calls 里共用同一个 turn_id、记提问人；
   // 跑完打一行 assistant_turn 结构化日志（#1442）再返回
@@ -357,8 +360,9 @@ export async function assistantTurn(
       } catch (e) {
         // 客户端中止（#1248）：不是模型服务的错（不 transient、不算超时），抛 400 结束本轮，不走 #1209 的 ERROR_REPLY
         if (e instanceof LlmError && e.aborted) throw new AssistantError(ABORTED, 400);
-        if (e instanceof LlmError && toolsUsed.length) return { reply: ERROR_REPLY, toolsUsed, ...extras(ctx) };
-        if (e instanceof LlmError) throw new AssistantError(`该模型服务不支持工具调用或调用失败：${e.message}`, 422);
+        // 原始 LlmError 一并带出（#1508）：返回 ERROR_REPLY 时挂在 modelError、转 422 时作为 cause，评测层据此判瞬时错误
+        if (e instanceof LlmError && toolsUsed.length) return { reply: ERROR_REPLY, toolsUsed, modelError: e, ...extras(ctx) };
+        if (e instanceof LlmError) throw new AssistantError(`该模型服务不支持工具调用或调用失败：${e.message}`, 422, e);
         throw e;
       }
       if (!response.toolCalls.length) {

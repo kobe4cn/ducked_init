@@ -3,7 +3,7 @@
 // 用真实的 assistantTurn 连测试库跑题，模型桩成先 catalog_search 再 validate_plan（llm-fixtures 的 fakeLlm / toolCalls，不连真实模型服务）：
 // 单题判定（validated / mode / status / retried / unconfirmed / excluded / toolsUsed 与 passed 的规则；#1466 起另记 issues / selected /
 // retryReason / searched）、四项计数（countSignals，noPlan 与兜底共用 missedPlan）、
-// 14 道题集与额外种子的可重复执行都对；模型服务没配置时记 failed 不抛错。
+// 14 道题集与额外种子的可重复执行都对；模型服务没配置时记 failed 不抛错，瞬时错误记 infraError 不进判定与计数（#1508）。
 // 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），在 beforeAll 里做一次，各用例共用
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { and, eq, isNull } from 'drizzle-orm';
@@ -134,6 +134,29 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(r).toMatchObject({ id: 'gmv-alias', validated: false, mode: null, status: null, toolsUsed: [], retried: false, searched: false, issues: [], selected: [], retryReason: null });
     expect(r.failed).toContain('未配置模型服务');
     expect(passed(r, GMV)).toBe(false);
+  });
+
+  it('模型服务瞬时错误记 infraError 不记 failed（#1508）：第一次请求就 500 与调过工具后 500（ERROR_REPLY 带 modelError）两条路径都算；非瞬时的 400 照旧记 failed', async () => {
+    platformDefault();
+    // 第一次请求就 500：assistantTurn 抛 422 的 AssistantError、cause 是 transient 的 LlmError
+    fakeLlm(setLlmFetch, () => new Response('boom', { status: 500 }));
+    const first = await runConversationCase(GMV, tenant.analyst);
+    expect(first.infraError).toBeTruthy();
+    expect(first.failed).toBeUndefined();
+    // 检索过一次后 500：返回 ERROR_REPLY 并带 modelError（transient）
+    fakeLlm(setLlmFetch, n => n === 1
+      ? toolCalls({ name: 'catalog_search', args: { query: 'GMV' } })
+      : new Response('boom', { status: 500 }));
+    const mid = await runConversationCase(GMV, tenant.analyst);
+    expect(mid.infraError).toBeTruthy();
+    expect(mid.failed).toBeUndefined();
+    // 非瞬时（400 不支持工具调用）是模型 / 配置失败，规则不变
+    fakeLlm(setLlmFetch, () => new Response('tools not supported', { status: 400 }));
+    const bad = await runConversationCase(GMV, tenant.analyst);
+    expect(bad.failed).toContain('不支持工具调用');
+    expect(bad.infraError).toBeUndefined();
+    // 两次瞬时错误不算通过也不算不通过：不进判定（passed 为假只是因为没出计划）
+    expect(passed(first, GMV)).toBe(false);
   });
 
   it('按本轮 status 判定（#1451）：期望追问时轮内判出的追问记过（mode 是复用也算）；期望复用时 status 是 needs_clarification 就不过', async () => {
@@ -271,6 +294,18 @@ describe('四项计数的口径（#1452 验收标准 3，决议 #1443 第 2 条�
     const runs = [run(), run({ retried: true }), run({ mode: null, status: null, toolsUsed: ['catalog_search'], retried: true })];
     expect(countSignals(runs, GMV)).toEqual({ overClarify: 0, underClarify: 0, noPlan: 1, retried: 2 });
     expect(countSignals([], GMV)).toEqual({ overClarify: 0, underClarify: 0, noPlan: 0, retried: 0 });
+  });
+
+  it('基础设施错误的运行不进判定与计数（#1508）：countPassed / countSignals / failureLines 都先滤掉 infraError 的运行', () => {
+    // ERROR_REPLY 路径带回来的运行：判定项都齐（会判过、会记漏追问），但标了 infraError 就不算通过也不算不通过
+    const infra = run({ infraError: '模型服务出错，本轮已保存目前的进展' });
+    expect(countPassed([infra, run()], GMV)).toBe(1);
+    expect(countSignals([infra], REVENUE).underClarify).toBe(0);
+    // 422 路径的运行：mode / status 为 null、检索过——不滤的话会记没出计划卡
+    const infraNull = run({ validated: false, mode: null, status: null, toolsUsed: ['catalog_search'], searched: true, infraError: 'fetch failed' });
+    expect(countSignals([infraNull], GMV)).toEqual({ overClarify: 0, underClarify: 0, noPlan: 0, retried: 0 });
+    // 也不列进「不过的每次各一行」：三次里前两次基础设施错误，只给第三次各一行
+    expect(failureLines([infra, infraNull, run({ status: 'invalid' })], GMV)).toEqual(['第 3 次不过：issues —，selected —，退回 无']);
   });
 
   it('sumSignals 把各题的四项相加成一个模型的合计，空列表全是 0', () => {

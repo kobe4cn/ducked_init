@@ -110,6 +110,12 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 
 #1467–#1472、#1484、#1486、#1499 合并后重记的基线，替换下面的首版。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`。knownFailing 按本次结果重写（3 次里过不了 2 次的题），没有沿用首版的名单。控费起见（2026-12-01 起门槛只跑 qwen4-max 对话评测），这一版没有重跑单次评测。这一版写于 #1507 之前（基线只有人写题的旧格式）；#1507 起对话评测分「人写题 / 真实题·调优 / 真实题·留出」三组，默认题集 = 人写题 + 调优，留出集单列在 `--holdout` 跑出来的 `groups.holdout` 里、不进 Sandcastle 门槛。
 
+### 基础设施错误与未判定（#1508）
+
+模型服务的瞬时错误（transient 的 `LlmError`：连接超时、拒绝连接、429、5xx、单次调用超时）不算模型判错：`assistantTurn` 在返回 `ERROR_REPLY` 时把原始 `LlmError` 挂在 `modelError`、转 422 的 `AssistantError` 把它作为 `cause` 带出；评测层（`runConversationCase`）据此把这次运行记成 `infraError`——不算通过也不算不通过、不进四项计数，也不列进「不过的每次各一行」。驱动循环对这样的运行**原样重跑，最多再跑 2 次**（`INFRA_RETRIES`，日志写「第 i 次（基础设施错误重跑 k）」），重跑成功的那次替代它；连这次在内 3 次尝试都失败才把带 `infraError` 的运行记进结果，逐题与按组的汇总里单列「基础设施错误 N 次」。非 transient 的错误（如 400 不支持工具调用）照旧记 `failed`，算模型 / 配置失败。
+
+有效运行（3 次里去掉基础设施错误）不足 3 次的题标**未判定**（`undetermined`）：写基线时 `runs` 记有效运行数、`passed` 记 false、逐题带 `infraErrors` / `undetermined`（顶层另带 `infraErrors` 合计；旧基线没有这些字段，读时按 0 / false）；`--write-baseline` 会打印「&lt;模型&gt;：X 未判定（基础设施错误），基线里记为未通过」。`--compare-baseline` 碰到未判定的题不报「退步」，输出行（仍以 `<模型>：` 开头）第一项写「评测基础设施失败、请重跑（未判定 …）」并以非 0 退出——knownFailing 里的题未判定不算。
+
 ```sh
 pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-plus   # 每题 3 次，2/3 算过；结果 out/2026-12-01T14-44-37-919Z-conversation.json
 ```

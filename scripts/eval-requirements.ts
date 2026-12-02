@@ -107,6 +107,8 @@ if (ARGS.includes('--conversation')) {
         const b = toBaseline(s, prev ?? undefined, { holdoutOnly: holdoutArg });
         writeBaseline(b);
         console.log(`基线已写出 ${baselinePath(s.model)}（${Object.keys(b.cases).length} 题，knownFailing ${b.knownFailing.length} 题）`);
+        // 未判定的题（#1508）：基线里记为未通过，写出的数字不是这题的真实水平，写明提醒人重跑
+        for (const [id, c] of Object.entries(b.cases)) if (c.undetermined) console.log(`${s.model}：${id} 未判定（基础设施错误），基线里记为未通过`);
         continue;
       }
       const base = readBaseline(s.model);
@@ -117,6 +119,8 @@ if (ARGS.includes('--conversation')) {
       }
       const r = compareBaseline(base, toBaseline(s));
       const problems: string[] = [];
+      // 未判定（#1508）放在第一项：这是评测基础设施的问题，先重跑再看有没有真的退步
+      if (r.undetermined.length) problems.push(`评测基础设施失败、请重跑（未判定 ${r.undetermined.join('、')}）`);
       if (r.regressions.length) problems.push(`退步 ${r.regressions.join('、')}`);
       if (r.overClarifyDelta > 0) problems.push(`多余追问比基线多 ${r.overClarifyDelta} 次`);
       console.log(`${s.model}：${problems.length ? problems.join('，') : '与基线持平'}（多余追问 ${r.overClarifyDelta >= 0 ? '+' : ''}${r.overClarifyDelta}）`);
