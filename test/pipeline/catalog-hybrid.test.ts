@@ -4,7 +4,9 @@
 // catalog_search（内部与 MCP 同一入口）按租户 hybrid_search 开关决定是否走混合（#432）；validate_plan 按原话判追问的那次检索同口径（#1534），
 // 租户的 hybrid_search 默认开（#1534 迁移把存量租户也改开）；hybridReady 断言向量缓存齐全，缺了就在报错里列出诊断（#610）
 import { createHash } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { catalogFor, invokeTool, runTool } from '../../app/.server/assistant/tools';
 import { judgeAmbiguity } from '../../app/.server/catalog/ambiguity';
@@ -284,6 +286,20 @@ describe('混合检索', () => {
     expect(out.startsWith('ambiguous: ')).toBe(true);
     expect(out).toContain('## '); // 关键词一路照常有结果（模板条目）
     expect(out).not.toContain('vector_fallback'); // 开着混合但没配 embedding：vectorHits 返回 off，off 过滤掉、不输出这一行
+  });
+
+  it('迁移把存量租户的 hybrid_search 都改为开（#1534 验收标准 2）：回到迁移前的 false，执行 migration.sql 里的 UPDATE 后两个租户都是 true', async () => {
+    const ids = [await newTenant('acme'), await newTenant('globex')];
+    await getDb().update(tenants).set({ hybridSearch: false }).where(inArray(tenants.id, ids)); // 迁移前列默认关
+    // 直接读 migration.sql（迁移改了这里跟着变）；UPDATE 前有一行注释，先去掉每段里的注释行再挑
+    const updates = readFileSync(join(process.cwd(), 'drizzle/20261202174255_flowery_falcon/migration.sql'), 'utf8')
+      .split('--> statement-breakpoint')
+      .map(s => s.split('\n').filter(l => !l.trim().startsWith('--')).join('\n').trim())
+      .filter(s => /^UPDATE\b/i.test(s));
+    expect(updates).toHaveLength(1);
+    for (const update of updates) await getDb().execute(sql.raw(update));
+    const rows = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(inArray(tenants.id, ids));
+    expect(rows.map(r => r.hybridSearch)).toEqual([true, true]);
   });
 
   it('catalog_search 打开混合检索但向量一路没用上时，输出在 ambiguous 后紧跟一行 vector_fallback 原因（结果只来自关键词）', async () => {
