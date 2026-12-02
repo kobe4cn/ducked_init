@@ -476,7 +476,7 @@ export function validatePlan(input: unknown, ctx: {
   // 先补字段组豁免与问过组放行的假设（同一组两个字段只取其一：豁免优先，不再重复补「按成员回答的」），再补按默认口径作答的假设；
   // 三种共用一个句式，只差「默认口径 / 成员回答的」几个字（前两种的文案与现状逐字一致，已有用例断言）
   const assumed: { term: string; entryId: string; kind: AssumedKind }[] = [
-    ...(ctx.ambiguity?.groups ?? []).flatMap((g): { term: string; entryId: string; kind: AssumedKind }[] => {
+    ...(ctx.ambiguity?.groups ?? []).flatMap((g): typeof assumed => {
       const waived = waivedFieldPick(g);
       if (waived !== undefined) return [{ term: g.term, entryId: waived, kind: 'waived' }];
       const answered = answeredPick(g);

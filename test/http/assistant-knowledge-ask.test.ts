@@ -191,10 +191,11 @@ describe('问过的组放行（#1513）', () => {
       assumptions: [], questions: [],
       excluded: [{ id: 'metric:revenue_created', reason: '成员点选的是按支付时间的口径' }],
     };
-    fakeLlm(f => app.setLlmFetch(f), n => (n === 1
-      ? toolCalls({ name: 'catalog_search', args: { query: '营收' } })
-      : n === 2 ? toolCalls({ name: 'validate_plan', args: { plan } })
-      : text('按支付口径算好了')));
+    fakeLlm(f => app.setLlmFetch(f), n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: '营收' } });
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan } });
+      return text('按支付口径算好了');
+    });
     const second = await (await post(client, { conversationId: id, choice: { entryId: 'metric:revenue_paid' } })).json();
     expect(second.planCard.status).toBe('valid');
     expect(second.planCard.questions).toEqual([]);
