@@ -25,6 +25,7 @@
     "eval:mapping": "node --env-file-if-exists=.env --import tsx scripts/eval-mapping.ts",
     "eval:mapping:compare": "node --import tsx scripts/eval-mapping-compare.ts",
     "eval:mapping:rescore": "node --import tsx scripts/eval-mapping-rescore.ts",
+    "eval:retrieval": "node --env-file-if-exists=.env --import tsx scripts/eval-retrieval.ts",
     "eval:requirements": "node --env-file-if-exists=.env --import tsx scripts/eval-requirements.ts",
     "eval:collect": "node --env-file-if-exists=.env --import tsx scripts/eval-collect.ts",
     "eval:assertions": "node --env-file-if-exists=.env --import tsx scripts/eval-assertions.ts",
