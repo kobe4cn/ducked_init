@@ -165,8 +165,10 @@ describe('检索排序 rank()', () => {
     expect(MEASURE_WORDS).toContain('金额');
     const r = rank(spendRows, spendCatalog, '消费金额', {}, 10_000);
     expect(r[0]!.entry.id).toBe('metric:spend');
-    expect(r[0]!.reasons).toEqual([{ lane: 'measure', matched: ['field:order.amount'] }]);
-    expect(r[0]!.score).toBeCloseTo(rrf(LANE_WEIGHTS.measure, 1), 12);
+    // #1533 起 spend 的中文口径（实付金额 求和）也让关键词一路直接命中「金额」：只有 1 个二元组、按标识排在该路第 22 名
+    // （measure 一路只有一个已发布指标，字段 order.amount 不是已发布指标，spend 在该路是第 1 名）
+    expect(r[0]!.reasons).toEqual([{ lane: 'keyword', matched: ['金额'] }, { lane: 'measure', matched: ['field:order.amount'] }]);
+    expect(r[0]!.score).toBeCloseTo(rrf(LANE_WEIGHTS.keyword, 22) + rrf(LANE_WEIGHTS.measure, 1), 12);
     // customer_id 的「消费者 ID」只靠「消费」命中：外键不进关键词一路
     for (const id of ['field:order.customer_id', 'field:coupon.customer_id', 'field:consent.customer_id']) expect(lanesOf(r, id), id).not.toContain('keyword');
     expect(lanesOf(r, 'field:order.amount')).toContain('keyword');
