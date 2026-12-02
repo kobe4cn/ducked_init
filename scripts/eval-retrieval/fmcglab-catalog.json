@@ -2935,6 +2935,12 @@
    "entity": "entity:custom_code",
    "field": "batch_no",
    "type": "string",
+   "note": "记录自定义码所属的生产或业务批次编号，常见格式为 B 加年月，用于按批次追溯、统计和筛选。",
+   "knowledge": {
+    "aliases": [
+     "批次号"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -3059,6 +3065,12 @@
    "entity": "entity:custom_code",
    "field": "code",
    "type": "string",
+   "note": "存储该条记录对应的自定义码值或业务编码，用于标识自定义码对象并关联具体业务数据。",
+   "knowledge": {
+    "aliases": [
+     "自定义码"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -3085,6 +3097,12 @@
    "entity": "entity:custom_code",
    "field": "produced_at",
    "type": "timestamp",
+   "note": "记录自定义码生成或生产的时间戳，可用于时间范围筛选、趋势分析和批次生产追溯。",
+   "knowledge": {
+    "aliases": [
+     "生产时间"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -3115,6 +3133,12 @@
    "entity": "entity:custom_code",
    "field": "sales_region",
    "type": "string",
+   "note": "记录自定义码对应的销售区域编码，如 R1、R2 等，用于区域维度统计、渠道分析和报表筛选。",
+   "knowledge": {
+    "aliases": [
+     "销售区域"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -3171,6 +3195,12 @@
    "entity": "entity:custom_code",
    "field": "sku",
    "type": "string",
+   "note": "记录自定义码关联的 SKU 编码，用于商品维度分析、库存与销售关联以及码值归属商品识别。",
+   "knowledge": {
+    "aliases": [
+     "SKU编码"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -3197,6 +3227,12 @@
    "entity": "entity:custom_ka_store",
    "field": "chain",
    "type": "string",
+   "note": "记录 KA 门店所属的连锁品牌或渠道名称，如华润万家、大润发、永辉，可用于按连锁体系统计门店分布和经营表现。",
+   "knowledge": {
+    "aliases": [
+     "连锁品牌"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3237,6 +3273,12 @@
    "entity": "entity:custom_ka_store",
    "field": "city",
    "type": "string",
+   "note": "记录 KA 门店所在的城市，如上海、北京、南京等，可用于按城市维度分析门店覆盖、销售表现和区域经营情况。",
+   "knowledge": {
+    "aliases": [
+     "所在城市"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3321,6 +3363,12 @@
    "entity": "entity:custom_ka_store",
    "field": "region_id",
    "type": "string",
+   "note": "记录 KA 门店所属的销售或管理区域编码，如 R1 至 R7，可用于按区域汇总门店数量、人员归属和业绩指标。",
+   "knowledge": {
+    "aliases": [
+     "区域编码"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3377,6 +3425,12 @@
    "entity": "entity:custom_ka_store",
    "field": "store_code",
    "type": "string",
+   "note": "记录 KA 门店的唯一编码，用于跨系统关联门店主数据、交易明细、库存和销售指标，保证门店识别准确一致。",
+   "knowledge": {
+    "aliases": [
+     "门店编码"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3403,6 +3457,12 @@
    "entity": "entity:custom_ka_store",
    "field": "store_name",
    "type": "string",
+   "note": "记录 KA 门店的业务名称，用于报表展示、门店识别和与门店编码配合定位具体门店。",
+   "knowledge": {
+    "aliases": [
+     "门店名称"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3429,6 +3489,12 @@
    "entity": "entity:custom_region",
    "field": "region_id",
    "type": "string",
+   "note": "自定义区域实体的区域唯一标识，用于关联区域编码与区域名称，常见取值为R1、R2等。",
+   "knowledge": {
+    "aliases": [
+     "区域ID"
+    ]
+   },
    "lineage": [
     {
      "source": "erp_mysql",
@@ -3485,6 +3551,12 @@
    "entity": "entity:custom_region",
    "field": "region_name",
    "type": "string",
+   "note": "自定义区域实体的区域名称，用于展示和筛选区域维度信息。",
+   "knowledge": {
+    "aliases": [
+     "区域名称"
+    ]
+   },
    "lineage": [
     {
      "source": "erp_mysql",
@@ -3506,6 +3578,12 @@
    "entity": "entity:custom_sellout",
    "field": "amount",
    "type": "decimal",
+   "note": "自定义零售/出货记录中的金额字段，按记录保存的数值金额，可用于汇总零售额或分析销售表现。",
+   "knowledge": {
+    "aliases": [
+     "零售金额"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3532,6 +3610,12 @@
    "entity": "entity:custom_sellout",
    "field": "product_id",
    "type": "string",
+   "note": "关联产品或商品维度的唯一标识，用于按产品统计零售金额与数量。",
+   "knowledge": {
+    "aliases": [
+     "产品ID"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3558,6 +3642,12 @@
    "entity": "entity:custom_sellout",
    "field": "qty",
    "type": "integer",
+   "note": "自定义零售/出货记录中的数量字段，表示对应产品的零售或出货件数。",
+   "knowledge": {
+    "aliases": [
+     "零售数量"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3584,6 +3674,12 @@
    "entity": "entity:custom_sellout",
    "field": "store_code",
    "type": "string",
+   "note": "发生零售/出货的门店编码，用于按门店维度进行汇总和对比。",
+   "knowledge": {
+    "aliases": [
+     "门店编码"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3610,6 +3706,12 @@
    "entity": "entity:custom_sellout",
    "field": "week",
    "type": "string",
+   "note": "记录所属的周标识，如 2026-W20，用于按周统计趋势和同比环比。",
+   "knowledge": {
+    "aliases": [
+     "周"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3742,6 +3844,12 @@
    "entity": "entity:custom_sellout",
    "field": "week_start",
    "type": "date",
+   "note": "记录所属周的开始日期，用于按日期范围筛选、排序和关联日历维度。",
+   "knowledge": {
+    "aliases": [
+     "周开始日期"
+    ]
+   },
    "lineage": [
     {
      "source": "sellout_s3",
@@ -3772,6 +3880,12 @@
    "entity": "entity:custom_station",
    "field": "city",
    "type": "string",
+   "note": "记录自定义站点所在城市，取值如上海、北京等，可用于按城市筛选和聚合站点。",
+   "knowledge": {
+    "aliases": [
+     "城市"
+    ]
+   },
    "lineage": [
     {
      "source": "station_mysql",
@@ -3856,6 +3970,12 @@
    "entity": "entity:custom_station",
    "field": "region_id",
    "type": "string",
+   "note": "标识自定义站点所属的区域编码，如 R1、R2 等，用于区域维度归类和汇总。",
+   "knowledge": {
+    "aliases": [
+     "区域编码"
+    ]
+   },
    "lineage": [
     {
      "source": "station_mysql",
@@ -3912,6 +4032,12 @@
    "entity": "entity:custom_station",
    "field": "station_id",
    "type": "string",
+   "note": "自定义站点的唯一标识编码，如 ST011，用于关联站点主数据或业务记录。",
+   "knowledge": {
+    "aliases": [
+     "站点编码"
+    ]
+   },
    "lineage": [
     {
      "source": "station_mysql",
@@ -4056,6 +4182,12 @@
    "entity": "entity:custom_station",
    "field": "station_name",
    "type": "string",
+   "note": "自定义站点的业务展示名称，用于识别具体站点。",
+   "knowledge": {
+    "aliases": [
+     "站点名称"
+    ]
+   },
    "lineage": [
     {
      "source": "station_mysql",
@@ -4077,6 +4209,12 @@
    "entity": "entity:custom_subscription",
    "field": "customer_id",
    "type": "string",
+   "note": "订阅记录对应的客户唯一标识，用于关联客户主数据并分析客户订阅情况。",
+   "knowledge": {
+    "aliases": [
+     "客户ID"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4103,6 +4241,12 @@
    "entity": "entity:custom_subscription",
    "field": "delivered",
    "type": "integer",
+   "note": "记录该订阅已交付的次数或数量，可用于衡量服务交付进度。",
+   "knowledge": {
+    "aliases": [
+     "已交付数量"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4129,6 +4273,12 @@
    "entity": "entity:custom_subscription",
    "field": "periods",
    "type": "integer",
+   "note": "订阅包含的总期数或周期数，用于计算服务覆盖时长和续费周期。",
+   "knowledge": {
+    "aliases": [
+     "订阅期数"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4155,6 +4305,12 @@
    "entity": "entity:custom_subscription",
    "field": "plan",
    "type": "string",
+   "note": "订阅对应的套餐周期类型，常见取值包括月卡、季卡和年卡。",
+   "knowledge": {
+    "aliases": [
+     "订阅套餐类型"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4195,6 +4351,12 @@
    "entity": "entity:custom_subscription",
    "field": "product_id",
    "type": "string",
+   "note": "订阅关联的产品唯一编码，用于关联产品目录并进行产品维度分析。",
+   "knowledge": {
+    "aliases": [
+     "产品ID"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4255,6 +4417,12 @@
    "entity": "entity:custom_subscription",
    "field": "start_date",
    "type": "date",
+   "note": "订阅生效或首次开始的日期，用于计算服务周期、到期时间和续费判断。",
+   "knowledge": {
+    "aliases": [
+     "订阅开始日期"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4285,6 +4453,12 @@
    "entity": "entity:custom_subscription",
    "field": "status",
    "type": "string",
+   "note": "订阅当前生命周期状态，常见取值包括 ACTIVE、PAUSED、CANCELLED 和 FINISHED。",
+   "knowledge": {
+    "aliases": [
+     "订阅状态"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4329,6 +4503,12 @@
    "entity": "entity:custom_subscription",
    "field": "sub_id",
    "type": "string",
+   "note": "订阅记录的唯一标识，用于关联订单、交付、账单等下游业务数据。",
+   "knowledge": {
+    "aliases": [
+     "订阅ID"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4355,6 +4535,12 @@
    "entity": "entity:custom_subscription",
    "field": "updated_at",
    "type": "timestamp",
+   "note": "订阅记录最近一次更新时间戳，用于追踪数据变更和增量同步。",
+   "knowledge": {
+    "aliases": [
+     "更新时间"
+    ]
+   },
    "lineage": [
     {
      "source": "mall_pg",
@@ -4961,6 +5147,12 @@
    "entity": "entity:customer",
    "field": "x_member_level",
    "type": "string",
+   "note": "客户会员等级标识，常见取值如 VIP1，用于区分客户会员层级、权益或运营策略，当前空值率较高。",
+   "knowledge": {
+    "aliases": [
+     "会员等级"
+    ]
+   },
    "lineage": [
     {
      "source": "tmall_s3",
@@ -4993,6 +5185,12 @@
    "entity": "entity:customer",
    "field": "x_mobile_mask",
    "type": "string",
+   "note": "客户手机号脱敏后的展示值，用于在保护隐私的前提下识别、展示或核对客户联系方式。",
+   "knowledge": {
+    "aliases": [
+     "手机号掩码"
+    ]
+   },
    "lineage": [
     {
      "source": "tmall_s3",
@@ -5014,6 +5212,12 @@
    "entity": "entity:customer",
    "field": "x_owner_id",
    "type": "string",
+   "note": "客户当前归属负责人或销售人员的唯一标识，空值率为 0，常用于跟进分配、业绩归属和权限控制。",
+   "knowledge": {
+    "aliases": [
+     "客户负责人ID"
+    ]
+   },
    "lineage": [
     {
      "source": "wecom_duckdb",
@@ -5040,6 +5244,12 @@
    "entity": "entity:customer",
    "field": "x_station_id",
    "type": "string",
+   "note": "客户归属的服务站点或门店标识，常见取值如 ST012、ST051，空值率约 0.15%，用于按站点管理客户分布和归属。",
+   "knowledge": {
+    "aliases": [
+     "归属站点ID"
+    ]
+   },
    "lineage": [
     {
      "source": "station_mysql",
@@ -6057,6 +6267,12 @@
    "entity": "entity:event",
    "field": "x_code",
    "type": "string",
+   "note": "事件记录中的编码标识字段，用于表示事件对应的编码信息，为字符串类型，当前空值率为0。",
+   "knowledge": {
+    "aliases": [
+     "事件编码"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -6083,6 +6299,12 @@
    "entity": "entity:event",
    "field": "x_points_cost",
    "type": "integer",
+   "note": "事件记录中消耗的积分数量，为整数类型，当前空值率为0，可用于统计积分成本或积分扣减情况。",
+   "knowledge": {
+    "aliases": [
+     "积分消耗"
+    ]
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -6109,6 +6331,12 @@
    "entity": "entity:event",
    "field": "x_received",
    "type": "string",
+   "note": "标记事件相关权益、奖励或试用资格是否已被领取，常见取值为“是”和“否”，可用于筛选已领取行为。",
+   "knowledge": {
+    "aliases": [
+     "是否已领取"
+    ]
+   },
    "lineage": [
     {
      "source": "activity_s3",
@@ -6145,6 +6373,12 @@
    "entity": "entity:event",
    "field": "x_reward_type",
    "type": "string",
+   "note": "记录事件产生的奖励类别，常见取值包括“红包”“积分”和“无”，可用于区分不同激励形式。",
+   "knowledge": {
+    "aliases": [
+     "奖励类型"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -6185,6 +6419,12 @@
    "entity": "entity:event",
    "field": "x_reward_value",
    "type": "decimal",
+   "note": "记录奖励对应的数值大小，例如红包金额或积分数量，为十进制类型，当前空值率为0。",
+   "knowledge": {
+    "aliases": [
+     "奖励价值"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -6211,6 +6451,12 @@
    "entity": "entity:event",
    "field": "x_scan_region",
    "type": "string",
+   "note": "标识扫码事件发生的区域编码，常见取值包括R1至R7，可用于按区域分析扫码行为分布。",
+   "knowledge": {
+    "aliases": [
+     "扫码区域"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -7651,6 +7897,12 @@
    "entity": "entity:order",
    "field": "x_live_account",
    "type": "string",
+   "note": "记录订单对应的直播销售账号或达人名称，可用于分析不同直播间或达人的订单来源与转化表现。",
+   "knowledge": {
+    "aliases": [
+     "直播达人账号"
+    ]
+   },
    "lineage": [
     {
      "source": "douyin_s3",
@@ -7695,6 +7947,12 @@
    "entity": "entity:order",
    "field": "x_logistics_company",
    "type": "string",
+   "note": "记录订单配送或发货使用的物流公司名称，可用于物流渠道分布、履约时效和服务商分析。",
+   "knowledge": {
+    "aliases": [
+     "物流公司"
+    ]
+   },
    "lineage": [
     {
      "source": "oms_mongo",
@@ -8435,6 +8693,12 @@
    "entity": "entity:points_transaction",
    "field": "x_reason",
    "type": "string",
+   "note": "记录积分流水发生的具体业务原因，用于区分积分增加或减少的来源场景，例如下单获得、扫码获得、签到、过期、人工调整、兑换等。",
+   "knowledge": {
+    "aliases": [
+     "积分变动原因"
+    ]
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -8487,6 +8751,12 @@
    "entity": "entity:points_transaction",
    "field": "x_ref_no",
    "type": "string",
+   "note": "记录该积分流水关联的业务单据编号或外部参考号，用于追溯积分变动对应的订单、活动或其他业务记录，部分流水可能没有关联单号。",
+   "knowledge": {
+    "aliases": [
+     "积分流水关联单号"
+    ]
+   },
    "lineage": [
     {
      "source": "member_pg",
@@ -8888,6 +9158,12 @@
    "entity": "entity:product",
    "field": "x_barcode",
    "type": "string",
+   "note": "记录商品的条形码标识，用于唯一识别产品、扫码检索、库存管理和销售核对。",
+   "knowledge": {
+    "aliases": [
+     "商品条形码"
+    ]
+   },
    "lineage": [
     {
      "source": "erp_mysql",
@@ -8914,6 +9190,12 @@
    "entity": "entity:product",
    "field": "x_points_per_scan",
    "type": "integer",
+   "note": "记录商品每次扫码可获得的积分数值，用于会员积分发放、扫码活动计算和用户权益核销。",
+   "knowledge": {
+    "aliases": [
+     "每次扫码积分"
+    ]
+   },
    "lineage": [
     {
      "source": "scan_mysql",
@@ -8940,6 +9222,12 @@
    "entity": "entity:product",
    "field": "x_spec",
    "type": "string",
+   "note": "描述商品的包装或容量规格，例如“100g×8”“250ml×10”，用于区分同商品不同规格、辅助销售统计和库存管理。",
+   "knowledge": {
+    "aliases": [
+     "商品规格"
+    ]
+   },
    "lineage": [
     {
      "source": "erp_mysql",
@@ -9251,6 +9539,12 @@
     "table": "gold.metric__57b692dc-1a09-42fb-834e-54452039d2bf",
     "rows": 918,
     "at": "2026-11-28T02:05:11.890Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "活跃订阅数"
+    ],
+    "note": "统计状态为 ACTIVE 的订阅记录数，反映当前活跃订阅规模。"
    }
   },
   {
@@ -9413,6 +9707,12 @@
     "table": "gold.metric__d7bec52e-06ee-4743-97fc-f739a0cf1fcb",
     "rows": 155662,
     "at": "2026-11-29T00:01:11.115Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近365天有效订单金额"
+    ],
+    "note": "统计最近365天创建且订单状态为已支付、已发货或已完成的订单明细金额合计。"
    }
   },
   {
@@ -9481,6 +9781,12 @@
     "table": "gold.metric__66fa4f96-4693-4f26-a9d0-29e999d7567e",
     "rows": 42716,
     "at": "2026-11-29T00:01:03.713Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近365天有效渠道数"
+    ],
+    "note": "统计最近365天内状态为已支付、已发货或已完成的订单中不同渠道的数量，用于评估有效订单覆盖的销售渠道广度。"
    }
   },
   {
@@ -9532,6 +9838,12 @@
     "table": "gold.metric__5730f9bb-c217-43ce-a8ad-78c3690b1580",
     "rows": 25570,
     "at": "2026-11-28T02:05:11.777Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "优惠券核销率"
+    ],
+    "note": "统计优惠券记录中状态为已核销的行数占全部优惠券行数的比例，用于衡量优惠券实际核销使用情况。"
    }
   },
   {
@@ -9595,6 +9907,12 @@
     "table": "gold.metric__6ef0fc4e-7a54-4ec8-abd4-86e46159e70d",
     "rows": 47344,
     "at": "2026-11-29T00:01:04.840Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "最近有效订单距今天数"
+    ],
+    "note": "计算状态为已支付、已发货或已完成的订单中最近一次创建时间距当前日期的天数，用于识别客户活跃度和复购间隔。"
    }
   },
   {
@@ -9654,6 +9972,12 @@
     "table": "gold.metric__0fdade12-525e-4798-8e30-bcc79784f51a",
     "rows": 21568,
     "at": "2026-11-28T02:05:08.786Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "距最近扫码天数"
+    ],
+    "note": "基于行为事件中event_type等于scan的记录，计算距离最近一次扫码发生日期已经过去的天数，用于衡量扫码活跃度或沉默时长。"
    }
   },
   {
@@ -9816,6 +10140,12 @@
     "table": "gold.metric__ddf0e0a6-50f2-4bda-aecd-1d6754316617",
     "rows": 8687,
     "at": "2026-11-28T02:05:16.734Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "加入群组次数"
+    ],
+    "note": "统计行为事件中event_type等于group_join的记录行数，表示用户加入群组的次数。"
    }
   },
   {
@@ -9895,6 +10225,12 @@
     "table": "gold.metric__b6629485-0143-4363-b793-24a21fe9a4da",
     "rows": 23244,
     "at": "2026-11-29T00:01:09.023Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近365天奶粉有效订单金额"
+    ],
+    "note": "统计最近365天创建且订单状态为已支付、已发货或已完成的奶粉类订单明细金额合计。"
    }
   },
   {
@@ -9964,6 +10300,9 @@
     "at": "2026-11-29T00:01:03.851Z"
    },
    "knowledge": {
+    "aliases": [
+     "近365天有效订单数"
+    ],
     "claims": [
      {
       "type": "unit",
@@ -9985,7 +10324,8 @@
       "type": "time_meaning",
       "value": "order_time"
      }
-    ]
+    ],
+    "note": "统计最近365天内状态为已支付、已发货或已完成的订单行数，用于衡量近期有效成交订单规模。"
    }
   },
   {
@@ -10110,6 +10450,12 @@
     "table": "gold.metric__66699e09-74c6-4581-affd-88c2321c8eca",
     "rows": 7014,
     "at": "2026-11-28T02:05:13.142Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近90天扫码获得积分"
+    ],
+    "note": "统计最近90天内积分流水中变动原因为扫码获得（EARN_SCAN）的积分变动求和，用于衡量用户通过扫码行为累计获得的积分规模。"
    }
   },
   {
@@ -10189,6 +10535,12 @@
     "table": "gold.metric__b4047a5c-0224-4961-b653-238c68702775",
     "rows": 9024,
     "at": "2026-11-29T00:01:08.445Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近90天奶粉有效订单金额"
+    ],
+    "note": "统计最近90天创建且订单状态为已支付、已发货或已完成的奶粉类订单明细金额合计。"
    }
   },
   {
@@ -10538,6 +10890,12 @@
     "table": "gold.metric__dbe6e309-2191-44a4-aff1-885554f31765",
     "rows": 43411,
     "at": "2026-11-29T00:01:12.021Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近365天区域有效订单金额"
+    ],
+    "note": "统计最近365天内状态为已支付、已发货或已完成的订单金额总和，通常按区域维度汇总以分析各区域收入贡献。"
    }
   },
   {
@@ -10608,6 +10966,12 @@
     "table": "gold.metric__ded58fae-65dc-4ab9-b7e1-6db57863b933",
     "rows": 20104,
     "at": "2026-11-28T02:05:18.006Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近90天各销售大区扫码次数"
+    ],
+    "note": "统计最近90天内行为事件中event_type等于scan的记录行数，用于衡量近期扫码行为频次。"
    }
   },
   {
@@ -10746,6 +11110,12 @@
     "table": "gold.metric__aa6cfaca-0b3d-444a-a357-c7d5999a8e13",
     "rows": 1201,
     "at": "2026-11-28T02:05:14.199Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "试用已领取次数"
+    ],
+    "note": "统计行为事件中event_type等于trial_signup且x_received等于“是”的记录行数，表示试用资格已被领取的行为次数。"
    }
   },
   {
@@ -10809,6 +11179,12 @@
     "table": "gold.metric__1782d63f-d582-4bcd-8c0b-626ea2bc23a4",
     "rows": 0,
     "at": "2026-11-28T02:05:06.649Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近7天商品浏览次数"
+    ],
+    "note": "统计最近7天内行为事件中event_type等于view_product的记录行数，用于衡量近期商品浏览活跃度。"
    }
   },
   {
@@ -16972,6 +17348,12 @@
     "table": "gold.tag__836b41a1-73d2-4d3a-a500-5411694774f1",
     "rows": 69334,
     "at": "2026-12-01T20:34:50.071Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "高消费人群"
+    ],
+    "note": "基于近365天收入指标，收入大于等于5000标记为high，否则标记为normal，用于识别高消费客户。"
    }
   },
   {
@@ -17023,6 +17405,12 @@
     "table": "gold.tag__6fb519aa-8873-47e5-9224-49346365e2b5",
     "rows": 69334,
     "at": "2026-11-29T00:01:05.172Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "高价值扫码人群"
+    ],
+    "note": "综合近365天收入和近30天扫码次数，收入大于等于500且扫码次数大于等于3时标记为高价值扫码，否则标记为其他，用于筛选高价值活跃扫码客户。"
    }
   },
   {
@@ -17075,6 +17463,12 @@
     "table": "gold.tag__f0da8096-7932-4159-a36d-40a92f7c469e",
     "rows": 69334,
     "at": "2026-11-29T00:01:12.351Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "客户生命周期阶段"
+    ],
+    "note": "根据距最近一次下单天数划分客户生命周期，小于等于30天为活跃，小于等于90天为预警，大于90天为流失，其余为未购买，用于客户分层运营。"
    }
   },
   {
@@ -17125,6 +17519,12 @@
     "table": "gold.tag__89685907-797c-40ef-817f-7aea6a3c155b",
     "rows": 69334,
     "at": "2026-11-29T00:01:07.212Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "奶粉消费人群"
+    ],
+    "note": "基于近365天奶粉收入，收入大于0时标记为奶粉人群，否则标记为其他，用于识别有奶粉购买行为的客户。"
    }
   },
   {
@@ -17176,6 +17576,12 @@
     "table": "gold.tag__d5a0c41f-242b-49f3-85f0-743ecd86d7c3",
     "rows": 69334,
     "at": "2026-11-29T00:01:10.810Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近一年复购人群"
+    ],
+    "note": "根据近365天订单次数划分，订单次数大于等于2为复购人群，等于1为单次购买，其余为未购买，用于复购运营和客户价值判断。"
    }
   },
   {
@@ -17227,6 +17633,12 @@
     "table": "gold.tag__63298abd-d44a-4d8f-ab17-6e5353be5231",
     "rows": 69334,
     "at": "2026-11-28T02:05:13.223Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "近30天扫码活跃"
+    ],
+    "note": "基于近30天扫码次数，扫码次数大于等于3为高频扫码，大于等于1为偶尔扫码，其余为未扫码，用于扫码活跃度分层。"
    }
   },
   {
@@ -17278,6 +17690,12 @@
     "table": "gold.tag__9d10865c-2b42-482a-bf59-5a67a928bfcc",
     "rows": 69334,
     "at": "2026-11-29T00:01:07.742Z"
+   },
+   "knowledge": {
+    "aliases": [
+     "扫码未购人群"
+    ],
+    "note": "结合近30天扫码次数和近365天订单次数，扫码次数大于等于3且近一年订单次数为0时标记为扫码未购，否则标记为其他，用于识别有扫码行为但未转化的客户。"
    }
   },
   {
