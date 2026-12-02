@@ -89,7 +89,8 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * memberText 是本轮最后一条成员消息的原文（#1476）：validate_plan / 存草稿 / 填工作台传给 validatePlan，判「点了名的口径」
  * 与产品一致（派生的 unknown 不追问，只追问成员原话里点名的口径）；外部经 MCP 调用不带 ctx，没有原话
  * memberAmbiguity 是 validate_plan 第一次按 memberText 判出的歧义（#1484）：一轮只算一次的缓存（修正重试不再读库），
- * 与 ambiguity（最后一次 catalog_search 的结果）经 mergeAmbiguity 合并后才传给 validatePlan，原话判出的组不进 ambiguity
+ * 与 ambiguity（最后一次 catalog_search 的结果）经 mergeAmbiguity 合并后才传给 validatePlan，原话判出的组不进 ambiguity；
+ * 零工具文字回答的退回依据 memberHasHits（#1511）与它共用同一次检索，也写这个缓存
  * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043）
  * shown 是本轮目录工具展示过的条目 id → 展示时的语义哈希（#1510）：模型抄 64 位哈希容易抄错，本轮刚展示过的条目哈希只可能是抄错，
  * validate_plan 用它把计划里写错 / 漏写的 semanticHash（和漏写的 version）补成展示的值再校验；助手循环预载的上一份计划条目只进 retrieved，不进 shown */
@@ -103,23 +104,42 @@ const TEXT = { type: 'string' };
 /** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
 const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
 
+/** 按成员原话对当前目录做一次同源检索（#1484，#1511）：原话歧义判定（memberAmbiguityFor）与零工具文字回答的退回依据
+ *  （memberHasHits）共用——照 catalog_search 的做法检索原话（不开 hybrid，省一次 embedding），空间取原话点名的。
+ *  检索排到的条目不记进 retrieved（没被模型看过，不该进计划的候选集合） */
+const memberRankedFor = async (actor: CurrentMember, memberText: string) => {
+  const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
+    .filter(s => memberText.includes(s.name)).map(s => s.id);
+  const c = await catalogFor(actor);
+  const { ranked, fallback } = await rankedSearch(actor.tenant.id, visibilityClass(actor.role), c, memberText,
+    { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: false });
+  return { c, ranked, fallback };
+};
+
 /** 按成员原话对当前目录做一次歧义判定（#1484）：validate_plan 判「必须追问」不依赖模型有没有调 catalog_search、用什么检索词——
  * 有原话时照 catalog_search 的做法检索原话（不开 hybrid，省一次 embedding），判定用同一个 judgeAmbiguity（ADR-0047）；
- * 检索排到的条目不记进 retrieved（没被模型看过，不该进计划的候选集合）；投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
+ * 投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
  * 结果缓存在 ctx.memberAmbiguity，一轮只算一次；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
 const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<Ambiguity | undefined> => {
   const memberText = ctx?.memberText;
   if (!memberText) return undefined;
   if (!ctx.memberAmbiguity) {
-    const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
-      .filter(s => memberText.includes(s.name)).map(s => s.id);
-    const c = await catalogFor(actor);
-    const { ranked, fallback } = await rankedSearch(actor.tenant.id, visibilityClass(actor.role), c, memberText,
-      { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: false });
+    const { c, ranked, fallback } = await memberRankedFor(actor, memberText);
     const { ambiguous, groups, defaults } = fallback ? NO_AMBIGUITY : judgeAmbiguity(ranked, c, memberText);
     ctx.memberAmbiguity = { ambiguous, groups, defaults };
   }
   return ctx.memberAmbiguity;
+};
+
+/** 成员原话按 catalog_search 同源检索能不能命中条目（#1511）：零工具文字回答的退回依据——命中的文字回答本该先查目录出计划卡，
+ *  按 no_plan 退回一次；打招呼等命不中的仍算闲聊，原话为空 / 纯空白与投影不可用（回退）都算命不中。
+ *  不写 ctx.retrieved（条目没被模型看过），顺手把 ctx.memberAmbiguity 缓存好（退回后模型调 validate_plan 就不用再检索一次） */
+export const memberHasHits = async (actor: CurrentMember, ctx: ToolCtx): Promise<boolean> => {
+  const memberText = ctx.memberText;
+  if (!memberText?.trim()) return false;
+  const { c, ranked, fallback } = await memberRankedFor(actor, memberText);
+  if (!ctx.memberAmbiguity) ctx.memberAmbiguity = fallback ? NO_AMBIGUITY : judgeAmbiguity(ranked, c, memberText);
+  return ranked.length > 0 && !fallback;
 };
 
 /** 合并原话判出的歧义与检索判出的歧义（#1484）：原话为准——原话判定里出现过的词（groups 与 defaults 的 term，小写比较）用原话的结果
@@ -179,13 +199,14 @@ const planIssueRef = (i: PlanIssue) => `${i.path || '（计划）'}${i.entryId ?
 const planIssueLine = (i: PlanIssue) => `- ${planIssueRef(i)}：${i.message}${i.next ? `；下一步：${i.next}` : ''}`;
 
 const isDependencyIssue = (i: PlanIssue) => i.path.endsWith('.version') || i.path.endsWith('.semanticHash');
-const isHiddenIssue = (i: PlanIssue) => i.kind === 'hidden';
+/** 问题带 kind: 'hidden'（选中的条目不在可见目录里）：invalid 退回的提示据此把 unsupported 指引放最前面（#1511） */
+export const isHiddenIssue = (i: PlanIssue) => i.kind === 'hidden';
 
 /** 依赖变了的一条问题：validate_plan 与存草稿 / 填工作台前的重新校验共用，带上重新检索的提示（#1179：沿用对话里的计划、条目已升版时模型据此重新检索） */
 const dependencyLine = (i: PlanIssue) => `- ${planIssueRef(i)}：依赖变了（版本或语义哈希与当前目录不一致，要重新检索、换上当前的 version 与 semanticHash）——${i.message}`;
 
-/** validate_plan 的问题清单：依赖变了的那几条按 dependencyLine 写 */
-const planIssueLines = (issues: PlanIssue[]) => issues.map(i => (isDependencyIssue(i) ? dependencyLine(i) : planIssueLine(i))).join('\n');
+/** validate_plan 的问题清单：依赖变了的那几条按 dependencyLine 写；助手循环的 invalid 退回提示也用它（#1511） */
+export const planIssueLines = (issues: PlanIssue[]) => issues.map(i => (isDependencyIssue(i) ? dependencyLine(i) : planIssueLine(i))).join('\n');
 
 /** 重新校验没通过时的两种动作：存草稿与把 SQL 填进工作台，文案只差「保存 / 填入」那几个词（save 的逐字文案有历史用例断言） */
 type StaleAction = 'save' | 'prefill';

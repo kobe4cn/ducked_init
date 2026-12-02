@@ -14,6 +14,9 @@
 // 本该出计划卡却没出（#1467：没拿到结构合格的计划，且检索过 / 只看了目录 / 试过校验）或多问了一轮（validate_plan 判定不必追问）时退回去重来一次（#1441，决议 #1431），
 // 退回提示不进对话历史、不算工具次数；仍没出计划卡时答复末尾加提示并打 assistant_no_plan 日志（reason: retried）；撞上限的总结出口没出计划卡时同样加提示（reason: limit）、
 // 一个工具都没调的闲聊不退回不加提示只打日志（reason: chat）；
+// 兜底扩到三种新的收尾（#1511）：结构合格的计划以 invalid 收尾（选了看不到的条目等）也退回一次，提示带问题清单与「转 unsupported」的指引；
+// 工具次数只剩 2 次还没计划时插一条 system 提示（只插一次、不算工具次数），引导下一步必须 validate_plan 或 unsupported；
+// 一个工具没调就用文字回答、但成员原话按 catalog_search 同源检索能命中条目时按没出计划卡退回一次（命不中的招呼照旧算闲聊）；
 // 一轮正常结束时打一行 assistant_turn 结构化日志（#1442），带选模式提示词的版本号 planPromptVersion，只有结果字段、不记对话内容；
 // 中途模型出错且本轮已调用过工具时返回 ERROR_REPLY 与本轮进展，第一次请求就出错仍 422（#1209）；
 // 一轮开始时解析一次 reasoning 档位的路由（#531），整轮每次请求都用同一套端点与模型（chatToolsWith）、在 platform.llm_calls 记一条 assistant（route=reasoning），不存提示词与答复原文
@@ -28,7 +31,7 @@ import { dataOnlyNotice } from '../llm-prompts';
 import { toolSupport } from '../model-provider';
 import type { ChoiceGroup } from './conversations';
 import { missedPlan } from './no-plan';
-import { invokeTool, PLAN_MODE_RULE, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
+import { invokeTool, isHiddenIssue, memberHasHits, PLAN_MODE_RULE, planIssueLines, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
 import { msg } from '~/lib/i18n';
 
 /** 每轮最多调用工具次数的默认值（ASSISTANT_MAX_TOOL_CALLS 没填或非法时用），用完时不带工具再请求一次、让模型总结进展与下一步（#1180）；
@@ -78,6 +81,19 @@ export const NO_PLAN_PROMPT = formatServer('zh-CN', msg('本轮已检索到目�
 export const CLARIFY_PROMPT = formatServer('zh-CN', msg('平台判定这个需求不必追问。请按默认口径起草，把口径写成未确认的假设，再交给 validate_plan。'));
 /** 退回过一次仍没出计划卡时追加在答复末尾的一句 */
 export const NO_PLAN_SUFFIX = formatServer('zh-CN', msg('这次没有生成计划卡，回复『出计划』可以重试'));
+/** 本轮最近一份结构合格的计划以 invalid 收尾时，退回去重来的 system 提示（#1511）：问题清单由退回处拼在后面 */
+export const INVALID_PROMPT = formatServer('zh-CN', msg('这份计划没有通过校验（status: invalid）。请按问题清单修正后重新交给 validate_plan。'));
+/** invalid 退回提示附的 unsupported 指引（#1511）：目录里没有的口径 / 粒度、看不到的条目，本该转 mode: unsupported 说明缺什么 */
+export const INVALID_UNSUPPORTED_HINT = formatServer('zh-CN', msg('成员要的口径或粒度在目录里找不到、或所选条目你看不到时，不要硬凑计划：改用 mode: unsupported，说明缺什么、建议下一步。'));
+/** 工具次数只剩 2 次且还没出计划时插进的 system 提示（#1511）：把模型引到收尾——validate_plan 或 unsupported，不算工具次数 */
+export const LAST_TOOLS_PROMPT = formatServer('zh-CN', msg('本轮工具调用只剩 2 次。下一步必须把分析计划交给 validate_plan；目录里找不到成员要的口径或粒度时，改用 mode: unsupported 说明缺什么。'));
+
+/** invalid 退回的 system 提示（#1511）：基础句 + 问题清单（validate_plan 同款行）+ unsupported 指引。「成员要的口径在目录里找不到」
+ *  代码判不出来（不另写启发式，见票里的决定），指引总是附上；有 kind: 'hidden' 的 issue（选了看不到的条目）时放到最前面强调 */
+const invalidRetryPrompt = (issues: PlanIssue[]) =>
+  (issues.some(isHiddenIssue)
+    ? [INVALID_UNSUPPORTED_HINT, INVALID_PROMPT, planIssueLines(issues)]
+    : [INVALID_PROMPT, planIssueLines(issues), INVALID_UNSUPPORTED_HINT]).join('\n');
 
 /** 交给成员的问题清单最多列几行、YAML 最多几个字（侧栏把答复截到 4000 字，代码块要能闭合） */
 const MAX_ISSUE_LINES = 20;
@@ -300,6 +316,10 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  * 填工作台，且检索过新条目 / 只看了目录 / 试过校验），或选了 clarify 而 validate_plan 判定不必追问（ctx.clarifyNeeded false）时，
  * 把退回提示放进本轮 messages 再请求一次（每轮最多 1 次，不算工具调用次数）；没出计划卡的 assistant_no_plan 日志按路径带 reason：
  * 退回后仍没出（retried）、撞上限的总结出口没出（limit，答复末尾也加 NO_PLAN_SUFFIX）、一个工具都没调的闲聊（chat，不退回、答复不变）。
+ * 兜底扩到三种新的收尾（#1511，优先级 noPlan > invalid > extra_ask）：结构合格的计划以 invalid 收尾（ctx.planStatus 是 invalid）也退回一次，
+ * 提示带问题清单与「目录里没有就转 unsupported」的指引（有 kind: 'hidden' 的 issue 时指引放最前面）；
+ * 工具次数只剩 2 次还没出计划时，在一批工具执行完、下一次请求前插一条 LAST_TOOLS_PROMPT 的 system 提示（只插一次、不算工具次数，toolLimit ≤ 2 不插）；
+ * 一个工具没调就答文字、但成员原话能按 catalog_search 同源检索命中条目（memberHasHits）时按 no_plan 退回，命不中（含投影回退）照旧算闲聊。
  * 第二次请求出错沿用 #1209 的分支
  * 一轮正常结束时打一行 assistant_turn 结构化日志（#1442）：planPromptVersion、租户、本轮工具次数与本轮计划的模式，不记对话内容；抛错的轮次不打
  */
@@ -307,15 +327,15 @@ export async function assistantTurn(
   actor: CurrentMember, history: ChatTurn[], page: AssistantPage, priorPlan?: AnalysisPlan, signal?: AbortSignal,
 ): Promise<{
   reply: string; toolsUsed: string[]; plan?: AnalysisPlan; planStatus?: PlanStatus; planIssues?: PlanIssue[]; workbenchSql?: string; choices?: ChoiceGroup[];
-  retried?: boolean; retryReason?: 'no_plan' | 'extra_ask'; searched?: true; modelError?: LlmError;
+  retried?: boolean; retryReason?: 'no_plan' | 'extra_ask' | 'invalid'; searched?: true; modelError?: LlmError;
 }> {
   // 整轮包进 withLlmContext（#1253）：这一轮里的所有模型调用（含工具里查询向量的 embedding）在 llm_calls 里共用同一个 turn_id、记提问人；
   // 跑完打一行 assistant_turn 结构化日志（#1442）再返回
   // 兜底每轮最多退回 1 次（#1441）：放在闭包外（#1451），函数末尾统一把 retried 合进返回值，一处覆盖全部出口；
-  // retryReason 是这次退回的原因（#1466，评测记「没出计划卡 / 多余追问」），searched 是本轮有没有新检索过条目（#1466，
+  // retryReason 是这次退回的原因（#1466，评测记「没出计划卡 / 多余追问」；#1511 加「以 invalid 收尾」），searched 是本轮有没有新检索过条目（#1466，
   // 评测与兜底共用 missedPlan 的入参；retrieved 只在工具调用里长，工具调完查一次就够，出口都在工具调用之后）
   let retried = false;
-  let retryReason: 'no_plan' | 'extra_ask' | undefined;
+  let retryReason: 'no_plan' | 'extra_ask' | 'invalid' | undefined;
   let searched = false;
   const turn = await withLlmContext({ actorEmail: actor.email }, async () => {
     checkHistory(history);
@@ -371,12 +391,18 @@ export async function assistantTurn(
         // 「该出计划卡却没出」用 missedPlan（#1466，#1467 补齐路径）：与评测的 noPlan 计数同一个函数——
         // 检索过、看过目录（catalog_overview）、试过校验但结构不合法（planned 为 false）都算
         const noPlan = !retried && missedPlan({ toolsUsed, searched: ctx.retrieved.size > preloaded, planned: !!ctx.plan });
+        // 以 invalid 收尾（#1511）：结构合格的计划（ctx.plan 非空）最后一次校验是 invalid——选了看不到的条目、版本或哈希对不上等，
+        // 原来的兜底只管没出计划卡与多余追问，invalid 就直接结束了；排在 noPlan 之后：结构不合法时 ctx.plan 为空、仍按 no_plan 退回
+        const invalidEnd = !retried && !noPlan && !!ctx.plan && ctx.planStatus === 'invalid';
         const extraAsk = !retried && ctx.plan?.mode === 'clarify' && !ctx.clarifyNeeded;
-        if (noPlan || extraAsk) {
+        if (noPlan || invalidEnd || extraAsk) {
           retried = true;
-          retryReason = noPlan ? 'no_plan' : 'extra_ask';
+          let prompt: string;
+          if (noPlan) { retryReason = 'no_plan'; prompt = NO_PLAN_PROMPT; }
+          else if (invalidEnd) { retryReason = 'invalid'; prompt = invalidRetryPrompt(ctx.planIssues ?? []); }
+          else { retryReason = 'extra_ask'; prompt = CLARIFY_PROMPT; }
           messages.push({ role: 'assistant', content: response.content ?? '' });
-          messages.push({ role: 'system', content: noPlan ? NO_PLAN_PROMPT : CLARIFY_PROMPT });
+          messages.push({ role: 'system', content: prompt });
           continue;
         }
         // 退回过仍没出计划卡：答复末尾加固定提示，并打一条结构化日志（只有结果字段，不记对话内容，ADR-0043）

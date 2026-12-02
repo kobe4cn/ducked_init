@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import type { CurrentMember } from '../../app/.server/auth';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { auditLogs, dslVersions, knowledgeAliases, llmCalls, mappingVersions, tenants } from '../../app/.server/db/schema';
-import { assistantTurn, AssistantError, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
+import { assistantTurn, AssistantError, CLARIFY_PROMPT, ERROR_REPLY, INVALID_PROMPT, INVALID_UNSUPPORTED_HINT, LAST_TOOLS_PROMPT, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
 import { catalogFor, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import { semanticHash, type AnalysisPlan } from '../../app/.server/catalog/plan';
 import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
@@ -583,6 +583,82 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
         ['assistant_turn', undefined],
         ['assistant_no_plan', 'limit'], ['assistant_turn', undefined],
       ]);
+    } finally {
+      info.mockRestore();
+    }
+  });
+});
+
+describe('以 invalid 收尾、工具次数将用完、零工具文字回答也退回一次（#1511）', () => {
+  /** 结构合法的计划（与 #1441 那组同形状）；校验结果不影响它被 ctx.plan 带走 */
+  const emptyPlan = {
+    schemaVersion: 1 as const, mode: 'reuse_result' as const,
+    selected: [], request: { dimensions: [] }, steps: [], assumptions: [], questions: [],
+  };
+
+  it('本轮最近一份计划 status 是 invalid（选了看不到的模板条目）：退回一次（retryReason: invalid），提示带问题清单、unsupported 指引在最前面；重试出了 valid 计划就照常返回', async () => {
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    // 结构合法但选了目录里没有的模板（问题带 kind: 'hidden'）：status 是 invalid，ctx.plan 照样有值
+    const hiddenPlan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'template:churn', version: 1, semanticHash: '0'.repeat(64) }],
+      request: { dimensions: [] }, steps: [], assumptions: [], questions: [],
+    };
+    const { received } = fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'validate_plan', args: { plan: hiddenPlan } }, TOOL_USAGE);
+      if (n === 2) return text('用流失预测模板算一下', TEXT_USAGE);
+      if (n === 3) return toolCalls({ name: 'validate_plan', args: { plan: emptyPlan } }, TOOL_USAGE);
+      return text('计划已出', TEXT_USAGE);
+    });
+    const turn = await assistantTurn(viewer, [{ role: 'user', content: '预测一下客户流失' }], PAGE);
+    expect(turn).toEqual({ reply: '计划已出', toolsUsed: ['validate_plan', 'validate_plan'], plan: emptyPlan, planStatus: 'valid', retried: true, retryReason: 'invalid' });
+    expect(received).toHaveLength(4);
+    // 退回请求末尾是模型的文字加 system 提示：条目看不见时 unsupported 指引放最前面，后面是基础句与问题清单
+    const retry = received[2].body.messages;
+    expect(retry.at(-2)).toEqual({ role: 'assistant', content: '用流失预测模板算一下' });
+    expect(retry.at(-1)!.role).toBe('system');
+    expect(retry.at(-1)!.content.startsWith(INVALID_UNSUPPORTED_HINT)).toBe(true);
+    expect(retry.at(-1)!.content).toContain(INVALID_PROMPT);
+    expect(retry.at(-1)!.content).toContain('template:churn');
+    expect(retry.at(-1)!.content).toContain('不在可见目录里');
+  });
+
+  it('invalid 的问题不带 hidden（哈希对不上）：unsupported 指引附在问题清单后面；退回一次后再交 invalid 计划、只答文字，不再退回也不加提示', async () => {
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    // 结构合法、条目在目录里但本轮没检索过且语义哈希对不上：status 是 invalid，问题不带 kind: 'hidden'
+    const stalePlan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'entity:customer', semanticHash: '0'.repeat(64) }],
+      request: { dimensions: [] }, steps: [], assumptions: [], questions: [],
+    };
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const { received } = fakeLlm(setLlmFetch, n => {
+      if (n === 1 || n === 3) return toolCalls({ name: 'validate_plan', args: { plan: stalePlan } }, TOOL_USAGE);
+      return text('还是按这份计划来', TEXT_USAGE);
+    });
+    try {
+      const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+      // 退回（invalid）后模型又交了同样的 invalid 计划：不再退回；invalid 的计划也随答复返回，答复不加 NO_PLAN_SUFFIX
+      expect(turn).toEqual({
+        reply: '还是按这份计划来', toolsUsed: ['validate_plan', 'validate_plan'], plan: stalePlan, planStatus: 'invalid',
+        planIssues: [
+          { path: 'selected.0.id', entryId: 'entity:customer', message: '选中的条目不在本次检索结果里' },
+          { path: 'selected.0.semanticHash', entryId: 'entity:customer', message: '语义哈希与当前目录不一致（条目内容变了）' },
+        ],
+        retried: true, retryReason: 'invalid',
+      });
+      expect(received).toHaveLength(4);
+      const prompt = received[2].body.messages.at(-1)!;
+      expect(prompt.content.startsWith(INVALID_PROMPT)).toBe(true);
+      expect(prompt.content).toContain('语义哈希与当前目录不一致');
+      expect(prompt.content.endsWith(INVALID_UNSUPPORTED_HINT)).toBe(true);
+      // invalid 的计划也算出了计划卡：没有 assistant_no_plan 日志，只有本轮结束的 assistant_turn
+      const lines = info.mock.calls.map(([l]) => JSON.parse(l as string) as { event: string });
+      expect(lines.map(l => l.event)).toEqual(['assistant_turn']);
     } finally {
       info.mockRestore();
     }

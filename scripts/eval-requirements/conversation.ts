@@ -238,8 +238,8 @@ export interface ConversationRun {
   selected: string[];
   /** 计划步骤里被 sum / avg 的条目 id（#1503）：沿 aggregate(sum / avg) 步骤的 inputs 追到的条目（追不到步骤的 id 就是条目）；没出计划为空 */
   aggregated: string[];
-  /** 本轮的退回原因（#1466）：no_plan 是没出计划卡、extra_ask 是多余追问，没退回过为 null */
-  retryReason: 'no_plan' | 'extra_ask' | null;
+  /** 本轮的退回原因（#1466）：no_plan 是没出计划卡、extra_ask 是多余追问、invalid 是计划以 invalid 收尾（#1511），没退回过为 null */
+  retryReason: 'no_plan' | 'extra_ask' | 'invalid' | null;
   /** 模型服务的瞬时错误（#1508，transient 的 LlmError）：这次运行不算通过也不算不通过、不进四项计数，驱动原样重跑；
    *  仍失败时有效运行不足 3 次的题标「未判定」。与 failed 分开：failed 是模型 / 配置失败，照旧算 */
   infraError?: string;
@@ -369,8 +369,8 @@ export const sumSignals = (parts: CaseSignals[]): CaseSignals => ({
   retried: parts.reduce((n, p) => n + p.retried, 0),
 });
 
-/** 退回原因在报告里的叫法（#1466）；retryReason 为 null 显示「无」 */
-const RETRY_LABEL = { no_plan: '没出计划卡', extra_ask: '多余追问' } as const;
+/** 退回原因在报告里的叫法（#1466；#1511 加 invalid）；retryReason 为 null 显示「无」 */
+const RETRY_LABEL = { no_plan: '没出计划卡', extra_ask: '多余追问', invalid: '以 invalid 收尾' } as const;
 
 /** 报告里不过的每次各一行（#1466 验收标准 1）：「第 i 次不过：issues …，selected …，退回 …」——校验问题码、选中的条目、退回原因，
  *  出错时能直接查到为什么；过了的与 failed 的不列（基础设施错误的运行也不列，#1508——那不是模型不过），空列表显示「—」。
