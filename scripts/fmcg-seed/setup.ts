@@ -2,8 +2,8 @@
 // 手工测试照 README 在界面上做，这个脚本只用来确认造数、映射与定义本身没有问题。故意出错再改正的步骤（K1 不写键空间、P04 不去占位号等）这里直接用最终的写法；
 // 只有合并组是先发映射再建组：组员要先发布才能建组，所以同一批订单、商品的第二个映射第一次合并会按独占失败（日志里标为「预期」），建组后重建通过。
 // 用法：node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab-smoke [--step sources,mappings,definitions,knowledge] [--set 10m]
-//   另有三步不在默认里：sync（重新同步全部数据源、合并，再重算指标与标签；第二轮造数之后用）、recompute（以今天为 asOf 重新计算全部指标与下游标签）、
-//   knowledge（把 business-notes.yaml 里的实体业务说明写进租户，重跑幂等；跑结果评测前先跑它，#1569）
+//   另有两步不在默认里：sync（重新同步全部数据源、合并，再重算指标与标签；第二轮造数之后用）、recompute（以今天为 asOf 重新计算全部指标与下游标签）；
+//   knowledge（把 business-notes.yaml 里的实体业务说明写进租户，重跑幂等；跑结果评测前先跑它，#1569）在默认里，单独跑用 --step knowledge
 //   租户不存在时创建（成员 admin@ / eng@ / an@<租户>.test），配额设成 16 线程 / 64 GB / 并发 4；已有的数据源、映射、定义、合并组、说明跳过。
 //   调度器在本进程里跑（maxWorkers 4）；外面另开着 pnpm dispatcher 也行，会等本租户的任务都结束
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';

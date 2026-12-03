@@ -38,7 +38,7 @@ node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab-sm
 node --env-file=.env --import tsx scripts/fmcg-seed/verify.ts fmcglab-smoke   # 期望：没有 ✘
 ```
 
-`setup.ts` 另有三步：`--step sync`（重新同步全部数据源、合并、重算；第二轮造数之后用）、`--step recompute`（以今天为 asOf 重新计算全部指标、标签与模板）、`--step knowledge`（把 `business-notes.yaml` 里的实体业务说明写进租户，重跑幂等——已是同一内容的跳过；不在默认步骤里时单独跑）。改过 `mappings/` 里的文件再跑 `--step mappings`，会把改过的映射起草并发布新的一版。任一同步 / 合并 / 计算任务非预期失败时 `setup.ts` 立即抛错退出，错误信息里带第一条失败原因。
+`setup.ts` 另有两步不在默认里：`--step sync`（重新同步全部数据源、合并、重算；第二轮造数之后用）、`--step recompute`（以今天为 asOf 重新计算全部指标、标签与模板）。`--step knowledge`（把 `business-notes.yaml` 里的实体业务说明写进租户，重跑幂等——已是同一内容的跳过）在默认步骤里，也可以按上一节单独跑。改过 `mappings/` 里的文件再跑 `--step mappings`，会把改过的映射起草并发布新的一版。任一同步 / 合并 / 计算任务非预期失败时 `setup.ts` 立即抛错退出，错误信息里带第一条失败原因。
 冒烟租户 `fmcglab-smoke` 两轮都已通过（62 项 ✔）。
 
 ### 给 fmcglab 导入实体业务说明
