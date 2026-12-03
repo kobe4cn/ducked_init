@@ -1,6 +1,8 @@
 // app/routes/tasks.tsx —— 任务（需登录，任何角色）：本租户最近的任务及其状态、成功任务的结果
 import type { Route } from './+types/tasks';
 import { requireMember } from '~/.server/auth';
+import { publishedCustomEntities, type RegisteredEntity } from '~/.server/custom-entities';
+import { getDb } from '~/.server/db/client';
 import { getLocale } from '~/.server/locale';
 import { navFor } from '~/.server/nav';
 import { listTasks, TASK_PAGE_SIZE, TASK_STATUS_LABELS, taskErrorText } from '~/.server/tasks';
@@ -50,7 +52,7 @@ const engineOf = (raw: unknown): TaskResult['engine'] => {
  * 按任务的 kind 把成功结果整理成任务页的展示（ADR-0052）：kind 决定结果的形状，各分支用 readResult
  * 读出该 kind 的契约结果类型，不再按结果里有没有某个字段去猜
  */
-function taskResult(task: { kind: string; result: unknown }): TaskResult | null {
+function taskResult(task: { kind: string; result: unknown }, labels: Map<string, RegisteredEntity>): TaskResult | null {
   // 历史数据里不在契约中的 kind：读不出契约结果，只带出运行配额
   if (!isTaskKind(task.kind)) {
     if (task.result == null) return null;
@@ -89,16 +91,15 @@ function taskResult(task: { kind: string; result: unknown }): TaskResult | null 
         engine: result.engine,
       };
     }
-    // 合并到标准层：按映射展示「实体 ← 表」，失败和跳过的映射没有 rows（name 与 data-result-table 仍用中文拼好的串）
+    // 合并到标准层：按映射展示「实体 ← 表」，失败和跳过的映射没有 rows（name 与 data-result-table 仍用中文拼好的串）；
+    // 实体显示最新已发布的自定义登记 label，没发布过的照旧显示原键（#1583 同款）
     case 'silver.merge': {
       const result = readResult(task.kind, task);
       return result && {
-        tables: result.mappings.map(m => ({
-          name: `${entityLabel(m.entity)} ← ${m.table}`,
-          entity: entityLabel(m.entity),
-          table: m.table,
-          rows: 'rows' in m ? m.rows : null,
-        })),
+        tables: result.mappings.map(m => {
+          const entity = labels.get(m.entity)?.label ?? entityLabel(m.entity);
+          return { name: `${entity} ← ${m.table}`, entity, table: m.table, rows: 'rows' in m ? m.rows : null };
+        }),
         engine: result.engine,
       };
     }
@@ -142,6 +143,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 失败原因按读者的界面语言出文字（ADR-0060）：带句式（error_msg）时查词典，旧任务显示原中文
   const locale = await getLocale(request);
   const tasks = await listTasks(member.tenant.id);
+  // 自定义实体显示最新已发布登记的 label，没有的照旧显示原键（#1578 / #1584）
+  const published = await publishedCustomEntities(getDb(), member.tenant.id);
   return {
     email: member.email,
     nav: navFor(member),
@@ -153,7 +156,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       status: t.status,
       statusLabel: TASK_STATUS_LABELS[t.status],
       error: taskErrorText(locale, t),
-      result: t.status === 'succeeded' ? taskResult(t) : null,
+      result: t.status === 'succeeded' ? taskResult(t, published) : null,
       createdAt: t.createdAt.toISOString(),
       startedAt: t.startedAt?.toISOString() ?? null,
       finishedAt: t.finishedAt?.toISOString() ?? null,

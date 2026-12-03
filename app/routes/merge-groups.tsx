@@ -161,7 +161,15 @@ function EntityGroup({ group, canWrite, submitting, input, viewVersion }: {
             </p>
           )}
         </div>
-        {draft && <DraftActions v={draft} canDiscard={canWrite} discardHint={live ? `回到 v${live.version}` : '这个合并组从没发布过，将被删除'} submitting={submitting} />}
+        {draft && (
+          <DraftActions
+            v={draft}
+            canDiscard={canWrite}
+            discardHint={live ? `回到 v${live.version}` : '这个合并组从没发布过，将被删除'}
+            submitting={submitting}
+            hidden={{ entity: group.entity }}
+          />
+        )}
       </div>
       {canWrite ? (
         <Form method="post" className="space-y-4">

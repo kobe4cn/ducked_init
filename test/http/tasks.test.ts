@@ -10,7 +10,8 @@ import { getTenantLake, tenantDataPath } from '../../app/.server/lake';
 import { requestLakeMigration } from '../../app/.server/lake-migration';
 import { createDispatcher } from '../../app/.server/pipeline/dispatcher';
 import { enqueueTask, type TaskKind } from '../../app/.server/tasks';
-import { drain, newTenant, runTask } from '../pipeline/fixtures';
+import { createCustomEntity, publishCustomEntity } from '../../app/.server/custom-entities';
+import { drain, memberOf, newTenant, runTask } from '../pipeline/fixtures';
 import { WORKER_SUFFIX } from '../setup-env';
 import { createOperator, loginAs, loginAsOperator, resetDb, startApp, type TestApp } from './harness';
 
@@ -146,6 +147,31 @@ describe('成员查看本租户的任务', () => {
     expect(verify.html).toMatch(/data-result-table="secret"[\s\S]*?>—</);
     expect(sync.html).toMatch(/data-result-table="orders"[\s\S]*?>3 行</);
     expect(sync.html).toMatch(/data-result-table="gone_table"[\s\S]*?>—</);
+  });
+
+  it('合并到标准层的结果里自定义实体显示最新已发布的 label，没发布过的照旧显示原键（#1583 同款）', async () => {
+    const acme = await newTenant('acme');
+    // 已发布的门店与只建没发布的大区（登记照 lineage 测试的写法）
+    const author = await memberOf(acme, 'de@acme.com');
+    const reviewer = await memberOf(acme, 'de2@acme.com');
+    const field = (name: string) => ({ name, type: 'string' as const, description: '', sensitive: false });
+    const store = await createCustomEntity(author, { name: 'custom_store', label: '门店', kind: 'dimension', primaryKey: ['store_id'], fields: [field('store_id')] });
+    await publishCustomEntity(reviewer, store, 1);
+    await createCustomEntity(author, { name: 'custom_region', label: '大区', kind: 'dimension', primaryKey: ['region_id'], fields: [field('region_id')] });
+
+    // 参数过不了入队校验：裸插再直接改状态（任务页只读结果，不读参数）
+    const [task] = await getDb().insert(tasks).values({
+      tenantId: acme, kind: 'silver.merge', params: {},
+    }).returning();
+    await getDb().update(tasks).set({
+      status: 'succeeded', finishedAt: new Date(),
+      result: { mappings: [{ entity: 'custom_store', table: 'members', rows: 3 }, { entity: 'custom_region', table: 'x', rows: 1 }], engine: { memoryLimit: '2 GiB', threads: 2 } },
+    }).where(eq(tasks.id, task.id));
+
+    const admin = await loginAs(app, 'admin@acme.com');
+    const [merge] = taskRows(await (await admin.get('/tasks')).text());
+    expect(merge.html).toMatch(/data-result-table="门店 ← members"[\s\S]*?>3 行</);
+    expect(merge.html).toMatch(/data-result-table="custom_region ← x"[\s\S]*?>1 行</);
   });
 
   it('结果形状相近的不同 kind 任务各自按 kind 显示结果，不再按结果形状猜', async () => {
