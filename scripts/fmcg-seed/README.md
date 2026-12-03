@@ -38,8 +38,18 @@ node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab-sm
 node --env-file=.env --import tsx scripts/fmcg-seed/verify.ts fmcglab-smoke   # 期望：没有 ✘
 ```
 
-`setup.ts` 另有两步：`--step sync`（重新同步全部数据源、合并、重算；第二轮造数之后用）、`--step recompute`（以今天为 asOf 重新计算全部指标、标签与模板）。改过 `mappings/` 里的文件再跑 `--step mappings`，会把改过的映射起草并发布新的一版。任一同步 / 合并 / 计算任务非预期失败时 `setup.ts` 立即抛错退出，错误信息里带第一条失败原因。
+`setup.ts` 另有两步不在默认里：`--step sync`（重新同步全部数据源、合并、重算；第二轮造数之后用）、`--step recompute`（以今天为 asOf 重新计算全部指标、标签与模板）。`--step knowledge`（把 `business-notes.yaml` 里的实体业务说明写进租户，重跑幂等——已是同一内容的跳过）在默认步骤里，也可以按上一节单独跑。改过 `mappings/` 里的文件再跑 `--step mappings`，会把改过的映射起草并发布新的一版。任一同步 / 合并 / 计算任务非预期失败时 `setup.ts` 立即抛错退出，错误信息里带第一条失败原因。
 冒烟租户 `fmcglab-smoke` 两轮都已通过（62 项 ✔）。
+
+### 给 fmcglab 导入实体业务说明
+
+「已支付（已付款）订单」的口径（status 为 paid、shipped、completed 才算，见 `business-notes.yaml`）挂在 `order` 实体的业务说明上，助手起草查询时随平台候选块看到。跑结果评测（`docs/test-plans/requirements-eval-baseline.md` 的「结果评测（#1557）」）之前先给 fmcglab 写入：
+
+```bash
+node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab --step knowledge
+```
+
+写入后到业务知识页 `/knowledge?item=entity:order` 核对（重跑不新增说明行）；改动口径只改 `business-notes.yaml`，再跑一次同一命令。
 
 ## 三、手工测试
 

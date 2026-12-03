@@ -188,7 +188,7 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 
 ### 怎么跑
 
-前提：开发库 `crm_platform` 里有租户 fmcglab（`scripts/fmcg-seed/setup.ts` 建好），且**湖与 `truth.duckdb` 属于同一轮造数**（重跑 `seed.ts` 后要重跑 `setup.ts` 重新入湖，否则两边对不上）。环境变量要有 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`；缺模型、缺真值库或缺租户时打一句提示后退出（退出码 0），`.env` 由 `--env-file-if-exists` 自动带上。
+前提：开发库 `crm_platform` 里有租户 fmcglab（`scripts/fmcg-seed/setup.ts` 建好），且**湖与 `truth.duckdb` 属于同一轮造数**（重跑 `seed.ts` 后要重跑 `setup.ts` 重新入湖，否则两边对不上）。跑之前先把「已支付订单」的口径写进租户：`node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab --step knowledge`（#1569，重跑幂等）。环境变量要有 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`；缺模型、缺真值库或缺租户时打一句提示后退出（退出码 0），`.env` 由 `--env-file-if-exists` 自动带上。
 
 ```sh
 pnpm eval:answers --models=qwen4-max            # 每题 3 次；不传 --models 用 LLM_REASONING_MODEL 或 LLM_MODEL
