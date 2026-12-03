@@ -1,7 +1,8 @@
 // test/catalog-ambiguity.test.ts —— 歧义判定 judgeAmbiguity()（ADR-0047，#384 方案 A）：纯函数，手工构造 CatalogInput（标准实体自带字段名称）。
 // 同一个别名「营收」挂在几个指标上：只是时间字段不同时只列时间字段、追问按哪个时间算；查询点名「支付时间」后只剩一个；「订单明细」按最长匹配、不算「订单」；
 // 过滤留取值包含全部被点名取值的；口径完全一致（只是重名）不歧义；得分拉开且口径声明一致、不含未知时不追问，含未知或没拉开时追问；得分全为 0（投影回退）按差异追问。
-// 词的默认指向（ADR-0056）：本来要追问的组里恰好一个候选带这个词的有效默认时不追问、记进 defaults；点名排除了默认条目时不记；两个候选都带（数据错误）照常追问
+// 词的默认指向（ADR-0056）：本来要追问的组里恰好一个候选带这个词的有效默认时不追问、记进 defaults；点名排除了默认条目时不记；两个候选都带（数据错误）照常追问。
+// #1580：点名排除加窗口天数（原话里的阿拉伯数字加「天」，无空格也算，「130 天」不误中 30），排除后只剩一个时记进 narrowed
 import { describe, expect, it } from 'vitest';
 import { buildCatalog, type CatalogInput } from '../app/.server/catalog';
 import { SCORE_GAP, judgeAmbiguity } from '../app/.server/catalog/ambiguity';
@@ -17,6 +18,8 @@ const yaml = {
   item_by_paid_time: 'base: order_item\nmeasure: { agg: sum, field: amount }\nwindow: { field: order_item.order_id -> order.paid_at, days: 30 }\n',
   order_by_order_time: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n',
   order_paid: 'base: order\nmeasure: { agg: sum, field: amount }\nfilter:\n  - { field: status, op: in, value: [paid, completed] }\nwindow: { field: created_at, days: 30 }\n',
+  order_paid_365: 'base: order\nmeasure: { agg: sum, field: amount }\nfilter:\n  - { field: status, op: in, value: [paid, completed] }\nwindow: { field: created_at, days: 365 }\n',
+  item_by_paid_time_365: 'base: order_item\nmeasure: { agg: sum, field: amount }\nwindow: { field: order_item.order_id -> order.paid_at, days: 365 }\n',
   order_with_refund: 'base: order\nmeasure: { agg: sum, field: amount }\nfilter:\n  - { field: status, op: in, value: [paid, completed, refunded] }\nwindow: { field: created_at, days: 30 }\n',
 };
 type Key = keyof typeof yaml;
@@ -59,7 +62,39 @@ describe('歧义判定 judgeAmbiguity()', () => {
 
   it('点名「支付时间」：只留时间字段是支付时间的候选，剩一个不歧义', () => {
     const q = '近 30 天按支付时间算的营收';
-    expect(judgeAmbiguity(ranked(byTime, q), byTime, q)).toEqual({ ambiguous: false, groups: [], defaults: [] });
+    expect(judgeAmbiguity(ranked(byTime, q), byTime, q)).toEqual({
+      ambiguous: false, groups: [], defaults: [], narrowed: [{ term: '营收', entryId: 'metric:rev_b' }],
+    });
+  });
+
+  it('点名窗口天数「近 30 天」：只留 30 天窗口的候选，剩一个不歧义、narrowed 记下词和留下的条目', () => {
+    const c = catalogOf([['rev_30', 'order_paid'], ['rev_365', 'order_paid_365']]);
+    const q = '近 30 天营收';
+    expect(judgeAmbiguity(ranked(c, q), c, q)).toEqual({
+      ambiguous: false, groups: [], defaults: [], narrowed: [{ term: '营收', entryId: 'metric:rev_30' }],
+    });
+  });
+
+  it('「近30天」无空格也生效；「130 天」点不中 30 天的候选、窗口排除不起作用；没有数字天数时也不起作用', () => {
+    const c = catalogOf([['rev_30', 'order_paid'], ['rev_365', 'order_paid_365']]);
+    const tight = '近30天营收';
+    expect(judgeAmbiguity(ranked(c, tight), c, tight)).toEqual({
+      ambiguous: false, groups: [], defaults: [], narrowed: [{ term: '营收', entryId: 'metric:rev_30' }],
+    });
+    for (const q of ['近 130 天营收', '近一个月营收']) {
+      const a = judgeAmbiguity(ranked(c, q), c, q);
+      expect(a.ambiguous, q).toBe(true);
+      expect(a.narrowed, q).toBeUndefined();
+      expect(a.groups[0]!.diffs.map(d => d.dimension), q).toEqual(['window']);
+    }
+  });
+
+  it('时间字段与窗口天数一起点名（oc-paid-revenue-30d 的形状）：只留两项都吻合的候选，剩一个不歧义', () => {
+    const c = catalogOf([['rev_order', 'item_by_order_time'], ['rev_paid', 'item_by_paid_time'], ['rev_paid_365', 'item_by_paid_time_365']]);
+    const q = '近 30 天按支付时间算的营收，不含退款';
+    expect(judgeAmbiguity(ranked(c, q), c, q)).toEqual({
+      ambiguous: false, groups: [], defaults: [], narrowed: [{ term: '营收', entryId: 'metric:rev_paid' }],
+    });
   });
 
   it('粒度按最长匹配：「订单明细」只留订单明细上的，里面的「订单」不算；单说「订单」只留订单上的', () => {
@@ -108,7 +143,9 @@ describe('歧义判定 judgeAmbiguity()', () => {
   it('点名排除了默认条目时按点名处理，不使用默认、不记 defaults', () => {
     const c = catalogOf([['rev_a', 'item_by_order_time'], ['rev_b', 'item_by_paid_time']], undefined, { rev_a: ['营收'] });
     const q = '近 30 天按支付时间算的营收';
-    expect(judgeAmbiguity(ranked(c, q), c, q)).toEqual({ ambiguous: false, groups: [], defaults: [] });
+    expect(judgeAmbiguity(ranked(c, q), c, q)).toEqual({
+      ambiguous: false, groups: [], defaults: [], narrowed: [{ term: '营收', entryId: 'metric:rev_b' }],
+    });
   });
 
   it('两个候选都带同一个词的默认（数据错误）照常追问；默认词不分大小写', () => {
