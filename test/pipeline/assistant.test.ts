@@ -90,9 +90,10 @@ describe('AI 助手的一轮问答', () => {
     const acme = await newTenant('acme');
     const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
     const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
-    // 租户开 hybrid_search（运营切换，默认开，#1534）后 catalog_search 会为查询算一次 embedding（catalog/embeddings.ts 的短超时一路）
+    // 租户开 hybrid_search（运营切换，默认开，#1534）后混合检索会为查询算一次 embedding（catalog/embeddings.ts 的短超时一路）
     await getDb().update(tenants).set({ hybridSearch: true }).where(eq(tenants.id, acme));
-    // 每轮第 1 次 chat 请求要 catalog_search，工具里的混合检索为查询算一次向量（body 带 input 的 /embeddings 请求），之后给文字答复
+    // 开局的平台候选检索（ADR-0062，用成员原话）算一次查询向量；每轮第 1 次 chat 请求要 catalog_search（也是原话），
+    // 工具里的混合检索又算一次向量（body 带 input 的 /embeddings 请求），之后给文字答复
     let chats = 0;
     fakeLlm(setLlmFetch, (_n, body) => {
       if ('input' in body) return embeddings([[0.1, 0.2]], { prompt_tokens: 3 });
@@ -103,17 +104,18 @@ describe('AI 助手的一轮问答', () => {
     await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
     await assistantTurn(analyst, [{ role: 'user', content: QUESTION }], PAGE);
     const logged = await calls(acme);
-    // 每轮 6 行：assistant、embedding（查询向量）、assistant（只回文字没出计划卡，兜底退回一次 #1441）、
-    // assistant（重试又调了 catalog_search）、embedding、assistant——两轮一样，重试也算同一轮，turn_id 相同
+    // 每轮 4 行：embedding（平台候选检索的查询向量，ADR-0062 调模型前先做一次）、assistant（第 1 次请求要 catalog_search）、
+    // embedding（工具里混合检索又为查询算一次向量）、assistant（文字答复）——catalog_search 用的正是成员原话，
+    // 结果与平台候选相同、retrieved 不长（searched 为 false），不触发 #1441 的退回；两轮一样，turn_id 各自相同
     expect(logged.map(row => row.purpose)).toEqual([
-      'assistant', 'embedding', 'assistant', 'assistant', 'embedding', 'assistant',
-      'assistant', 'embedding', 'assistant', 'assistant', 'embedding', 'assistant',
+      'embedding', 'assistant', 'embedding', 'assistant',
+      'embedding', 'assistant', 'embedding', 'assistant',
     ]);
-    const [first, second] = [logged.slice(0, 6), logged.slice(6)];
+    const [first, second] = [logged.slice(0, 4), logged.slice(4)];
     for (const turn of [first, second]) expect(new Set(turn.map(row => row.turnId)).size).toBe(1);
     expect(first[0]!.turnId).not.toBe(second[0]!.turnId);
-    expect(first.map(row => row.actorEmail)).toEqual(Array(6).fill('viewer@acme.com'));
-    expect(second.map(row => row.actorEmail)).toEqual(Array(6).fill('an@acme.com'));
+    expect(first.map(row => row.actorEmail)).toEqual(Array(4).fill('viewer@acme.com'));
+    expect(second.map(row => row.actorEmail)).toEqual(Array(4).fill('an@acme.com'));
   });
 
   it('系统提示按成员角色写明不能做的操作（看数据源、起草、发布）：查看者三句都有，分析师只有不能发布，管理员一句都没有（#1189）', async () => {
@@ -234,8 +236,8 @@ describe('AI 助手的一轮问答', () => {
     expect(system).toContain('needs_clarification');
     expect(system).toContain('unsupported');
     expect(system).toContain('silver._identities');
-    // 没有 priorPlan 时不带「对话里最近一份计划」摘要（#1179）
-    expect(system).toContain('本轮或对话里最近一份计划已检索到的条目');
+    // 没有 priorPlan 时不带「对话里最近一份计划」摘要（#1179）；候选块（ADR-0062）拼在 prior_plan 之前，不带 prior_plan: 字样
+    expect(system).toContain('计划只能引用系统提示里的平台候选、本轮检索到的条目或对话里最近一份计划');
     expect(system).not.toContain('prior_plan:');
   });
 
