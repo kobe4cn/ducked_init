@@ -155,6 +155,21 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 
 多余追问的比较改成**按比率**，不再比绝对次数——题数（分母）变了以后绝对次数没有可比性。沿用 #1507 的分组口径：只看人写题与调优集、基线里有这一组才比（旧基线没有 groups 时只比 human 组）；分子是比到的组的多余追问次数之和，分母是这些组的题的 Σ有效运行数（`overClarifyRate`，留出题一律不计、没标 group 的旧基线题按 human 算），与基线同样算出的比率比，**只有更高才算不通过**（交叉相乘比较避免浮点，任一方分母为 0 不判）。比率只用第一轮全量运行算，复核运行不计入。总结行的括号写「多余追问率 a/b → c/d」（a/b 是基线、c/d 是这次）。
 
+### 选对条目（#1556）
+
+对话评测在模式 / 状态通过率之外，单独报「选对条目」的比例：每道期望出计划的题标**金标条目**（`gold?: string[]`，条目 id 的格式与计划 `selected` 相同：`metric:x`、`tag:x`、`field:entity.col`），计划的 `selected` 里**命中其中任意一个**就算选对。判定与汇总在 `scripts/eval-requirements/gold.ts`（纯函数）。
+
+**金标怎么标**（逐题取值写在 `conversation-cases.ts` / `real-cases.ts`，人觉得哪题不对改那一行就行）：
+
+- `reuse_result` 题标它要复用的那个现成条目（要排除的近义口径不进金标，如 oc-spend-1000-30d 的 `tag:high_spender` 是同口径现成标签、也标上，但 pl1-reuse 要排除的 `gmv_365d` 不标）。
+- `draft_definition` / `draft_query` 题标它的核心度量 / 分组字段，目录里有同口径的现成指标时一起列上（如 np-gender-paid-amount 标 `field:customer.gender, field:order.amount`；pl3-by-city 标城市字段、金额字段与同口径的 `metric:revenue_365d`）。
+- clarify / unsupported 题不标——它们没有「选对」可言，不计入分母。
+- 每个金标 id 都要能对着固定目录核到（`test/eval-requirements-gold.test.ts` 用 `expand(RETRIEVAL_CATALOG, id)` 断言，`metric:gmv_365d` 例外——它由 seedEvalExtras 灌），且不得依赖 order_item（评测租户会跳过那些条目）。
+
+**比例怎么算**：分母是「有金标且**出了计划**的运行数」——`infraError`（基础设施错误）、`failed`（模型 / 配置失败）的运行不算，`mode` 还得是 `reuse_result` / `draft_definition` / `draft_query` 之一（mode 为 null、被判成追问都不算：期望出计划的题被判成追问是模式通过率要管的事，不该再记一次「选错」）。分子是其中 `selected` 与金标有交集的运行数。按模型、按组（人写题 / 调优集 / 留出集）各报一次：输出里每组一行「`[模型] <组名>：选对条目 h / n（xx.x%）`」，某组分母为 0 时不出这组；「出了计划但选错」的题另各打一行（题 id、错了几次、当次的 selected），结果 JSON 的 `models[].gold` 里带全量（`groups` 按组、`misses` 逐题）。
+
+**不影响门槛**：`passed` 的判定与 `countPassed` 不动，`--compare-baseline` 与 Sandcastle 门槛照旧只看模式 / 状态通过率与多余追问率；`gold` 是 `ModelSummary` 的可选顶层字段，不进 `groups`（`toBaseline` 会把 groups 复制进入库的基线 JSON，本票不改基线格式）。留出集的选对条目比例照 #1458 只检验、不调参。
+
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 
 #1438、#1440、#1441、#1442、#1451–#1453 合并后，在 af320e2d 上按决议 #1429、#1436 记的首版基线。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`，这里只放可读汇总。
@@ -238,7 +253,7 @@ qwen-plus 其余 3 次都错的：clarify 类（active / aov / revenue / sales-a
 ### 人工标注后转成评测题
 
 1. 逐条过候选：`question` 是不是一道值得进集合的题（原话被遮敏破坏语境的、太依赖当轮目录状态的，不收）；`duplicateOf` 非空的直接丢弃。
-2. 按验收计划与决议标期望：`id`（`<信号或主题>-<短语>`，如 `over-clarify-revenue-top`）、`question`、`mode` / `status`（以人工判断为准，别照抄近似 status）、`unconfirmedAssumption` / `excludes`（要断言未确认假设 / 排除口径时）。沿用对话评测的单题判定格式，需要时加 `coversGroup` / `notAssumes` 等断言。
+2. 按验收计划与决议标期望：`id`（`<信号或主题>-<短语>`，如 `over-clarify-revenue-top`）、`question`、`mode` / `status`（以人工判断为准，别照抄近似 status）、`unconfirmedAssumption` / `excludes`（要断言未确认假设 / 排除口径时）。沿用对话评测的单题判定格式，需要时加 `coversGroup` / `notAssumes` 等断言。期望出计划的题（status 是 valid 且不是追问 / 做不到）还要标 `gold` 金标条目，标法见「选对条目（#1556）」一节。
 3. **agent 先标、人工确认后才算数**（#1458 判题决定）：agent 按候选与当时的验收计划拟一版期望，人逐条确认；有争议的题不进集合，开决策票。
 4. 不加进 `scripts/eval-requirements/conversation-cases.ts` 的表 1（`test/eval-requirements-metrics.test.ts` 断言表 1 正好是验收计划 AI-PL1–7、AI-A2 那 8 道）：标好的真实题写进 `scripts/eval-requirements/real-cases.ts`（#1507）。格式沿用对话评测的单题判定（`id` / `question` / `mode` / `status`，断言字段照 `ConversationCase`），每题另带 `split: 'tune' | 'holdout'`（进哪个集合）与 `category`（采题信号三类之一，留出按它分层）；`validateRealCases` 会在评测启动时校验（id 不与人写题重复、split / category / mode / status 合法等）。
 5. **留出集**（#1458 留出决定，#1507 落地）：每批新题按 `category` 分层抽 30% 作留出。默认题集 = 人写题 + 真实题·调优；`pnpm eval:requirements --conversation --holdout` 只跑留出集（不能和 `--cases` / `--compare-baseline` 同用；`--holdout --write-baseline` 只更新基线里的留出组，人写题 / 调优部分与顶层 counts 原样保留）。留出集分数在评测输出、基线（`groups.holdout`）与本文档里单列，不进 Sandcastle 门槛（门槛只跑默认题集，只用调优集与人写题比较）。**不得根据留出集的结果改提示词或判定逻辑**——留出集只用来检验调优后的泛化，看了留出分数再调就失去意义；新题攒满 20 道换一批留出。
