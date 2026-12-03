@@ -103,9 +103,19 @@ describe('平台候选块 candidateBlock()', () => {
     expect(block.text).toContain('entity_notes:');
     expect(block.text).toContain(`- entity:order: ${note}`);
     expect(block.text.split('- entity:order:')).toHaveLength(2);
-    // entity 条目也取自身：给 entity:order 挂说明时块里同样带一节（entity 条目与字段条目去重成一行）
-    const withEntity = candidateBlock(ranked, { entityNote: entity => (entity === 'entity:order' ? note : undefined) });
-    expect(withEntity.text.split('- entity:order:')).toHaveLength(2);
+
+    // entity 条目取自身、和它的字段条目合成一行：手工拼一份同时展示 entity:order 与 field:order.* 的候选
+    const orderEntity = c.entries.find(e => e.id === 'entity:order');
+    expect(orderEntity).toBeDefined();
+    const mixed: Ranked[] = [orderEntity!, orderField!].map(entry => ({ entry, score: 1, reasons: [] }));
+    const mixedBlock = candidateBlock(mixed, { entityNote: entity => (entity === 'entity:order' ? note : undefined) });
+    expect(mixedBlock.ids).toContain('entity:order');
+    expect(mixedBlock.ids.some(id => id.startsWith('field:order.'))).toBe(true);
+    expect(mixedBlock.text.split('- entity:order:')).toHaveLength(2);
+    // 只有 entity:order 条目、没有它的字段时，说明照样出现（entity 条目取自身）
+    const entityOnly = candidateBlock([{ entry: orderEntity!, score: 1, reasons: [] }], { entityNote: entity => (entity === 'entity:order' ? note : undefined) });
+    expect(entityOnly.ids).toEqual(['entity:order']);
+    expect(entityOnly.text).toContain(`- entity:order: ${note}`);
 
     // 没传 entityNote、传了但查不到说明时，块与现在完全一样
     const plain = candidateBlock(ranked);
