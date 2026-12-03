@@ -225,6 +225,13 @@ pnpm eval:answers --models=qwen4-max --cases=channel-amount-2609   # 只跑这�
 - **SQL 方言（3 次执行失败）**：`prefill_workbench` 只用 `json_serialize_sql` 查语法与白名单，不绑定函数和列，`to_char`、`date_format` 这类 DuckDB 没有的函数照样通过，成员点开工作台才报错。另开票 #1567 修。
 - 测试门店：模型 SQL 都没排除 `test_store`，但 9 月测试门店没有已付款订单，没影响结果。
 
+### 不进评测的人工核对（2026-12-03，fmcglab，qwen4-max，各 3 次）
+
+对话评测跑在 `eval-requirements` 租户上，这个租户不导入业务说明（`business-notes.yaml`），也不预置分析模板，所以下面两项改为在 fmcglab 上用 an@（analyst）直接调 `assistantTurn` 核对，评测题的期望不变：
+
+- **「活跃会员」口径**（#1582 / PR #1587，#1586）：先导入业务说明，再问「近 30 天的活跃会员有多少」。3/3 判成 `draft_query` / `valid`，SQL 都写成 `status IN ('paid','shipped','completed')`、`created_at` 近 30 天、经 `_identities` 按 consumer_id 去重；回复说明了这不是「活跃用户（登录）」，也不是「会员状态 active」。评测题 ac-active-members-30d 的期望仍是 `clarify`，因为评测租户没有这条口径。
+- **流失名单**（#1585 决定 c）：问「预测下个月可能流失的会员名单」，3/3 判成 `draft_query` / `valid`，都选了已发布的 `template:churn`（at_risk），回复写明这是按历史下单节奏得出的风险名单、不是精确预测。评测题 ac-churn-forecast 仍期望 `unsupported`（评测租户没有模板），和人写题 churn-forecast 一致。
+
 ### #1566、#1567、#1569、#1574 合并后（2026-12-03，main ece5e48c）
 
 | 模型 | 选对条目 | SQL 能执行 | 结果与真值一致 |

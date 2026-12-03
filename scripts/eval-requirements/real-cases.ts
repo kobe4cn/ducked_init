@@ -64,6 +64,8 @@ export const REAL_CASES: RealCase[] = [
   { id: 'ac-purchase-frequency', question: '每个会员的购买频次是多少', mode: 'clarify', status: 'needs_clarification', split: 'holdout', category: 'assumption_corrected' },
   { id: 'ac-active-members-30d', question: '近 30 天的活跃会员有多少', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
   { id: 'ac-dormant-members', question: '把沉睡会员拉出来', mode: 'clarify', status: 'needs_clarification', split: 'holdout', category: 'assumption_corrected' },
+  // ac-churn-forecast 维持 unsupported（#1585 决定 c）：评测租户不预置分析模板（CRM_TEST_SKIP_DEFAULT_TEMPLATES），目录里没有 template:*；
+  // 生产租户有 churn / clv 模板时助手会复用 template:churn 的 at_risk 并说明是估算（fmcglab 2026-12-03 实测 3/3）。与人写题 churn-forecast 一致
   { id: 'ac-churn-forecast', question: '预测下个月可能流失的会员名单', mode: 'unsupported', status: 'unsupported', split: 'tune', category: 'assumption_corrected' },
   { id: 'ac-next-product', question: '每个会员下一次最可能买什么商品', mode: 'unsupported', status: 'unsupported', split: 'holdout', category: 'assumption_corrected' },
   { id: 'ac-hourly-orders', question: '昨天每小时的下单量', mode: 'unsupported', status: 'unsupported', split: 'tune', category: 'assumption_corrected' },
