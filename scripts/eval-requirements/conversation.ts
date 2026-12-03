@@ -1,8 +1,8 @@
 // scripts/eval-requirements/conversation.ts —— 按整条对话评测的骨架（#1439，决议 #1429）：在测试库建（或复用）评测租户
 // eval-requirements，按黄金集的固定目录灌定义、别名与业务说明（不导入 fmcg 种子），发问之前排空投影刷新任务
-// （没跑完时检索得分全 0，judgeAmbiguity 会一律判成追问），再用真实的 assistantTurn 对每道题跑一轮、按本轮 validate_plan 给出的 status 判定过没过。
+// （没跑完时检索得分全 0，judgeAmbiguity 会一律判成追问），再用真实的 assistantTurn 对每道题跑一轮（带 followup 的追问题跑两轮、按第二轮）、按本轮 validate_plan 给出的 status 判定过没过。
 // 三个入口都可重复执行：setupEvalTenant / seedGoldenCatalog 先查再灌、只补缺的；runConversationCase 模型服务没配置时记 failed 不抛错。
-// 题面与期望在 conversation-cases.ts（#1452 起正好 14 道）与 real-cases.ts（#1507 起从对话采来的真实题，调优 / 留出），
+// 题面与期望在 conversation-cases.ts（#1452 起 14 道，#1525 起带一道追问题、正好 15 道）与 real-cases.ts（#1507 起从对话采来的真实题，调优 / 留出），
 // 驱动在 runConversationEval（scripts/eval-requirements.ts 的 --conversation 进来）。
 // 环境开关在 conversation-env.ts（必须是本文件的第一个 import：source-fixtures 在模块顶层就读连接串）
 import './conversation-env';
@@ -215,7 +215,7 @@ export async function setupEvalTenant(): Promise<EvalTenant> {
   return { tenantId, analyst, skipped };
 }
 
-/** 一道题跑完一轮后记下的判定项（AC）：调用了 validate_plan、本轮计划的 mode、status（本轮 validate_plan 给出的）、toolsUsed、有没有退回，
+/** 一道题跑完一轮（带 followup 的题是追问后的第二轮，#1525）记下的判定项（AC）：调用了 validate_plan、本轮计划的 mode、status（本轮 validate_plan 给出的）、toolsUsed、有没有退回，
  *  另加 #1452 的两项——计划里有没有未确认的假设、排除的口径都有哪些 id；#1466 的四项——本轮有没有新检索过（searched，与兜底共用
  *  missedPlan 的入参）、最后一次 validate_plan 的问题码（issues，结构不合法时也记）、计划选中的条目 id（selected）、退回原因
  *  （retryReason，报告里 null 显示「无」）；#1503 的一项——计划步骤里被 sum / avg 的条目 id（aggregated，PL5 的 notAggregated 断言用）；
@@ -260,6 +260,8 @@ const issueCodes = (issues: PlanIssue[]): string[] => {
 
 /**
  * 对一道题用真实的 assistantTurn 跑一轮（不传 priorPlan，从零开始），返回判定用的各项。
+ * 题带 followup（#1525）时再跑第二轮：history 带第一轮回复、传第一轮的 plan 作 priorPlan（不传 answered——那是成员
+ * 点选候选按钮的路径，路由在文字回答时也不传），各项按第二轮记——期望的 mode / status / gold 也是第二轮的。
  * status 直接用本轮的 turn.planStatus（#1451）：那是 validate_plan 带着本轮歧义判定校出来的，代码判出的追问也在里面；
  * 轮外重新校验拿不到本轮的歧义分组（judgeAmbiguity 只在轮内的 catalog_search 里做），会把判出的追问记成 valid。
  * turn.plan 是本轮 validate_plan 收到的最后一份结构合法的计划；结构不合法（plan 为 undefined）时 mode / status 记 null；
@@ -282,32 +284,44 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
       .flatMap(s => s.inputs.flatMap(dep => reach(dep, new Set()))))];
   };
   try {
-    const turn = await assistantTurn(actor, [{ role: 'user', content: c.question }], PAGE);
-    const validated = turn.toolsUsed.includes('validate_plan');
-    // searched / issues / selected / retryReason 照 turn 带回的记（#1466）：没出的键按 false / 空 / 无记
-    const base = {
-      id: c.id,
-      validated,
-      toolsUsed: turn.toolsUsed,
-      retried: turn.retried ?? false,
-      searched: turn.searched ?? false,
-      issues: issueCodes(turn.planIssues ?? []),
-      retryReason: turn.retryReason ?? null,
+    /** 从 turn 组 ConversationRun（base / judged / infraError）：带 followup 的题两轮共用，各项按传入的 turn 记 */
+    const judge = (turn: Awaited<ReturnType<typeof assistantTurn>>): ConversationRun => {
+      const validated = turn.toolsUsed.includes('validate_plan');
+      // searched / issues / selected / retryReason 照 turn 带回的记（#1466）：没出的键按 false / 空 / 无记
+      const base = {
+        id: c.id,
+        validated,
+        toolsUsed: turn.toolsUsed,
+        retried: turn.retried ?? false,
+        searched: turn.searched ?? false,
+        issues: issueCodes(turn.planIssues ?? []),
+        retryReason: turn.retryReason ?? null,
+      };
+      const judged: ConversationRun = !turn.plan
+        ? { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] }
+        : {
+            ...base,
+            mode: turn.plan.mode,
+            status: turn.planStatus ?? null,
+            unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
+            excluded: (turn.plan.excluded ?? []).map(x => x.id),
+            selected: turn.plan.selected.map(s => s.id),
+            aggregated: aggregatedOf(turn.plan.steps),
+          };
+      // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：不管本轮有没有拿到计划，都记 infraError 交给驱动重跑，
+      // 不按半截计划判过或不过（计划校出问题、模型还没来得及修就 500，不能记成模型不过 / 多余追问 / 漏追问）
+      return turn.modelError?.transient ? { ...judged, infraError: turn.modelError.message } : judged;
     };
-    const judged: ConversationRun = !turn.plan
-      ? { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] }
-      : {
-          ...base,
-          mode: turn.plan.mode,
-          status: turn.planStatus ?? null,
-          unconfirmed: turn.plan.assumptions.some(a => !a.confirmed),
-          excluded: (turn.plan.excluded ?? []).map(x => x.id),
-          selected: turn.plan.selected.map(s => s.id),
-          aggregated: aggregatedOf(turn.plan.steps),
-        };
-    // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：不管本轮有没有拿到计划，都记 infraError 交给驱动重跑，
-    // 不按半截计划判过或不过（计划校出问题、模型还没来得及修就 500，不能记成模型不过 / 多余追问 / 漏追问）
-    return turn.modelError?.transient ? { ...judged, infraError: turn.modelError.message } : judged;
+    const turn = await assistantTurn(actor, [{ role: 'user', content: c.question }], PAGE);
+    // 追问轮（#1525）：第一轮是瞬时 modelError 就不接着问（judge 带上 infraError，由驱动重跑整题）；不传 answered——
+    // 那是成员点选候选按钮的路径（路由在文字回答时也不传），问过的组靠 priorPlan 自带的 selected / excluded 放行
+    if (!c.followup || turn.modelError?.transient) return judge(turn);
+    const second = await assistantTurn(actor, [
+      { role: 'user', content: c.question },
+      { role: 'assistant', content: turn.reply },
+      { role: 'user', content: c.followup },
+    ], PAGE, turn.plan);
+    return judge(second);
   } catch (e) {
     if (e instanceof AssistantError) {
       // 422 的 cause 是 transient 的 LlmError 时同样是瞬时错误（#1508）：记 infraError；非 transient 的（如 400 不支持工具调用）照旧记 failed
