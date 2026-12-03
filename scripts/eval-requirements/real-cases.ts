@@ -57,10 +57,12 @@ export const REAL_CASES: RealCase[] = [
   { id: 'np-no-login-90d-tag', question: '近 90 天一次都没登录过的会员，打个标签', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:event.event_type', 'field:event.occurred_at'] },
   { id: 'np-max-order-365d', question: '每个会员近一年最大的一笔订单金额', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:order.amount'] },
   { id: 'np-store-completed-180d', question: '每个会员近 180 天在门店已完成订单的实付金额', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'no_plan', gold: ['field:order.amount', 'field:order.channel', 'field:order.status'] },
-  // assumption_corrected：模型容易自己挑一个口径当假设的说法。销售额 / 客单价 / 购买频次 / 活跃 / 沉睡命中多个口径或缺阈值，
-  //    先追问（同「营收」追问组与黄金集的别名追问题）；预测、推荐、逐小时、没有数据的毛利与满意度，平台做不到
+  // assumption_corrected：模型容易自己挑一个口径当假设的说法。销售额 / 购买频次 / 活跃 / 沉睡命中多个口径或缺阈值，
+  //    先追问（同「营收」追问组与黄金集的别名追问题）；预测、推荐、逐小时、没有数据的毛利与满意度，平台做不到。
+  //    客单价例外（#1581）：评测租户里「客单价」只有 aov_365d 这一个候选（item_aov_365d 依赖 order_item，导入时被跳过），
+  //    直接复用、把「近一年」当作未确认假设展示出来
   { id: 'ac-sales-top50-180d', question: '近半年销售额前 50 名的会员', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
-  { id: 'ac-aov-each-member', question: '看一下每个会员的客单价', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
+  { id: 'ac-aov-each-member', question: '看一下每个会员的客单价', mode: 'reuse_result', status: 'valid', unconfirmedAssumption: true, gold: ['metric:aov_365d'], split: 'tune', category: 'assumption_corrected' },
   { id: 'ac-purchase-frequency', question: '每个会员的购买频次是多少', mode: 'clarify', status: 'needs_clarification', split: 'holdout', category: 'assumption_corrected' },
   { id: 'ac-active-members-30d', question: '近 30 天的活跃会员有多少', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
   { id: 'ac-dormant-members', question: '把沉睡会员拉出来', mode: 'clarify', status: 'needs_clarification', split: 'holdout', category: 'assumption_corrected' },
