@@ -95,11 +95,21 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * validate_plan 用它把计划里写错 / 漏写的 semanticHash（和漏写的 version）补成展示的值再校验；助手循环预载的上一份计划条目只进 retrieved，不进 shown
  * memberRanked 是按成员原话检索的结果缓存（ADR-0062）：助手循环开局做一次平台候选检索、memberAmbiguityFor 复用同一次（一轮只算一次），
  * 条目由助手循环（不是这里）记进 retrieved / shown */
-export interface ToolCtx { retrieved: Set<string>; shown?: Map<string, string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity; memberRanked?: { ranked: Ranked[]; fallback: boolean } }
+export interface ToolCtx { retrieved: Set<string>; shown?: Map<string, string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity; memberRanked?: { ranked: Ranked[]; fallback: boolean }; answered?: string[] }
 
 /** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
  * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
 const memberTextFor = (ctx?: ToolCtx): string | undefined => (ctx?.plan ? ctx.memberText : undefined);
+
+/** 上一轮问过的组的候选 id（#1513）：priorPlan 带着没答的问题（上一轮判成追问）时取它的 selected 与 excluded 的 id——
+ * 问过的组必有候选落在里面，再并上本轮点选候选带来的 ctx.answered（路由把点选组的候选记进去）；都没有时返回 undefined，
+ * validatePlan 不放行任何组（没问过的组照旧追问） */
+const answeredFor = (ctx?: ToolCtx): string[] | undefined => {
+  const ids = ctx?.priorPlan?.questions.length
+    ? [...ctx.priorPlan.selected.map(s => s.id), ...(ctx.priorPlan.excluded ?? []).map(x => x.id), ...(ctx?.answered ?? [])]
+    : ctx?.answered;
+  return ids?.length ? [...new Set(ids)] : undefined;
+};
 
 const TEXT = { type: 'string' };
 /** 本轮没调过 catalog_search 时传给 validatePlan 的歧义判定：没有歧义组、没有默认指向 */
@@ -465,7 +475,7 @@ export const TOOLS: AssistantTool[] = [
       const ambiguity = mergeAmbiguity((await memberAmbiguityFor(actor, ctx)) ?? NO_AMBIGUITY, ctx?.ambiguity ?? NO_AMBIGUITY);
       // 本轮展示过的条目先补齐（#1510，见 withShownValues）再校验：ctx.plan 带走的是补齐后的计划（check.plan 原样解析回）
       const catalog = await catalogFor(actor);
-      const check = validatePlan(withShownValues(plan, ctx, catalog), { catalog, retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText });
+      const check = validatePlan(withShownValues(plan, ctx, catalog), { catalog, retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText, answered: answeredFor(ctx) });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；
       // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验。
@@ -475,6 +485,13 @@ export const TOOLS: AssistantTool[] = [
       // 原话判出的歧义没经过 catalog_search，choices 里还没有它的候选：判出必须追问时换成合并后的组（同一形状，前端才有可点的候选）；
       // 没判出追问歧义组时不覆盖（catalog_search 留下的未命中候选组等原值照旧）
       if (ctx && check.clarifyNeeded && ambiguity.groups.length) ctx.choices = ambiguity.groups.map(g => ({ term: g.term, candidates: g.candidates }));
+      // 问过的组放行后不再作为追问候选返回（#1513）：成员已经回答过（文字或点选）、这轮计划按回答选一排余通过了校验，
+      // 候选按钮不该再出现；只去掉放行的组，catalog_search 留下的其他候选（未命中组、别的还没回答的组）原值照旧
+      if (ctx && check.released?.length && ctx.choices) {
+        const released = new Set(check.released);
+        ctx.choices = ctx.choices.filter(g => !g.candidates.some(id => released.has(id)));
+        if (!ctx.choices.length) ctx.choices = undefined;
+      }
       return planCheckText(check);
     },
   },
@@ -537,7 +554,7 @@ export const TOOLS: AssistantTool[] = [
       if (plan) {
         // 同样带成员原话（#1476）：在对话轮里存草稿时口径判定与 validate_plan 一致；只有本轮校验过的计划配本轮原话，
         // 沿用对话里旧计划（priorPlan）时本轮原话多半只是「存吧」，不能拿它放过旧计划该追问的口径，按 request 字段判
-        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx) });
+        const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx), answered: answeredFor(ctx) });
         if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues);
       }
       return savedOrRejected(yaml, async () => {
@@ -612,7 +629,7 @@ export const TOOLS: AssistantTool[] = [
       if (plan.mode !== 'draft_query') return `未填入：计划的 mode 是 ${plan.mode}，只有 draft_query 的计划能填入工作台`;
       // 填入前对当前目录重新校验（ADR-0050）：selected 与 excluded 都当作检索过（planRetrievedIds），拦下来的是依赖变了、看不到所选条目，以及口径不合 / 需追问（#1184）；
       // 同样带成员原话（#1476）：在对话轮里填工作台时口径判定与 validate_plan 一致（沿用旧计划时不带，见 memberTextFor）
-      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx) });
+      const check = validatePlan(plan, { catalog: await catalogFor(actor), retrieved: planRetrievedIds(plan), memberText: memberTextFor(ctx), answered: answeredFor(ctx) });
       if (check.status !== 'valid') return stalePlanReply(check.status, plan, check.issues, 'prefill');
       if ((sql as string).length > MAX_PREFILL_SQL) return `未填入：SQL 超过 ${MAX_PREFILL_SQL} 字，工作台的链接放不下，请精简后重试`;
       // 只按工作台白名单检查、不执行（ADR-0043）；挂载出错时抛 WorkbenchError，由助手循环转成工具错误

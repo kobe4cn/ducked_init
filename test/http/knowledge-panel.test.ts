@@ -8,12 +8,12 @@ import { expand, toMarkdown } from '../../app/.server/catalog';
 import { tenantCatalog } from '../../app/.server/catalog/load';
 import { createCustomEntity, publishCustomEntity } from '../../app/.server/custom-entities';
 import { closeDb, getDb } from '../../app/.server/db/client';
-import { analysisSubjects, auditLogs, knowledgeAliases } from '../../app/.server/db/schema';
+import { analysisSubjects, auditLogs, knowledgeAliases, knowledgeTermDefaults } from '../../app/.server/db/schema';
 import { saveBusinessNote } from '../../app/.server/business-notes';
 import { createDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { addAlias } from '../../app/.server/knowledge/aliases';
 import { saveClaim } from '../../app/.server/knowledge/claims';
-import { proposeKnowledge, type ProposalInput } from '../../app/.server/knowledge/proposals';
+import { acceptProposal, proposeKnowledge, type ProposalInput } from '../../app/.server/knowledge/proposals';
 import { createSubject, deleteSubject } from '../../app/.server/knowledge/subjects';
 import { memberOf, publish } from '../pipeline/fixtures';
 import { publishedIdentitySources } from '../pipeline/identity-fixtures';
@@ -297,6 +297,39 @@ describe('业务知识面板', () => {
     expect(edited.status).toBe(400);
     expect(decode(await edited.text())).toContain('词的默认指向提案不能修改后接受');
     expect(await panelOf(an, METRIC)).toContain(`data-proposal="${other.id}"`);
+  });
+
+  it('面板列出指向本条目的默认指向并带「停用」（#1514）：工程师停用后 302、词消失、目录不再带它；查看者看得到词、没有表单，提交 403', async () => {
+    const { acme, analyst } = await setup();
+    await addAlias(analyst, { targetId: TARGET, alias: '营收' });
+    const p = await propose(acme, { kind: 'term_default', content: { term: '营收' } });
+    await acceptProposal(analyst, p.id);
+    const de = await loginAs(app, 'de@acme.com');
+    const viewer = await loginAs(app, 'view@acme.com');
+    const [row] = await getDb().select().from(knowledgeTermDefaults).where(eq(knowledgeTermDefaults.tenantId, acme));
+
+    // 数据工程师看得到「默认指向」小节与停用表单
+    expect(await panelOf(de, METRIC)).toContain('<li data-term-default="营收"');
+    const panel = await panelOf(de, METRIC);
+    expect(panel).toContain('name="intent" value="termDefault.retire"');
+    expect(panel).toContain(`name="termDefaultId" value="${row!.id}"`);
+
+    // 查看者：看得到词、没有表单和按钮，直接提交 403
+    const viewerPanel = await panelOf(viewer, METRIC);
+    expect(viewerPanel).toContain('<li data-term-default="营收"');
+    expect(viewerPanel).not.toContain('name="intent"');
+    expect(viewerPanel).not.toContain('<button');
+    expect((await viewer.post(METRIC, { targetId: TARGET, intent: 'termDefault.retire', termDefaultId: row!.id })).status).toBe(403);
+
+    // 数据工程师停用：302 回原页，词消失，目录条目的 knowledge 不再有 termDefaults
+    expect((await de.post(METRIC, { targetId: TARGET, intent: 'termDefault.retire', termDefaultId: row!.id })).status).toBe(302);
+    expect(await panelOf(de, METRIC)).not.toContain('data-term-default');
+    expect(await knowledgeOf(acme)).toEqual({ aliases: ['营收'] });
+
+    // 已停用的再停用 400，错误显示在面板里
+    const again = await de.post(METRIC, { targetId: TARGET, intent: 'termDefault.retire', termDefaultId: row!.id });
+    expect(again.status).toBe(400);
+    expect(decode(await again.text())).toContain('默认指向已停用');
   });
 
   it('拒绝要填理由，拒绝后提案消失、目录不变；已处理或依据已变化时接受 409 并显示错误；查看者没有处理入口，提交 403', async () => {

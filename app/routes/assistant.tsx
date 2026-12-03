@@ -16,6 +16,7 @@
 // 通过后自己生成「『词』按 〈名称〉（entryId）理解」（未命中组是「『词』指的是 …」）的用户消息继续这一轮（不收自由文本），这条 user 消息带 chosen
 //（未命中的 chosen 带 kind: 'missing'，⑥-6 按它出「记为别名」卡片）；任一项不满足 400 且不请求模型；
 // choice.entryId 为 null 是「都不是」（⑥-5）：只在上一轮有未命中组时有效，生成「『词』不是这些候选里的任何一个」（不带 chosen），否则 400；
+// 点选歧义组候选的这一轮把组的全部候选作为 answered 传给 assistantTurn（#1513）：这个组问过了，计划按成员点选选一排余就放行（不再追问）；
 // { intent: 'share' | 'unshare', conversationId, email } 分享或撤销分享自己的对话；
 // { intent: 'feedback', conversationId, index, reason, note? }（#1506，#1458 拆分 2）把「这次回答不对」的反馈（原因四选一、可附一句话）
 // 存进该轮 assistant 消息（随对话加密保存、可覆盖、不更新 updatedAt）并记审计 assistant.feedback（不记 note 原文）；只有本人能提交，
@@ -175,6 +176,9 @@ export async function action({ request }: Route.ActionArgs) {
     let userText = message;
     let chosen: { term: string; entryId: string; kind?: 'missing' } | undefined;
     let chosenIndex = 0;
+    // 点选的歧义组的全部候选（#1513）：这一轮对这个组按成员的点选放行（选一排余不再追问）；
+    // 未命中组（kind: 'missing'）没有「问过的组」可言，「都不是」分支也不传
+    let answered: string[] | undefined;
     if (id) {
       const conversation = await readConversation(member, id);
       if (!conversation.owned) return Response.json({ error: '分享给你的对话只能看，不能续写' }, { status: 403 });
@@ -202,6 +206,8 @@ export async function action({ request }: Route.ActionArgs) {
             ? `『${group.term}』指的是 〈${entry.name}〉（${choice}）`
             : `『${group.term}』按 〈${entry.name}〉（${choice}）理解`;
           chosen = { term: group.term, entryId: choice, ...(group.kind === 'missing' ? { kind: 'missing' } : {}) };
+          // 只有歧义组算「问过的组」（#1513）：候选整个记下来传给这一轮的校验
+          if (group.kind !== 'missing') answered = group.candidates;
         }
       }
     }
@@ -211,7 +217,7 @@ export async function action({ request }: Route.ActionArgs) {
     const release = claimTurn(member.memberId);
     if (!release) throw new AssistantError(TURN_BUSY, 429);
     try {
-      const { reply, toolsUsed, plan, workbenchSql, choices } = await assistantTurn(member, [...history, { role: 'user', content: userText }], page, priorPlan, request.signal);
+      const { reply, toolsUsed, plan, workbenchSql, choices } = await assistantTurn(member, [...history, { role: 'user', content: userText }], page, priorPlan, request.signal, answered);
       const conversationId = await appendTurn(member, id, { userText, reply, toolsUsed, ...(plan ? { plan } : {}), ...(workbenchSql ? { workbenchSql } : {}), ...(choices ? { choices } : {}), ...(chosen ? { chosen } : {}) });
       // 本轮校验过计划时带计划卡、判出过歧义时带候选：都按成员自己的目录读时组装；被拒的那轮（如 reuse_result 计划填工作台）校验过计划也带
       const pair = plan || choices ? await catalogPairFor(member) : null;
