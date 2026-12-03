@@ -222,7 +222,7 @@ pnpm eval:answers --models=qwen4-max --cases=channel-amount-2609   # 只跑这�
 
 - **没按状态过滤（8 次）**：模型把「已付款」理解成 `paid_at` 不为空，后来退款、取消的订单也算进去。这几次都是用原始字段拼的 SQL，与 #1566（原始字段绕过指标组追问）同属「不走口径条目」的问题。
 - **月份按付款时间而非下单时间（4 次）**：题面「9 月的已付款订单」本身两种读法都说得通，真值按下单时间 `created_utc`。这属于题面歧义，不算助手错；后续可以把题面改成「9 月下单的已付款订单」，或让真值按付款时间算。
-- **SQL 方言（3 次执行失败）**：`prefill_workbench` 只用 `json_serialize_sql` 查语法与白名单，不绑定函数和列，`to_char`、`date_format` 这类 DuckDB 没有的函数照样通过，成员点开工作台才报错。另开票修。
+- **SQL 方言（3 次执行失败）**：`prefill_workbench` 只用 `json_serialize_sql` 查语法与白名单，不绑定函数和列，`to_char`、`date_format` 这类 DuckDB 没有的函数照样通过，成员点开工作台才报错。另开票 #1567 修。
 - 测试门店：模型 SQL 都没排除 `test_store`，但 9 月测试门店没有已付款订单，没影响结果。
 
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
