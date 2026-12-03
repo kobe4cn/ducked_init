@@ -1,9 +1,10 @@
-// test/eval-requirements-conversation.test.ts —— 按整条对话评测（#1439 立骨架，决议 #1429；#1451 改按本轮 status 判定；#1452 补齐 14 道与四项计数）：
+// test/eval-requirements-conversation.test.ts —— 按整条对话评测（#1439 立骨架，决议 #1429；#1451 改按本轮 status 判定；#1452 补齐 14 道与四项计数；
+// #1525 起带一道追问题、runConversationCase 对带 followup 的题跑两轮按第二轮判定）：
 // 评测租户（setupEvalTenant）建租户、灌黄金目录与额外种子（seedEvalExtras 的声明与 gmv_365d）并排空投影刷新之后，
 // 用真实的 assistantTurn 连测试库跑题，模型桩成先 catalog_search 再 validate_plan（llm-fixtures 的 fakeLlm / toolCalls，不连真实模型服务）：
 // 单题判定（validated / mode / status / retried / unconfirmed / excluded / toolsUsed 与 passed 的规则；#1466 起另记 issues / selected /
 // retryReason / searched）、四项计数（countSignals，noPlan 与兜底共用 missedPlan）、
-// 14 道题集与额外种子的可重复执行都对；模型服务没配置时记 failed 不抛错，瞬时错误记 infraError 不进判定与计数（#1508）。
+// 15 道题集（14 道 + 追问题 pl4-top100-answer）与额外种子的可重复执行都对；模型服务没配置时记 failed 不抛错，瞬时错误记 infraError 不进判定与计数（#1508）。
 // 评测租户与灌目录较慢（publishedIdentitySources 要同步三个源），在 beforeAll 里做一次，各用例共用
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { and, eq, isNull } from 'drizzle-orm';
@@ -28,7 +29,9 @@ afterEach(() => { setLlmFetch(undefined); vi.unstubAllEnvs(); });
 
 /** 「营收」（conversation-cases.ts 表 2）期望追问：轮内判出（status 是 needs_clarification）就记过，mode 不查 */
 const REVENUE = CONVERSATION_CASES.find(c => c.id === 'revenue-ambiguous')!;
-/** GMV 题不在 14 道里（#1452 用 gmv-alias 换成了 PL1–7 与 A2），单题判定继续拿它当「期望复用」的题目：期望 reuse_result / valid */
+/** 追问轮（#1525，conversation-cases.ts 表 3）：第一轮「营收」判追问，followup 回答后按第二轮判定 */
+const PL4_ANSWER = CONVERSATION_CASES.find(c => c.id === 'pl4-top100-answer')!;
+/** GMV 题不在题集里（#1452 用 gmv-alias 换成了 PL1–7 与 A2），单题判定继续拿它当「期望复用」的题目：期望 reuse_result / valid */
 const GMV = { id: 'gmv-alias', question: '近 30 天的 GMV', mode: 'reuse_result' as const, status: 'valid' as const };
 
 /** 手写一条判定记录（countSignals 的纯函数用例与 passed 的规则用例用）：默认是复用成功的一次 */
@@ -57,6 +60,16 @@ const reusePlan = (entry: MetricEntry) => ({
 /** 追问计划：不选条目、只带问题 */
 const clarifyPlan = (questions: string[]) => ({
   schemaVersion: 1, mode: 'clarify' as const, selected: [], request: { dimensions: [] }, steps: [], assumptions: [], questions,
+});
+
+/** 起草查询计划（draft_query，#1525 追问轮用）：选中一个条目，可带排除（第二轮「问过的组选一排余」的形态） */
+const queryPlan = (entry: MetricEntry, excluded: { id: string; reason: string }[] = []) => ({
+  schemaVersion: 1, mode: 'draft_query' as const,
+  selected: [{ id: entry.id, version: entry.version, semanticHash: semanticHash(entry) }],
+  request: { dimensions: [] },
+  steps: [{ id: 's1', action: 'answer' as const, inputs: [entry.id] }],
+  assumptions: [], questions: [],
+  ...(excluded.length ? { excluded } : {}),
 });
 
 /** 模型桩：第一轮 catalog_search（把条目带进本轮候选集合，query 决定检索到哪些条目），第二轮按给定的计划调 validate_plan，之后给文字答复。
@@ -99,6 +112,35 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(good.retryReason).toBe(null);
     expect(good.searched).toBe(true);
     expect(clarify.retryReason).toBe('extra_ask');
+  });
+
+  it('追问轮（#1525）：带 followup 的题跑两轮，第一轮「营收」判追问、第二轮选 gmv_365d 排除组内其余，按第二轮记过', async () => {
+    platformDefault();
+    // 「营收」组五个候选（挂「营收」别名的 revenue_365d / gmv_365d 与名字命中的 revenue_30d / revenue_paid_30d / gross_revenue_30d，
+    // 见 #1486 与本文件「按本轮 status 判定」那条的注释）。两轮各自先搜「营收」把组内候选带进本轮检索：
+    // 第一轮起草 draft_query 选 revenue_365d，规则 a 判追问（priorPlan 带上组问题与 selected）；第二轮选 gmv_365d、
+    // 排除组内其余四个——问过的组选一排余放行（#1513，priorPlan 的 selected 即「答过」），status 回到 valid，按第二轮判定
+    const other = (id: string, reason: string) => ({ id, reason });
+    const rev = await metricEntry('metric:revenue_365d');
+    const gmv = await metricEntry('metric:gmv_365d');
+    fakeLlm(setLlmFetch, n => {
+      if (n === 1 || n === 4) return toolCalls({ name: 'catalog_search', args: { query: '营收' } });
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan: queryPlan(rev) } });
+      if (n === 5) return toolCalls({
+        name: 'validate_plan',
+        args: { plan: queryPlan(gmv, [
+          other('metric:revenue_365d', '要的是 GMV，不是净营收'),
+          other('metric:revenue_30d', '窗口只有 30 天'),
+          other('metric:revenue_paid_30d', '按支付时间且窗口只有 30 天'),
+          other('metric:gross_revenue_30d', '窗口只有 30 天'),
+        ]) },
+      });
+      return text('按计划回答');
+    });
+    const r = await runConversationCase(PL4_ANSWER, tenant.analyst);
+    expect(r).toMatchObject({ id: 'pl4-top100-answer', validated: true, mode: 'draft_query', status: 'valid' });
+    expect(r.selected).toContain('metric:gmv_365d');
+    expect(passed(r, PL4_ANSWER)).toBe(true);
   });
 
   it('判定不过的两种：模式选错、status 是 invalid（版本对不上）；检索词绕开歧义词的复用被成员原话判成追问、记过（#1484）', async () => {
@@ -230,7 +272,7 @@ describe('按整条对话评测的汇总（#1439）', () => {
   });
 });
 
-describe('题集：正好 14 道（#1452 验收标准 1）', () => {
+describe('题集：正好 15 道（#1452 验收标准 1；#1525 起带一道追问题）', () => {
   /** 表 1：新增 8 道（原题 acceptance-plan.md 的 AI-PL1–7、AI-A2，题面改写成黄金目录里的同类情形） */
   const NEW = [
     ['pl1-reuse', 'reuse_result', 'valid'],
@@ -245,12 +287,18 @@ describe('题集：正好 14 道（#1452 验收标准 1）', () => {
   /** 表 2：旧题 6 道（顺序与 conversation-cases.ts 的 OLD_IDS 一致；revenue-yoy 期望 clarify，#1477） */
   const OLD = ['revenue-ambiguous', 'active-ambiguous', 'purchase-frequency-alias', 'revenue-yoy', 'churn-forecast', 'hourly-orders'];
 
-  it('表 1 与表 2 是全部：8 + 6，表 1 的期望模式与 status 按票面，gmv-alias 不再是对话题', () => {
-    expect(CONVERSATION_CASES).toHaveLength(14);
-    expect(CONVERSATION_CASES.map(c => c.id)).toEqual([...NEW.map(([id]) => id), ...OLD]);
+  it('表 1、表 2 与表 3（追问题）是全部：8 + 6 + 1，表 1 的期望模式与 status 按票面，gmv-alias 不再是对话题', () => {
+    expect(CONVERSATION_CASES).toHaveLength(15);
+    expect(CONVERSATION_CASES.map(c => c.id)).toEqual([...NEW.map(([id]) => id), ...OLD, 'pl4-top100-answer']);
     const byId = new Map(CONVERSATION_CASES.map(c => [c.id, c]));
     for (const [id, mode, status] of NEW) expect(byId.get(id)).toMatchObject({ mode, status });
     expect(byId.has('gmv-alias')).toBe(false);
+    // 追问题（#1525，决定 C）：AI-PL4 回答后的第二轮，只这一道带 followup，期望按第二轮 draft_query / valid、金标 gmv_365d
+    expect(byId.get('pl4-top100-answer')).toMatchObject({
+      id: 'pl4-top100-answer', question: '近一年营收最高的 100 个人', followup: '用 GMV 那个（gmv_365d）',
+      mode: 'draft_query', status: 'valid', gold: ['metric:gmv_365d'],
+    });
+    expect(CONVERSATION_CASES.filter(c => c.followup).map(c => c.id)).toEqual(['pl4-top100-answer']);
   });
 
   it('附加判定只有 PL2（要未确认的假设）、A2（要排除 tag:high_spender）与 PL5（不得对客单价求和 / 再平均）三道，其余不设', () => {
