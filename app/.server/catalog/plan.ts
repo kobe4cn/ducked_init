@@ -318,7 +318,7 @@ export function validatePlan(input: unknown, ctx: {
   }
   if (issues.length) return { status: 'invalid', plan: null, issues, clarifyNeeded: false };
 
-  // 硬性检查：引用的条目必须来自本次检索、在可见目录里，版本与语义哈希与当前一致
+  // 硬性检查：引用的条目必须来自本轮的平台候选 / 工具检索，或对话里最近一份计划（ADR-0062 修订 ADR-0050），且在可见目录里，版本与语义哈希与当前一致
   const KIND_LABEL: Record<string, string> = { metric: '指标', tag: '标签', template: '模板' };
   let status = modeStatus(plan.mode);
   const raise = (s: PlanStatus) => { if (SEVERITY[s] > SEVERITY[status]) status = s; };
@@ -348,7 +348,7 @@ export function validatePlan(input: unknown, ctx: {
     }
   }
 
-  // excluded（#539）只是说明检索到但没选的口径：只查 id 来自本次检索、不与 selected 重复；不查可见目录、版本与哈希，
+  // excluded（#539）只是说明检索到但没选的口径：只查 id 来自平台候选 / 本轮工具检索 / 最近一份计划（同 selected 的三个来源，ADR-0062）、不与 selected 重复；不查可见目录、版本与哈希，
   // id 也不进 entryIds——步骤 inputs 不能引用被排除的条目（上面的结构检查只认 selected）
   for (const [i, x] of plan.excluded?.entries() ?? []) {
     if (!ctx.retrieved.has(x.id)) {

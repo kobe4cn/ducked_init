@@ -55,7 +55,9 @@ async function analystAndPeer() {
   return { acme, analyst, client: await loginAs(app, 'analyst@acme.com'), peer: await loginAs(app, 'viewer@acme.com') };
 }
 
-/** 夹具（⑥-3）：发布两个只差时间字段的营收指标并都挂别名「营收」，问「近 30 天的营收」会让 catalog_search 判为歧义、候选就是这两个指标 */
+/** 夹具（⑥-3）：发布两个只差时间字段的营收指标并都挂别名「营收」，catalog_search('营收') 会判为歧义、候选就是这两个指标。
+ *  成员的问法用「营业额是多少」，不含「营收」：开局平台候选按成员原话检索（ADR-0062），原话带「营收」会把两个指标都预进候选，
+ *  catalog_search 没有新条目、searched 为 false，#1441 的退回就不发生，依赖退回行数的断言全错 */
 async function askAmbiguousRevenue() {
   const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
   const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
@@ -456,7 +458,7 @@ describe('助手对话', () => {
       text('不客气'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
-    const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
+    const first = await (await post(client, { message: '营业额是多少', page: PAGE })).json();
     expect(first).toMatchObject({ reply: `营收按哪个时间字段算？\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'] });
     // 候选取自本轮的 catalog_search：两个营收指标，按成员自己的目录带名称（排名先后不作断言，按 entryId 排序后比）
     expect(first.choices).toHaveLength(1);
@@ -479,9 +481,10 @@ describe('助手对话', () => {
     expect(stored[0].term).toBe('营收');
     expect([...stored[0].candidates].sort()).toEqual(['metric:revenue_created', 'metric:revenue_paid']);
 
-    // 续写一轮：交给模型的历史只有 role 与 content，choices 不进历史（退回提示与中间那次追问也不在，见下面的 #1441 用例）
+    // 续写一轮：交给模型的历史只有 role 与 content，choices 不进历史（退回提示与中间那次追问也不在，见下面的 #1441 用例）；
+    // 系统提示的候选块说明带英文 candidates 一词（ADR-0062），只对非 system 消息断言
     expect((await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).status).toBe(200);
-    const sent = JSON.stringify(received[3].body.messages);
+    const sent = JSON.stringify(received[3].body.messages.filter((m: { role: string }) => m.role !== 'system'));
     expect(sent).toContain('营收按哪个时间字段算？');
     expect(sent).not.toContain('candidates');
 
@@ -510,7 +513,7 @@ describe('助手对话', () => {
       text('不客气'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
-    const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
+    const first = await (await post(client, { message: '营业额是多少', page: PAGE })).json();
     expect(received).toHaveLength(3);
     // 退回提示在第三次请求里（工具执行后那次带着模型的追问与 system 的提示），不在前两次
     expect(JSON.stringify(received[1].body.messages)).not.toContain(NO_PLAN_PROMPT);
@@ -520,7 +523,7 @@ describe('助手对话', () => {
     // 读回：存下来的只有 user 与最终 assistant 消息，中间那次答复与退回提示都不在
     const { conversation } = await (await client.get(`/assistant?id=${first.conversationId}`)).json();
     expect(conversation.messages).toEqual([
-      { role: 'user', content: '近 30 天的营收' },
+      { role: 'user', content: '营业额是多少' },
       { role: 'assistant', content: `这次还是没有出计划\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search'], choices: expect.anything() },
     ]);
     expect(JSON.stringify(conversation)).not.toContain('营收按哪个时间字段算？');
@@ -529,7 +532,7 @@ describe('助手对话', () => {
     // 续写：发给模型的历史里也没有退回提示与中间那次答复
     expect((await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).status).toBe(200);
     const sent = received[3].body.messages.filter((m: { role: string }) => m.role !== 'system').map((m: { content: string }) => m.content);
-    expect(sent).toEqual(['近 30 天的营收', `这次还是没有出计划\n${NO_PLAN_SUFFIX}`, '谢谢']);
+    expect(sent).toEqual(['营业额是多少', `这次还是没有出计划\n${NO_PLAN_SUFFIX}`, '谢谢']);
     expect(JSON.stringify(received[3].body.messages)).not.toContain(NO_PLAN_PROMPT);
   });
 
@@ -574,14 +577,14 @@ describe('助手对话', () => {
       text('好的，按支付时间算'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
-    const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
+    const first = await (await post(client, { message: '营业额是多少', page: PAGE })).json();
     const picked = await (await post(client, { conversationId: first.conversationId, choice: { entryId: 'metric:revenue_paid' } })).json();
     expect(picked).toMatchObject({ conversationId: first.conversationId, reply: '好的，按支付时间算' });
 
     // 服务端生成的用户消息：词从存着的 choices 反查、名称从自己的目录取（不收客户端传来的词或候选列表）
     const GENERATED = '『营收』按 〈revenue_paid〉（metric:revenue_paid）理解';
     const sent = received[3].body.messages.filter((m: { role: string }) => m.role !== 'system' && m.role !== 'tool').map((m: { content: string }) => m.content);
-    expect(sent).toEqual(['近 30 天的营收', `好的，按支付时间算\n${NO_PLAN_SUFFIX}`, GENERATED]);
+    expect(sent).toEqual(['营业额是多少', `好的，按支付时间算\n${NO_PLAN_SUFFIX}`, GENERATED]);
     expect(JSON.stringify(received[3].body.messages)).not.toContain('chosen');
 
     // 这条 user 消息带 chosen（下一张票按它生成知识提案），读回可见
@@ -598,7 +601,7 @@ describe('助手对话', () => {
       text('营收按哪个时间字段算？'),
     ];
     const { received } = fakeLlm(f => app.setLlmFetch(f), n => replies[n - 1]);
-    const first = await (await post(client, { message: '近 30 天的营收', page: PAGE })).json();
+    const first = await (await post(client, { message: '营业额是多少', page: PAGE })).json();
     const id = first.conversationId as string;
     expect(received).toHaveLength(3);
 

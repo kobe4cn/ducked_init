@@ -42,8 +42,10 @@ async function ordersTenant() {
   return { acme, analyst, client: await loginAs(app, 'analyst@acme.com'), peer: await loginAs(app, 'viewer@acme.com') };
 }
 
-/** 问一轮，假模型先搜 query 再答一句，返回请求记录与 POST 的解析结果 */
-async function askWithSearch(client: Client, query: string, message = `按${query}看看`) {
+/** 问一轮，假模型先搜 query 再答一句，返回请求记录与 POST 的解析结果。
+ *  message 默认不含 query 的词：开局平台候选按成员原话检索（ADR-0062），原话与检索词相同的话 catalog_search 带不出新条目，
+ *  searched 为 false、#1441 的退回不会发生，依赖退回行数的断言就全错了 */
+async function askWithSearch(client: Client, query: string, message = '帮我看看') {
   const { received } = fakeLlm(f => app.setLlmFetch(f), n => (n === 1
     ? toolCalls({ name: 'catalog_search', args: { query } })
     : text('先给你最接近的几个条目')));
@@ -71,7 +73,7 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     expect(p.id).toBe(proposalId);
     expect(p).toMatchObject({ kind: 'alias', targetId: 'field:order.amount', content: { alias: '实际支付' }, generatorVersion: 'assistant-missing/1' });
     expect(p.evidence).toEqual([{ ref: `assistant_conversation:${first.conversationId}` }]);
-    expect(JSON.stringify(p)).not.toContain('按实际支付看看');
+    expect(JSON.stringify(p)).not.toContain('帮我看看');
 
     // 接受（与 /knowledge 面板的表单一致）后再搜同一个说法：按别名命中，不再出未命中组
     expect((await client.post('/knowledge', { intent: 'proposal.accept', proposalId, targetId: 'field:order.amount' })).status).toBe(302);
@@ -211,10 +213,12 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     }]);
     expect(stored[0].candidates).toHaveLength(4);
 
-    // 续写一轮：交给模型的历史不含 choices（问的那轮退回多了一次，#1441，续写是第 4 次请求）
+    // 续写一轮：交给模型的历史不含 choices（问的那轮退回多了一次，#1441，续写是第 4 次请求）；
+    // 系统提示的候选块说明带英文 candidates 一词（ADR-0062），只对非 system 消息断言
     expect((await post(client, { conversationId: first.conversationId, message: '谢谢', page: PAGE })).status).toBe(200);
-    expect(JSON.stringify(received[3].body.messages)).not.toContain('candidates');
-    expect(JSON.stringify(received[3].body.messages)).not.toContain('missing');
+    const history = JSON.stringify(received[3].body.messages.filter((m: { role: string }) => m.role !== 'system'));
+    expect(history).not.toContain('candidates');
+    expect(history).not.toContain('missing');
   });
 
   it('这几种情况都不带未命中组：词超过 20 字或含空白（关键词照常命中）、词命中了条目名称', async () => {
@@ -246,7 +250,7 @@ describe('说法未命中的结构化候选（⑥-5）', () => {
     const sent = received[3].body.messages
       .filter((m: { role: string }) => m.role !== 'system' && m.role !== 'tool')
       .map((m: { content: string }) => m.content);
-    expect(sent).toEqual(['按实际支付看看', `先给你最接近的几个条目\n${NO_PLAN_SUFFIX}`, GENERATED]);
+    expect(sent).toEqual(['帮我看看', `先给你最接近的几个条目\n${NO_PLAN_SUFFIX}`, GENERATED]);
     expect(JSON.stringify(received[3].body.messages)).not.toContain('chosen');
 
     // 读回：user 消息带 chosen（kind: missing），它后面的 assistant 消息（下标 3）带一样的卡片；卡片读时组装、不存库
