@@ -1018,4 +1018,62 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       expect(own.plan!.questions).toEqual(['模型自己写的问题']);
     });
   });
+
+  describe('#1566 原始字段拼指标不绕过追问：指标组的词出现在原话里、计划没选组内候选也判追问', () => {
+    /** 字段的引用不带 version（字段没有版本，照上面 #1499 的 ref 写法） */
+    const fieldRef = (id: string) => ({ id, semanticHash: semanticHash(entryOf(RETRIEVAL_CATALOG, id)) });
+    /** 只用 order.* 原始字段自己拼的计划（eval 里漏追问那几次的形状），不选任何指标 */
+    const rawFieldPlan = (selected: string[]): AnalysisPlan => ({
+      schemaVersion: 1,
+      mode: 'draft_query',
+      selected: selected.map(fieldRef),
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: selected }],
+      assumptions: [],
+      questions: [],
+    });
+    const FIELDS = ['field:order.amount', 'field:order.created_at', 'field:order.status'];
+    const run = (plan: AnalysisPlan, ambiguity: Ambiguity, memberText: string, answered?: string[]) => validatePlan(plan, {
+      catalog: RETRIEVAL_CATALOG,
+      retrieved: new Set(plan.selected.map(s => s.id)),
+      ambiguity,
+      memberText,
+      ...(answered && { answered }),
+    });
+
+    it('① 原话「看下近 30 天营收同比」、计划只用原始字段（没选组内任何候选）时判追问，问题用检索给的候选对比；问过的组不因本规则再追问', () => {
+      const group = revenueGroup();
+      const r = run(rawFieldPlan(FIELDS), { ambiguous: true, groups: [group], defaults: [] }, '看下近 30 天营收同比');
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.questions).toEqual(group.questions);
+      // 成员答过这个组后模型仍用原始字段拼：answered 与组候选有交集就算问过，不再因本规则追问
+      const answered = run(rawFieldPlan(FIELDS), { ambiguous: true, groups: [group], defaults: [] }, '看下近 30 天营收同比', ['metric:revenue_30d']);
+      expect(answered.status).toBe('valid');
+      expect(answered.clarifyNeeded).toBe(false);
+      expect(answered.plan!.questions).toEqual([]);
+    });
+
+    it('② 原话没点到的指标组（仅检索命中、合并进 ambiguity）不影响：原话不含组词时照旧只看选中的候选', () => {
+      const r = run(rawFieldPlan(FIELDS), { ambiguous: true, groups: [revenueGroup()], defaults: [] }, '看下订单金额');
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+    });
+
+    it('③ 字段组不适用本规则：原话含「渠道」、计划只用组外原始字段时不追问', () => {
+      const channelGroup: AmbiguityGroup = {
+        term: '渠道',
+        candidates: ['field:order.channel', 'field:consent.channel', 'field:touch.channel'],
+        diffs: [{ dimension: 'grain', label: '粒度', values: { 'field:order.channel': 'order', 'field:consent.channel': 'consent', 'field:touch.channel': 'touch' } }],
+        questions: ['渠道指订单、授权还是触达的渠道？'],
+      };
+      const r = run(
+        rawFieldPlan(['field:order.amount', 'field:order.created_at']),
+        { ambiguous: true, groups: [channelGroup], defaults: [] },
+        '按渠道看下近 30 天的下单金额',
+      );
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+    });
+  });
 });

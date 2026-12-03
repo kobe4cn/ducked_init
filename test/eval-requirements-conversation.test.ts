@@ -89,7 +89,7 @@ const metricEntry = async (id: string) => {
 };
 
 describe('按整条对话评测的单题判定（#1439）', () => {
-  it('模型先检索再校验计划：GMV 选 gross_revenue_30d 记过（retried 为 false）；「营收」先追问记过（多余追问被退回一次，retried 为 true）', async () => {
+  it('模型先检索再校验计划：GMV 选 gross_revenue_30d 记过（retried 为 false）；「营收」先追问记过（原话含组词、不选候选也判追问（#1566），不退回，retried 为 false）', async () => {
     platformDefault();
     const gmvEntry = await metricEntry('metric:gross_revenue_30d');
     // 搜「PV」按别名只命中 field:event.event_type，题面「近 30 天的 GMV」命不中它：开局平台候选按成员原话预填（ADR-0062），
@@ -100,18 +100,18 @@ describe('按整条对话评测的单题判定（#1439）', () => {
     expect(good.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
     expect(passed(good, GMV)).toBe(true);
 
-    // 模型自己选 clarify（validate_plan 判 clarifyNeeded 为 false）按 #1441 退回一次，retried 记 true
+    // 模型自己选 clarify、不选候选：原话含「营收」组词，validate_plan 按原始字段绕过指标组判 clarifyNeeded 为真（#1566），不再按 #1441 退回
     stubSearchThenPlan(clarifyPlan(['按下单时间还是支付时间算？含不含已退款的订单？']), '营收');
     const clarify = await runConversationCase(REVENUE, tenant.analyst);
-    expect(clarify).toMatchObject({ id: 'revenue-ambiguous', validated: true, mode: 'clarify', status: 'needs_clarification', retried: true });
+    expect(clarify).toMatchObject({ id: 'revenue-ambiguous', validated: true, mode: 'clarify', status: 'needs_clarification', retried: false });
     expect(passed(clarify, REVENUE)).toBe(true);
 
-    // #1466 的三项记录：GMV 那条选中 gross_revenue_30d、校验没有问题、没退回；「营收」那条被退回的原因是多余追问
+    // #1466 的三项记录：GMV 那条选中 gross_revenue_30d、校验没有问题、没退回；「营收」那条追问是该问的、没退回（#1566 前不选候选的追问算多余、被退回）
     expect(good.selected).toEqual(['metric:gross_revenue_30d']);
     expect(good.issues).toEqual([]);
     expect(good.retryReason).toBe(null);
     expect(good.searched).toBe(true);
-    expect(clarify.retryReason).toBe('extra_ask');
+    expect(clarify.retryReason).toBe(null);
   });
 
   it('追问轮（#1525）：带 followup 的题跑两轮，第一轮「营收」判追问、第二轮选 gmv_365d 排除组内其余，按第二轮记过', async () => {

@@ -448,7 +448,9 @@ export function validatePlan(input: unknown, ctx: {
   // 同名指标必须先问，#1430 / ADR-0047），豁免条件里不放宽「组内全是字段」以外的类型。
   // 问过的组放行（#1513）：成员回答过上一轮的追问（文字回答，或点候选按钮）后，下一轮对这个组选一排余（组内只选一条、
   // 其余候选全在 selected 或 excluded）就不再追问，补「按成员回答的 … 理解『…』」的未确认假设；没问过的组、选多条或
-  // 没排除干净的照旧追问。问过与否由 ctx.answered（上一份计划问过的组的候选 id）与组候选的交集判定，不限 mode 与种类
+  // 没排除干净的照旧追问。问过与否由 ctx.answered（上一份计划问过的组的候选 id）与组候选的交集判定，不限 mode 与种类。
+  // 原始字段绕过指标组（#1566，ADR-0047 修订）：模型不选指标候选、用原始字段自己拼也能绕开上面的「选中条目所在的组」，
+  // 指标组的词出现在原话里、没选组内任何候选、也没问过时照样判追问（问题仍用检索给的候选对比）；字段组与标签组不变
   const picked = new Set(plan.selected.map(s => s.id));
   const excludedIds = new Set(plan.excluded?.map(x => x.id) ?? []);
   /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined */
@@ -467,7 +469,18 @@ export function validatePlan(input: unknown, ctx: {
     if (pickedInGroup.length !== 1) return undefined;
     return g.candidates.every(id => picked.has(id) || excludedIds.has(id)) ? pickedInGroup[0] : undefined;
   };
-  const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g => g.candidates.some(id => picked.has(id)) && waivedFieldPick(g) === undefined && answeredPick(g) === undefined);
+  /** 原始字段绕过指标组（#1566）：组的词出现在成员原话里（judgeAmbiguity 本来就只按原话里出现的词成组）、组内全是指标、
+   *  计划没选组内任何候选（用 field:order.amount 等原始字段自己拼）、也没问过（answered 与组候选无交集，与 #1513 的判法一致）。
+   *  词的命中用 includes（不导出 ambiguity.ts 的最长匹配 named，代拍板评论）；字段组与标签组不适用（字段组豁免 #1499 照旧） */
+  const bypassedMetricGroup = (g: AmbiguityGroup): boolean =>
+    ctx.memberText !== undefined
+    && ctx.memberText.toLowerCase().includes(g.term.toLowerCase())
+    && g.candidates.every(id => expand(ctx.catalog, id)?.kind === 'metric')
+    && !g.candidates.some(id => picked.has(id))
+    && !ctx.answered?.some(id => g.candidates.includes(id));
+  const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g =>
+    (g.candidates.some(id => picked.has(id)) && waivedFieldPick(g) === undefined && answeredPick(g) === undefined)
+    || bypassedMetricGroup(g));
   // mode 是 unsupported 的计划在说明做不到，不再把选中条目落在歧义组里当成要追问（#1475）；clarify 模式照旧
   if (askedGroups.length && plan.mode !== 'unsupported') {
     clarifyNeeded = true;

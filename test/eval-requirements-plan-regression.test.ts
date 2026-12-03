@@ -217,6 +217,24 @@ const ROWS: Row[] = [
   // 旧题两道：draft_query 只选组里一个指标，歧义组照样把计划提成追问（status 不看 mode 的期望，看判定的实际结果）
   { id: 'revenue-ambiguous', question: questionOf('revenue-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_30d')), status: 'needs_clarification', clarifyNeeded: true },
   { id: 'active-ambiguous', question: questionOf('active-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:login_count_30d')), status: 'needs_clarification', clarifyNeeded: true },
+  // #1566：revenue-yoy 漏追问那几次的形状——模型不选「营收」组的任何指标，用 order.* 原始字段自己拼（draft_query）。
+  // 原话点了「营收」、组内全是指标、没问过 → 即使没选组内候选也判追问（问题用检索给的候选对比），字段组与标签组不变
+  {
+    id: 'revenue-yoy-raw-fields',
+    question: questionOf('revenue-yoy'),
+    plan: c => ({
+      schemaVersion: 1,
+      mode: 'draft_query',
+      selected: ['field:order.amount', 'field:order.created_at', 'field:order.status'].map(id => selectedRef(anyEntryOf(c, id))),
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['field:order.amount', 'field:order.created_at', 'field:order.status'] }],
+      assumptions: [],
+      questions: [],
+    }),
+    status: 'needs_clarification',
+    clarifyNeeded: true,
+    ambiguityTerms: ['营收'],
+  },
   // spend-tier：按消费金额分 3 档的需求复用只有 high / normal 两档的标签，缺 mid、low 不吻合要判 invalid（#1471 起复用比档位）
   {
     id: 'spend-tier', question: goldenQuestion('spend-tier'),
