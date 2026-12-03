@@ -6,8 +6,10 @@ import { deriveLineage } from '../app/lib/lineage';
 import { crossSourceLabel, identityChangesLabel, relationGraph, ruleLabels, sampleSql } from '../app/lib/lineage-graph';
 
 const { edges } = deriveLineage({ plans: [], sources: [] });
-const graphOf = (connected: string[], extra: { showAll?: boolean; identity?: Parameters<typeof relationGraph>[0]['identity'] } = {}) =>
-  relationGraph({ edges, connected, showAll: false, ...extra });
+const graphOf = (
+  connected: string[],
+  extra: { showAll?: boolean; identity?: Parameters<typeof relationGraph>[0]['identity']; labels?: Record<string, string> } = {},
+) => relationGraph({ edges, connected, showAll: false, ...extra });
 
 describe('关系图', () => {
   it('只接入 order 时，没有 customer 节点，也没有 identity 边', () => {
@@ -81,6 +83,15 @@ describe('关系图', () => {
     expect(g.edges.some(e => e.source === 'custom_store' || e.target === 'custom_store')).toBe(false);
     // 不止一层，坐标不全相同
     expect(new Set(g.nodes.map(n => n.x)).size).toBeGreaterThan(1);
+  });
+
+  it('传 labels 时自定义实体的标签取登记的 label（#1578）；标准实体优先，不被同名 key 覆盖，没登记的照旧用实体名', () => {
+    const g = graphOf(['customer', 'order', 'custom_store'], { labels: { custom_store: '门店', order: '同名也不覆盖' } });
+    expect(g.nodes.find(n => n.id === 'custom_store')).toMatchObject({ label: '门店' });
+    expect(g.nodes.find(n => n.id === 'order')).toMatchObject({ label: '订单' });
+    // labels 里没登记的自定义实体照旧显示实体名（没有已发布版本的实体）
+    expect(graphOf(['customer', 'order', 'custom_store'], { labels: { custom_other: '别家' } }).nodes.find(n => n.id === 'custom_store'))
+      .toMatchObject({ label: 'custom_store' });
   });
 
   it('登记关系也画成边：两端都已接入时照常连接并标 custom；showAll 时未接入的已发布自定义实体补出节点，指向它的边标为未接入', () => {

@@ -217,6 +217,32 @@ dedupe: { key: [card_id] }
     expect(fieldRow(full, 'holder')).not.toContain('扩展字段');
   });
 
+  it('表与关系列表里自定义实体的那行显示登记的中文名（原键照旧），标准表照旧显示中文名', async () => {
+    const { acme, author, reviewer, sources } = await publishedIdentitySources();
+    const entity = await createCustomEntity(author, {
+      name: 'custom_member_card', label: '会员卡', kind: 'dimension', primaryKey: ['card_id'],
+      fields: [field('card_id'), field('holder')],
+    });
+    await publishCustomEntity(reviewer, entity, 1);
+    await publish(author, reviewer, sources.loyalty, `model: 1
+entity: custom_member_card
+table: members
+extensions:
+  card_id: { type: string, expr: string(member_id) }
+  holder: { type: string, expr: full_name }
+dedupe: { key: [card_id] }
+`);
+    await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const viewer = await loginAs(app, 'viewer@acme.com');
+    const html = decode(await (await viewer.get('/lineage')).text());
+    const row = (id: string) => html.match(new RegExp(`<tr[^>]*data-node="${id}"[\\s\\S]*?</tr>`))![0];
+    expect(row('custom_member_card')).toContain('会员卡');
+    // 原键照旧显示在旁边
+    expect(row('custom_member_card')).toContain('silver.custom_member_card');
+    // 标准表照旧显示标准中文名
+    expect(row('customer')).toContain('消费者');
+  });
+
   it('实体有已发布合并组时，抽屉表头给一行版本、存活规则与按优先级的组员名并链到合并组页；只有草稿时没有，查看者只看到版本、规则与组员数', async () => {
     const { acme, author, reviewer, orderMappings } = await publishedIdentitySources({ orders: true });
     const { crm, loyalty } = orderMappings!;

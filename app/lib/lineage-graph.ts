@@ -71,10 +71,14 @@ export function crossSourceLabel(edge: Pick<GraphEdge, 'crossSource'>): string |
 /** 跨源边的 data-cross-source：目标数据源 ID 以逗号连接；不是跨源边时为 undefined（不出属性） */
 export const crossSourceIds = (edge: Pick<GraphEdge, 'crossSource'>) => edge.crossSource?.map(s => s.sourceId).join(',');
 
-export function relationGraph(input: { edges: LineageEdge[]; connected: string[]; showAll: boolean; registered?: string[]; identity?: IdentityInfo | null }): RelationGraph {
+export function relationGraph(input: {
+  edges: LineageEdge[]; connected: string[]; showAll: boolean; registered?: string[]; identity?: IdentityInfo | null;
+  /** 自定义实体名 → 最新已发布登记的 label（#1578）；标准实体优先，不被同名 key 覆盖 */
+  labels?: Record<string, string>;
+}): RelationGraph {
   const connected = [...new Set(input.connected)];
   const entity = (id: string, live: boolean): Omit<GraphNode, 'x' | 'y'> =>
-    ({ id, label: entityOf(id)?.label ?? id, kind: 'entity', connected: live, width: NODE_WIDTH, height: NODE_HEIGHT });
+    ({ id, label: entityOf(id)?.label ?? input.labels?.[id] ?? id, kind: 'entity', connected: live, width: NODE_WIDTH, height: NODE_HEIGHT });
   const nodes = connected.map(id => entity(id, true));
   // showAll 时把未接入的已发布自定义实体也画出来（标为未接入），否则指向它们的登记关系边会因为终点没有节点被丢掉
   if (input.showAll) nodes.push(

@@ -6,6 +6,8 @@ import { CircleAlert, Layers } from 'lucide-react';
 import { data, Form, Link, redirect, useNavigation } from 'react-router';
 import type { Route } from './+types/merge-groups';
 import { can, requirePermission } from '~/.server/access';
+import { publishedCustomEntities } from '~/.server/custom-entities';
+import { getDb } from '~/.server/db/client';
 import { errorTextFor } from '~/.server/i18n';
 import {
   discardMergeGroupDraft, listMergeGroups, type MergeGroupInput, mergeGroupInputOf, publishMergeGroup, saveMergeGroupDraft,
@@ -39,12 +41,15 @@ const versionParam = (request: Request) => {
 export async function loader({ request }: Route.LoaderArgs) {
   const member = await requirePermission(request, 'sources:read');
   const entities = await listMergeGroups(member);
+  // 自定义实体显示最新已发布登记的 label，没有的照旧显示原键（#1578）；label 要放进 loaderData，组件在客户端也会渲染
+  const published = await publishedCustomEntities(getDb(), member.tenant.id);
   return {
     email: member.email,
     nav: navFor(member),
     canWrite: can(member.role, 'sources:write'),
     entities: entities.map(e => ({
       ...e,
+      label: published.get(e.entity)?.label ?? entityLabel(e.entity),
       versions: e.versions.map(v => ({ ...v, publishedAt: v.publishedAt?.toISOString() ?? null, updatedAt: v.updatedAt.toISOString() })),
     })),
     /** 选中的实体（?entity=，没有或不在列表里时为第一个） */
@@ -121,7 +126,7 @@ export default function MergeGroups({ loaderData, actionData }: Route.ComponentP
         <>
           <PillTabs
             current={current.entity}
-            tabs={entities.map(e => ({ key: e.entity, label: entityLabel(e.entity), href: `/merge-groups?entity=${encodeURIComponent(e.entity)}` }))}
+            tabs={entities.map(e => ({ key: e.entity, label: e.label, href: `/merge-groups?entity=${encodeURIComponent(e.entity)}` }))}
           />
           <EntityGroup key={current.entity} group={current} canWrite={canWrite} submitting={submitting} input={actionData?.input ?? null} viewVersion={viewVersion} />
         </>
@@ -144,7 +149,7 @@ function EntityGroup({ group, canWrite, submitting, input, viewVersion }: {
     <div className="rounded-2xl border bg-white p-6 shadow-sm" data-entity={group.entity}>
       <div className="mb-4 flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
-          <h2 className="font-semibold"><span className="font-mono">{group.entity}</span>{` · ${entityLabel(group.entity)}`}</h2>
+          <h2 className="font-semibold"><span className="font-mono">{group.entity}</span>{` · ${group.label}`}</h2>
           {live ? (
             <p className="text-sm text-slate-500" data-published>
               {`已发布 v${live.version}（${live.publishedByEmail}，${time(live.publishedAt)}）：${live.members.map(mappingName).join(' > ')}，${ruleText(live.rule)}`}
