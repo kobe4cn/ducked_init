@@ -32,6 +32,7 @@
     "eval:workbench-draft": "node --env-file-if-exists=.env --import tsx scripts/eval-workbench-draft.ts",
     "eval:interpret": "node --env-file-if-exists=.env --import tsx scripts/eval-interpret.ts",
     "eval:knowledge-import": "node --env-file-if-exists=.env --import tsx scripts/eval-knowledge-import.ts",
+    "eval:answers": "node --env-file-if-exists=.env --import tsx scripts/eval-answers.ts",
     "lake:ensure": "node --env-file-if-exists=.env --import tsx scripts/ensure-lake-schemas.ts",
     "operator:reset-totp": "node --env-file-if-exists=.env --import tsx scripts/reset-operator-totp.ts",
     "check": "node --env-file=.env --import tsx src/00_check.ts",

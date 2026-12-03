@@ -170,6 +170,43 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 
 **不影响门槛**：`passed` 的判定与 `countPassed` 不动，`--compare-baseline` 与 Sandcastle 门槛照旧只看模式 / 状态通过率与多余追问率；`gold` 是 `ModelSummary` 的可选顶层字段，不进 `groups`（`toBaseline` 会把 groups 复制进入库的基线 JSON，本票不改基线格式）。留出集的选对条目比例照 #1458 只检验、不调参。
 
+## 结果评测（#1557）
+
+对话评测量「算出来的数对不对」的第二步：不只是看计划的模式与状态，还把助手 `draft_query` 计划填进工作台的 SQL 放到 fmcglab 测试租户（真实目录、真实湖）上执行，和真值库算出的期望比对。题集、金标与真值 SQL 在 `scripts/eval-answers/cases.ts`，比对纯函数在 `scripts/eval-answers/compare.ts`（`test/eval-answers.test.ts` 有单元测试，不连库、不调模型），驱动是 `pnpm eval:answers`（`scripts/eval-answers.ts`）。
+
+### 题目来源
+
+首批 8 道，只取 draft_query 类的汇总题（各渠道 / 各大区 / 各月的订单金额、单数与客单价），题面照成员口吻写。**时间一律写绝对月份**（如「2026 年 9 月」「2026 年 4 月到 9 月」）：真值的 `data_end` 是 2026-10-20，助手写 SQL 会用 `current_date`，「近 N 天」一定对不上。大区题题面写明「奶站订单」（只统计关联到奶站的订单，不出「未关联」行）。每题另标选对条目的金标（渠道题 `field:order.channel`、大区题 `metric:revenue_by_region`、月份题 `field:order.amount`，判定复用 `scripts/eval-requirements/gold.ts` 的 `goldHit`）。
+
+### 真值怎么算
+
+每道题一条真值 SQL，在 `scripts/fmcg-seed/out/truth.duckdb`（造数生成，不进仓库）上执行：驱动只读挂载 `ATTACH … AS t (READ_ONLY)`，对 `t.ord`（渠道与大区题经 `t.station`（`station_id = store_id`）连 `t.region`）计算，湖不进这个连接——助手的 SQL 走 `runQuery` 在租户湖上执行，两边各算各的再比。口径与 `scripts/fmcg-seed/verify.ts` 的指标核对一致：
+
+- 已付款是 `status IN ('paid', 'shipped', 'completed')`（真值里的 `status` 已是胜出方合并后的状态），另加 `NOT test_store` 排除测试门店。
+- 月份按下单时间 `created_utc` 取 `strftime(created_utc, '%Y-%m')`，时间都按 UTC 算。
+- 大区走 `t.station` 再连 `t.region`，只统计关联到奶站的订单（线上单 `store_id` 为 null，自然不进）。
+
+### 怎么跑
+
+前提：开发库 `crm_platform` 里有租户 fmcglab（`scripts/fmcg-seed/setup.ts` 建好），且**湖与 `truth.duckdb` 属于同一轮造数**（重跑 `seed.ts` 后要重跑 `setup.ts` 重新入湖，否则两边对不上）。环境变量要有 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`；缺模型、缺真值库或缺租户时打一句提示后退出（退出码 0），`.env` 由 `--env-file-if-exists` 自动带上。
+
+```sh
+pnpm eval:answers --models=qwen4-max            # 每题 3 次；不传 --models 用 LLM_REASONING_MODEL 或 LLM_MODEL
+pnpm eval:answers --models=qwen4-max --cases=channel-amount-2609   # 只跑这几题（验证单个修复时控制费用）
+```
+
+提问人是 `an@fmcglab.test`（analyst）。每题每次：`assistantTurn` 提问 → 本轮出了 `valid` 的 `draft_query` 计划但没调 `prefill_workbench` 时，像成员那样追一句「填入工作台」（带上 priorPlan，最多 1 次，报告记 `followUp`）→ `runQuery` 在湖上执行 SQL（120 秒超时，同一租户串行，同时只能有一个工作台查询）→ `compareResult` 与真值比。模型服务瞬时错误原样重跑（最多再跑 2 次），仍失败记 `infraError` 不进分母。每题打一行「选对 a/3 · 能执行 b/3 · 一致 c/3」，不一致的那几次另起一行写 reason 与 SQL 前 200 字；JSON 报告写到 `scripts/eval-requirements/out/<ISO 时间戳>-answers.json`（与对话评测同一个目录，不提交），每次运行记 `selected`、`sql`、`executed`、`error`、`matched`、`reason`、`followUp`。
+
+### 比对规则
+
+不看列名（助手的 SQL 常常多带一列、或换列的顺序）也不看行序，按顺序做：行数一致；每个期望维度在实际结果里找一列，要求两列的归一化取值多重集相等（归一化：转字符串、trim；`month` 取前 7 位，`Date` 或时间戳先转 ISO 字符串再取）；按找到的维度列拼行键对齐两边的行；每个度量在剩下的列里找一列，所有对齐行都满足 `|a−e| ≤ 0.5%·|e|`（`e = 0` 时 `|a| ≤ 1e-9`，数值先 `Number()`——DECIMAL 和 BIGINT 都是字符串）；多出来的列不看。qwen 跑一遍的结果：
+
+| 模型 | 选对条目 | SQL 能执行 | 结果与真值一致 |
+|---|---|---|---|
+| qwen4-max | 待 #1562 填 | 待 #1562 填 | 待 #1562 填 |
+
+（沙箱里没有开发库和模型，跑不了驱动，见本票 `sandcastle:decided` 评论；结果由人在宿主机上跑过后填进来。）
+
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 
 #1438、#1440、#1441、#1442、#1451–#1453 合并后，在 af320e2d 上按决议 #1429、#1436 记的首版基线。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`，这里只放可读汇总。
