@@ -22,12 +22,15 @@ export interface AmbiguityGroup {
   questions: string[];
 }
 /** groups 只列判为歧义的组；defaults 是按「词的默认指向」处理掉、没有追问的组（词与默认条目）；
- * narrowed 是原话点名排除后只剩一个候选的组（词与留下的条目，#1580）：合并检索判定时这个词以原话为准，不再被检索加回组 */
+ * narrowed 是原话点名排除后只剩一个候选的组（词与留下的条目，#1580）：合并检索判定时这个词以原话为准，不再被检索加回组；
+ * named 是原话点名的指标词（词与候选，单候选也算，#1579）：组判不成的词（如 GMV 只挂一条指标）记录在这里，
+ * 供 validatePlan 判「计划只用原始字段绕开它」时用；已由 groups / defaults / narrowed 处理的词不重复收 */
 export interface Ambiguity {
   ambiguous: boolean;
   groups: AmbiguityGroup[];
   defaults: { term: string; entryId: string }[];
   narrowed?: { term: string; entryId: string }[];
+  named?: { term: string; candidates: string[] }[];
 }
 
 const DIMENSION_LABEL: Record<Dimension, string> = {
@@ -43,6 +46,10 @@ const DIMENSION_QUESTION: Record<Dimension, string> = {
   filter: '{term}的过滤条件是{values}？',
   claims: '{term}的口径声明是{values}？',
 };
+
+/** 原话点名单候选指标的追问模板（#1579，ADR-0047 修订）：{term} 是原话里的指标词，{names} 是候选名（去 metric: 前缀）用「、」连接。
+ *  工具返回文字，按 ADR-0060 保持原文，不走 msg() 翻译 */
+export const NAMED_METRIC_QUESTION = '按{term}（{names}）算，还是按原始字段另算？';
 
 /** 枚举取值的中文标签；没有的用原值 */
 const VALUE_LABELS: Record<string, string> = {
@@ -141,8 +148,12 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
   const out: AmbiguityGroup[] = [];
   const defaults: Ambiguity['defaults'] = [];
   const narrowed: Ambiguity['narrowed'] = [];
+  // 原话点名的指标词（#1579）：先照原样收「成员全是指标」的组（单候选的词在这里才有——上面的组判定从 members.length < 2 起就看不见它们），
+  // 循环结束再剔除最终进了 groups / defaults / narrowed 的词（那些已由 #1566 / 默认指向 / #1580 处理，不重复收）
+  const namedAll: NonNullable<Ambiguity['named']> = [];
   let ambiguous = false;
   for (const { term, members } of groups.values()) {
+    if (members.every(r => r.entry.kind === 'metric')) namedAll.push({ term, candidates: members.map(r => r.entry.id) });
     if (members.length < 2) continue;
     const facts = new Map(members.map(r => [r.entry.id, factsOf(r.entry, c)]));
     let left = members;
@@ -204,5 +215,10 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
       questions: diffs.map(d => DIMENSION_QUESTION[d.dimension].replace('{term}', term).replace('{values}', [...new Set(Object.values(d.values))].join('还是'))),
     });
   }
-  return narrowed.length ? { ambiguous, groups: out, defaults, narrowed } : { ambiguous, groups: out, defaults };
+  const handled = new Set([...out, ...defaults, ...narrowed].map(g => g.term.toLowerCase()));
+  // 局部名避开上面的 named() 函数：过滤后剩下的才是带给调用方的 named
+  const namedLeft = namedAll.filter(n => !handled.has(n.term.toLowerCase()));
+  return narrowed.length || namedLeft.length
+    ? { ambiguous, groups: out, defaults, ...(narrowed.length ? { narrowed } : {}), ...(namedLeft.length ? { named: namedLeft } : {}) }
+    : { ambiguous, groups: out, defaults };
 }

@@ -143,8 +143,8 @@ const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<
   if (!ctx.memberAmbiguity) {
     const search = await memberSearch(actor, ctx);
     if (!search) return undefined;
-    const { ambiguous, groups, defaults, narrowed } = search.fallback ? NO_AMBIGUITY : judgeAmbiguity(search.ranked, await catalogFor(actor), ctx.memberText);
-    ctx.memberAmbiguity = { ambiguous, groups, defaults, narrowed };
+    const { ambiguous, groups, defaults, narrowed, named } = search.fallback ? NO_AMBIGUITY : judgeAmbiguity(search.ranked, await catalogFor(actor), ctx.memberText);
+    ctx.memberAmbiguity = { ambiguous, groups, defaults, narrowed, named };
   }
   return ctx.memberAmbiguity;
 };
@@ -152,12 +152,13 @@ const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<
 /** 合并原话判出的歧义与检索判出的歧义（#1484）：原话为准——原话判定里出现过的词（groups 与 defaults 的 term，小写比较）用原话的结果
  * （原话判出歧义的词不认检索给的默认指向，反之亦然），检索判定里其余词的组与默认指向追加进来；ambiguous 只看合并后还有没有要追问的组。
  * narrowed（#1580）：原话点名排除后只剩一个候选的词也以原话为准——检索判出这个词的组与默认指向都不追加（模型调了 catalog_search 也不加回），
- * 合并结果不需要带 narrowed（它只描述原话判定的中间态） */
+ * 合并结果不需要带 narrowed（它只描述原话判定的中间态）。
+ * named（#1579）也只取原话一侧：它的词来自成员原话的点名，检索一侧的 named（检索词点到的指标词）不并入 */
 export function mergeAmbiguity(member: Ambiguity, searched: Ambiguity): Ambiguity {
   const memberTerms = new Set([...member.groups, ...member.defaults, ...(member.narrowed ?? [])].map(g => g.term.toLowerCase()));
   const groups = [...member.groups, ...searched.groups.filter(g => !memberTerms.has(g.term.toLowerCase()))];
   const defaults = [...member.defaults, ...searched.defaults.filter(d => !memberTerms.has(d.term.toLowerCase()))];
-  return { ambiguous: groups.length > 0, groups, defaults };
+  return { ambiguous: groups.length > 0, groups, defaults, ...(member.named?.length ? { named: member.named } : {}) };
 }
 
 const LANE_NAMES: Record<HitReason['lane'], string> = { id: '标识', alias: '别名', name: '名称', keyword: '关键词', vector: '语义', measure: '度量字段', expand: '依赖展开' };
@@ -487,6 +488,8 @@ export const TOOLS: AssistantTool[] = [
       // 原话判出的歧义没经过 catalog_search，choices 里还没有它的候选：判出必须追问时换成合并后的组（同一形状，前端才有可点的候选）；
       // 没判出追问歧义组时不覆盖（catalog_search 留下的未命中候选组等原值照旧）
       if (ctx && check.clarifyNeeded && ambiguity.groups.length) ctx.choices = ambiguity.groups.map(g => ({ term: g.term, candidates: g.candidates }));
+      // 原话点名单候选指标判追问（#1579）：没有歧义组时 choices 换成 named 的词与候选，前端才有可点的候选按钮
+      else if (ctx && check.clarifyNeeded && check.askedNamed?.length) ctx.choices = check.askedNamed.map(n => ({ term: n.term, candidates: n.candidates }));
       // 问过的组放行后不再作为追问候选返回（#1513）：成员已经回答过（文字或点选）、这轮计划按回答选一排余通过了校验，
       // 候选按钮不该再出现；只去掉放行的组，catalog_search 留下的其他候选（未命中组、别的还没回答的组）原值照旧
       if (ctx && check.released?.length && ctx.choices) {

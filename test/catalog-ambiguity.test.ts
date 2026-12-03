@@ -116,9 +116,11 @@ describe('歧义判定 judgeAmbiguity()', () => {
     expect(judgeAmbiguity(ranked(c, q), c, q).ambiguous).toBe(false);
   });
 
-  it('口径完全一致（只是重名）不歧义', () => {
+  it('口径完全一致（只是重名）不歧义；词照收进 named（#1579：没进组判定的指标词留给原始字段绕过规则用）', () => {
     const c = catalogOf([['rev_a', 'order_paid'], ['rev_b', 'order_paid']]);
-    expect(judgeAmbiguity(ranked(c, '营收'), c, '营收')).toEqual({ ambiguous: false, groups: [], defaults: [] });
+    expect(judgeAmbiguity(ranked(c, '营收'), c, '营收')).toEqual({
+      ambiguous: false, groups: [], defaults: [], named: [{ term: '营收', candidates: ['metric:rev_a', 'metric:rev_b'] }],
+    });
   });
 
   it(`得分拉开（≥ SCORE_GAP = ${SCORE_GAP}）且口径声明一致、不含未知时不追问；没拉开时追问`, () => {
@@ -162,6 +164,8 @@ describe('歧义判定 judgeAmbiguity()', () => {
     const zero = scored(c, { 'metric:rev_a': 0, 'metric:rev_b': 0 });
     expect(judgeAmbiguity(zero, c, '营收').ambiguous).toBe(true);
     const expandOnly = zero.map((r, i) => (i === 1 ? { ...r, reasons: [{ lane: 'expand' as const, matched: [] }] } : r));
-    expect(judgeAmbiguity(expandOnly, c, '营收')).toEqual({ ambiguous: false, groups: [], defaults: [] });
+    expect(judgeAmbiguity(expandOnly, c, '营收')).toEqual({
+      ambiguous: false, groups: [], defaults: [], named: [{ term: '营收', candidates: ['metric:rev_a'] }],
+    });
   });
 });
