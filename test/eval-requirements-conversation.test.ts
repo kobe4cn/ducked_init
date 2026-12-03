@@ -79,8 +79,9 @@ describe('按整条对话评测的单题判定（#1439）', () => {
   it('模型先检索再校验计划：GMV 选 gross_revenue_30d 记过（retried 为 false）；「营收」先追问记过（多余追问被退回一次，retried 为 true）', async () => {
     platformDefault();
     const gmvEntry = await metricEntry('metric:gross_revenue_30d');
-    // 搜「GMV」只命中 gross_revenue_30d（别名），不歧义
-    stubSearchThenPlan(reusePlan(gmvEntry), 'GMV');
+    // 搜「PV」按别名只命中 field:event.event_type，题面「近 30 天的 GMV」命不中它：开局平台候选按成员原话预填（ADR-0062），
+    // 检索词与题面重叠会没有新条目、searched 为 false，所以要挑题面命不中的词；计划引用的 gross_revenue_30d 经题面的 GMV 别名已在候选里，校验不受影响
+    stubSearchThenPlan(reusePlan(gmvEntry), 'PV');
     const good = await runConversationCase(GMV, tenant.analyst);
     expect(good).toMatchObject({ id: 'gmv-alias', validated: true, mode: 'reuse_result', status: 'valid', retried: false });
     expect(good.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
@@ -354,7 +355,7 @@ describe('退回记数（#1452 验收标准 3）', () => {
     platformDefault();
     const plan = reusePlan(await metricEntry('metric:gross_revenue_30d'));
     fakeLlm(setLlmFetch, n => {
-      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: 'GMV' } });
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: 'PV' } });
       if (n === 2) return text('GMV 在指标页能看到，近 30 天按下单时间含退款的营收');
       if (n === 3) return toolCalls({ name: 'validate_plan', args: { plan } });
       return text('按计划回答');

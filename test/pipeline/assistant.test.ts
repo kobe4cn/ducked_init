@@ -1025,7 +1025,8 @@ describe('AI 助手起草草稿', () => {
     const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
     platformDefault();
     const metricSteps = [
-      toolCalls({ name: 'catalog_search', args: { query: '会员' } }, TOOL_USAGE),
+      // 检索词用「消费者」：成员原话「统计会员数」命不中 entity:customer（name 是消费者），catalog_search 才有候选块之外的新条目（ADR-0062 开局按原话预填）
+      toolCalls({ name: 'catalog_search', args: { query: '消费者' } }, TOOL_USAGE),
       toolCalls({ name: 'validate_definition', args: { kind: 'metric', yaml: COUNT_MEMBERS } }, TOOL_USAGE),
       toolCalls({ name: 'save_definition_draft', args: { kind: 'metric', key: 'member_count', yaml: COUNT_MEMBERS } }, TOOL_USAGE),
     ];
