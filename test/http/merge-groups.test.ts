@@ -17,6 +17,15 @@ beforeAll(async () => { app = await startApp(); });
 afterAll(async () => { await app?.close(); await closeDb(); });
 beforeEach(async () => { await resetDb(); app.outbox.length = 0; });
 
+/** 页面上提交某个 intent 的表单：hidden input 的键值对（页面地址不带 ?entity= 时表单里要自带 entity，#1584） */
+const hiddenOf = (html: string, intent: string) => {
+  const form = [...html.matchAll(/<form[^>]*>[\s\S]*?<\/form>/g)].map(f => f[0]).find(f => f.includes(`name="intent" value="${intent}"`));
+  if (!form) throw new Error(`页面上没有 intent=${intent} 的表单`);
+  return Object.fromEntries([...form.matchAll(/<input[^>]*type="hidden"[^>]*>/g)].map(i => [
+    i[0].match(/ name="([^"]*)"/)![1], i[0].match(/ value="([^"]*)"/)?.[1] ?? '',
+  ]));
+};
+
 describe('合并组页', () => {
   it('数据工程师给 order 建合并组，不合格时页面给出原因；最后保存的人发布不了，另一位成员发布后再改是新的一版草稿，可以丢弃', async () => {
     const { acme, mappings, orderMappings } = await publishedIdentitySources({ orders: true });
@@ -66,6 +75,35 @@ describe('合并组页', () => {
     expect((await analystBrowser.post('/merge-groups', form)).status).toBe(403);
     await memberOf(acme, 'viewer@acme.com', 'viewer');
     expect((await (await loginAs(app, 'viewer@acme.com')).get('/merge-groups')).status).toBe(403);
+  });
+
+  it('页面地址不带 ?entity= 时，从页面上原样提交发布与丢弃表单也能成功（表单里带 entity）', async () => {
+    const { orderMappings } = await publishedIdentitySources({ orders: true });
+    const { crm, loyalty } = orderMappings!;
+    const author = await loginAs(app, 'de@acme.com');
+    const form = { intent: 'save', entity: 'order', candidate: [crm, loyalty], rank: ['2', '1'], rule: 'priority' };
+    expect((await author.post('/merge-groups', form)).status).toBe(302);
+
+    // 审核人打开不带 ?entity= 的页面（默认显示第一个实体），取页面上的发布表单原样提交
+    const reviewer = await loginAs(app, 'de2@acme.com');
+    const page = await (await reviewer.get('/merge-groups')).text();
+    const publish = hiddenOf(page, 'publish');
+    expect(publish.entity).toBe('order');
+    expect(publish.version).toBe('1');
+    const published = await reviewer.post('/merge-groups', publish);
+    expect(published.status).toBe(302);
+    expect(published.headers.get('location')).toBe('/merge-groups?entity=order');
+    expect(await (await reviewer.get('/merge-groups')).text()).toContain('已发布 v1（de2@acme.com，');
+
+    // 再造一版草稿，丢弃表单同样从页面上原样提交
+    expect((await author.post('/merge-groups', form)).status).toBe(302);
+    const draftPage = await (await reviewer.get('/merge-groups')).text();
+    const discard = hiddenOf(draftPage, 'discard');
+    expect(discard.entity).toBe('order');
+    expect((await reviewer.post('/merge-groups', discard)).status).toBe(302);
+    const back = await (await reviewer.get('/merge-groups')).text();
+    expect(back).not.toContain('data-draft');
+    expect(back).toContain('已发布 v1');
   });
 
   it('组员映射的合并记录行显示组内重叠的行数与各字段不一致的行数（带样本主键）', async () => {

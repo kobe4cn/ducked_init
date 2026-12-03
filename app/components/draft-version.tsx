@@ -22,15 +22,18 @@ export function VersionStatus({ v, sameAs }: { v: Pick<DraftVersion, 'status'>; 
     );
 }
 
-/** 草稿的发布（intent=publish，带 version）与丢弃（intent=discard）；discardHint 是丢弃后回到哪里（中文，随 #932 翻译），丢弃前请成员确认 */
-export function DraftActions({ v, canDiscard, discardHint, submitting, className }: {
+/** 草稿的发布（intent=publish，带 version）与丢弃（intent=discard）；discardHint 是丢弃后回到哪里（中文，随 #932 翻译），丢弃前请成员确认。
+ *  hidden 是随表单提交的隐藏字段：action 按路径参数取不到对象时（合并组页地址不带 ?entity=）实体只能靠它传过去，#1584 */
+export function DraftActions({ v, canDiscard, discardHint, submitting, className, hidden }: {
   v: DraftVersion;
   canDiscard: boolean;
   discardHint: string;
   submitting: boolean;
   className?: string;
+  hidden?: Record<string, string>;
 }) {
   const t = useT();
+  const extras = hidden && Object.entries(hidden).map(([name, value]) => <input key={name} type="hidden" name={name} value={value} />);
   return (
     <div className={cn('flex items-center gap-2', className)}>
       {v.publishBlocker ? (
@@ -39,6 +42,7 @@ export function DraftActions({ v, canDiscard, discardHint, submitting, className
         <Form method="post">
           <input type="hidden" name="intent" value="publish" />
           <input type="hidden" name="version" value={v.version} />
+          {extras}
           <Button type="submit" disabled={submitting}><Upload />{t('发布 v{n}', { n: v.version })}</Button>
         </Form>
       )}
@@ -50,6 +54,7 @@ export function DraftActions({ v, canDiscard, discardHint, submitting, className
           }}
         >
           <input type="hidden" name="intent" value="discard" />
+          {extras}
           <Button type="submit" variant="destructive" disabled={submitting}><Trash2 />{t('丢弃草稿')}</Button>
         </Form>
       )}
