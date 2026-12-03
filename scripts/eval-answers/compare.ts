@@ -47,7 +47,7 @@ export function compareResult(
   }
 
   // 3. 按维度值拼行键对齐两边的行
-  const expectedByKey = new Map(expected.rows.map(r => [expected.dims.map((d, k) => dimValue(r[d.col], d.kind)).join('\u0000'), r]));
+  const expectedByKey = new Map(expected.rows.map(r => [expected.dims.map(d => dimValue(r[d.col], d.kind)).join('\u0000'), r]));
   const actualByKey = new Map(actual.rows.map(row => [dimCol.map((ci, k) => dimValue(row[ci], expected.dims[k]!.kind)).join('\u0000'), row]));
 
   // 4. 每个度量在剩下的列里找一列：所有对齐行都在容差内。没有列能对上时不通过——

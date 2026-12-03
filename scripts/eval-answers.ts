@@ -190,11 +190,11 @@ async function main(): Promise<void> {
     writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
     console.log(`\n结果已写入 ${file}（用时 ${((Date.now() - started) / 60000).toFixed(1)} 分）`);
   } finally {
-    // 不关 DuckDB 与连接池进程不会退出（写法照 scripts/fmcg-seed/verify.ts 末尾）
+    // 不关 DuckDB 进程不会退出（写法照 scripts/fmcg-seed/verify.ts 末尾）；连接池在文件末尾关
     con?.closeSync();
     instance?.closeSync();
-    await closeDb();
   }
 }
 
-await main();
+// 缺租户的提前退出与未知题 id 也要关连接池（tenantIdBySlug 已经建了池），否则进程要等空闲连接超时才退出
+await main().finally(closeDb);
