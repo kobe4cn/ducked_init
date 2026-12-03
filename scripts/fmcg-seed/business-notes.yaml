@@ -1,6 +1,13 @@
 # 实体的业务说明（#1569，ADR-0041）：setup.ts 的 knowledge 步逐条写入，目标上已是这个内容时跳过（重跑幂等）。
 # 说明是「订单状态怎么过滤」的口径：结果评测（#1562）里 draft_query 没按状态过滤是 8/24 对不上的原因。
 # #1574 加了时间口径：按月 / 按时间段统计默认按下单时间 created_at 归属（结果评测里按 paid_at 分月对不上真值）。
+# #1582 加了「活跃会员」口径：近 N 天（默认 30 天）有已支付订单，与登录活跃（event_type login）区分；挂在 customer、membership、event 上（正文相同，YAML 锚点复用）。
 # test_store 只在真值库有，标准层没有这个字段，不能写进说明；测试奶站 ST999 在入湖映射里已经排除。
 - target: entity:order
   note: 已支付（已付款）订单 = status 为 paid（已支付）、shipped（已发货）、completed（已完成）；refunded（已退款）、cancelled（已取消）、created（已下单未付款）不算。统计销售额、订单数、客单价时默认只算已支付订单。测试门店（ST999）的订单在入湖时已经排除，不用再过滤。按月或按时间段统计订单的销售额、订单数、客单价时，默认按下单时间 created_at 归属；成员明确说按支付时间时才用 paid_at。
+- target: entity:customer
+  note: &active 活跃会员 = 近 N 天（默认 30 天；成员说了天数就按成员说的）有已支付订单的会员（消费者）：已支付见 order 实体的说明（status 为 paid、shipped、completed），按 order.customer_id 去重计数，时间按下单时间 order.created_at。「活跃用户（登录）」是另一个概念：按 event 里 event_type 为 login 的登录事件（occurred_at）统计，不要和活跃会员混用。会员状态 membership.status 为 active（有效）表示会员资格有效，也不是活跃会员。
+- target: entity:membership
+  note: *active
+- target: entity:event
+  note: *active
