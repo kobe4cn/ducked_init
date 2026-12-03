@@ -143,16 +143,18 @@ const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<
   if (!ctx.memberAmbiguity) {
     const search = await memberSearch(actor, ctx);
     if (!search) return undefined;
-    const { ambiguous, groups, defaults } = search.fallback ? NO_AMBIGUITY : judgeAmbiguity(search.ranked, await catalogFor(actor), ctx.memberText);
-    ctx.memberAmbiguity = { ambiguous, groups, defaults };
+    const { ambiguous, groups, defaults, narrowed } = search.fallback ? NO_AMBIGUITY : judgeAmbiguity(search.ranked, await catalogFor(actor), ctx.memberText);
+    ctx.memberAmbiguity = { ambiguous, groups, defaults, narrowed };
   }
   return ctx.memberAmbiguity;
 };
 
 /** 合并原话判出的歧义与检索判出的歧义（#1484）：原话为准——原话判定里出现过的词（groups 与 defaults 的 term，小写比较）用原话的结果
- * （原话判出歧义的词不认检索给的默认指向，反之亦然），检索判定里其余词的组与默认指向追加进来；ambiguous 只看合并后还有没有要追问的组 */
+ * （原话判出歧义的词不认检索给的默认指向，反之亦然），检索判定里其余词的组与默认指向追加进来；ambiguous 只看合并后还有没有要追问的组。
+ * narrowed（#1580）：原话点名排除后只剩一个候选的词也以原话为准——检索判出这个词的组与默认指向都不追加（模型调了 catalog_search 也不加回），
+ * 合并结果不需要带 narrowed（它只描述原话判定的中间态） */
 export function mergeAmbiguity(member: Ambiguity, searched: Ambiguity): Ambiguity {
-  const memberTerms = new Set([...member.groups, ...member.defaults].map(g => g.term.toLowerCase()));
+  const memberTerms = new Set([...member.groups, ...member.defaults, ...(member.narrowed ?? [])].map(g => g.term.toLowerCase()));
   const groups = [...member.groups, ...searched.groups.filter(g => !memberTerms.has(g.term.toLowerCase()))];
   const defaults = [...member.defaults, ...searched.defaults.filter(d => !memberTerms.has(d.term.toLowerCase()))];
   return { ambiguous: groups.length > 0, groups, defaults };

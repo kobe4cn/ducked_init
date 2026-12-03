@@ -1,7 +1,7 @@
 // app/.server/catalog/ambiguity.ts —— 歧义判定（ADR-0047：歧义由服务端发现，#384 方案 A）：在 rank() 的结果上，把名称或别名出现在查询里的
 // 同类候选（指标和指标、字段和字段）按这个词分组，逐维度对比口径（指标：度量、粒度、窗口、时间字段、过滤、口径声明；字段：粒度）。
-// 先做点名排除（「成员明确说的永远不被覆盖」）：查询里点到的粒度、时间字段、过滤取值只留取值被点名的候选；再判定：
-// 剩 1 个或各维度都相同（只是重名）不歧义，否则只有得分拉开且口径声明完全一致、不含未知时不追问；投影回退（得分全为 0）一律按差异追问。
+// 先做点名排除（「成员明确说的永远不被覆盖」）：查询里点到的粒度、时间字段、过滤取值只留取值被点名的候选，窗口只留原话里数字天数被点到的（#1580）；再判定：
+// 剩 1 个或各维度都相同（只是重名）不歧义，剩 1 个时记进 narrowed（词与留下的条目，合并检索判定时以原话为准），否则只有得分拉开且口径声明完全一致、不含未知时不追问；投影回退（得分全为 0）一律按差异追问。
 // 本来要追问的组先看「词的默认指向」（ADR-0056）：候选里恰好一个是这个词的有效默认（knowledge.termDefaults，不分大小写）就不追问、记进 defaults，点名 > 默认 > 追问。
 // 查询里的词按最长匹配认：被更长的词覆盖的出现不算（「订单明细」里的「订单」、「触达渠道」里的「渠道」）。纯函数，只用传进来的目录，不读库
 import { CLAIM_TYPE_ORDER, claimTypeLabel, claimValueLabel, type ClaimType } from '../../lib/semantic-claims';
@@ -21,11 +21,13 @@ export interface AmbiguityGroup {
   /** 每个不同的维度一句追问 */
   questions: string[];
 }
-/** groups 只列判为歧义的组；defaults 是按「词的默认指向」处理掉、没有追问的组（词与默认条目） */
+/** groups 只列判为歧义的组；defaults 是按「词的默认指向」处理掉、没有追问的组（词与默认条目）；
+ * narrowed 是原话点名排除后只剩一个候选的组（词与留下的条目，#1580）：合并检索判定时这个词以原话为准，不再被检索加回组 */
 export interface Ambiguity {
   ambiguous: boolean;
   groups: AmbiguityGroup[];
   defaults: { term: string; entryId: string }[];
+  narrowed?: { term: string; entryId: string }[];
 }
 
 const DIMENSION_LABEL: Record<Dimension, string> = {
@@ -138,6 +140,7 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
 
   const out: AmbiguityGroup[] = [];
   const defaults: Ambiguity['defaults'] = [];
+  const narrowed: Ambiguity['narrowed'] = [];
   let ambiguous = false;
   for (const { term, members } of groups.values()) {
     if (members.length < 2) continue;
@@ -153,7 +156,18 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
     keep(f => [f.grain], (f, hit) => hit.has(f.grain));
     keep(f => (f.timeField ? [f.timeField] : []), (f, hit) => f.timeField !== undefined && hit.has(f.timeField));
     keep(f => f.filterLabels, (f, hit) => [...hit].every(l => f.filterLabels.includes(l)));
-    if (left.length < 2) continue;
+    // 点名排除（窗口天数，#1580）：原话里的阿拉伯数字加「天」——正则提整数，「130 天」不误中 30、无空格的「近30天」也算；
+    // 只留窗口天数被点名的指标（没有窗口的不是），字段组不适用；没有候选命中时不起作用（语义照 keep）
+    const days = new Set([...q.matchAll(/(\d+)\s*天/g)].map(m => Number(m[1])));
+    if (days.size) {
+      const kept = left.filter(r => r.entry.kind === 'metric' && r.entry.window !== undefined && days.has(r.entry.window.days));
+      if (kept.length) left = kept;
+    }
+    if (left.length < 2) {
+      // 组原本 ≥2 个候选、点名排除后只剩一个：这个词在原话里已唯一指向这个条目，记进 narrowed（#1580）
+      if (left.length === 1) narrowed.push({ term, entryId: left[0]!.entry.id });
+      continue;
+    }
 
     const factsLeft = left.map(r => [r.entry.id, facts.get(r.entry.id)!] as const);
     // 口径声明只比指标；取值文字只列各候选实际不同的那几种
@@ -190,5 +204,5 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
       questions: diffs.map(d => DIMENSION_QUESTION[d.dimension].replace('{term}', term).replace('{values}', [...new Set(Object.values(d.values))].join('还是'))),
     });
   }
-  return { ambiguous, groups: out, defaults };
+  return narrowed.length ? { ambiguous, groups: out, defaults, narrowed } : { ambiguous, groups: out, defaults };
 }

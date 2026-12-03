@@ -4,7 +4,8 @@
 // search / expand 的输出给每个条目带按角色裁剪的目录上算出的语义哈希；
 // 分层总览（#854）：catalog_overview 只给第一层分组（查看者没有 group:sources 汇总行），catalog_expand 认 group: 分组标识，组内条目记进本轮检索；
 // validate_plan 发给模型的参数 Schema 是剥掉条件关键字的 PLAN_SCHEMA、说明附最小示例，结构错误仍以逐条问题返回而不是 400（#1178）；
-// validate_plan 判歧义以成员原话为准（#1484）：有 memberText 时按原话检索一次目录做 judgeAmbiguity，与最后一次 catalog_search 的判定合并（mergeAmbiguity）
+// validate_plan 判歧义以成员原话为准（#1484）：有 memberText 时按原话检索一次目录做 judgeAmbiguity，与最后一次 catalog_search 的判定合并（mergeAmbiguity；
+// 原话点名到唯一候选的词 narrowed #1580，检索判出的组与默认指向都不合并回来）
 import { Ajv } from 'ajv';
 import { createHash } from 'node:crypto';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -405,6 +406,24 @@ describe('AI 助手的工具注册表', () => {
     // 两边都没有组时不歧义
     const none: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
     expect(mergeAmbiguity(none, none)).toEqual({ ambiguous: false, groups: [], defaults: [] });
+    // 原话点名到唯一候选的词（narrowed，#1580）：检索判出这个词的歧义组也不追加（模型调了 catalog_search 也不加回），
+    // 其余词的组照常追加；合并结果不带 narrowed
+    const memberNarrowed = mergeAmbiguity(
+      { ambiguous: false, groups: [], defaults: [], narrowed: [{ term: '营收', entryId: 'metric:a' }] },
+      {
+        ambiguous: true,
+        groups: [
+          { term: '营收', candidates: ['metric:a', 'metric:b'], diffs: [], questions: ['营收按哪个时间算？'] },
+          { term: '人数', candidates: ['metric:c', 'metric:d'], diffs: [], questions: [] },
+        ],
+        defaults: [{ term: '营收', entryId: 'metric:b' }],
+      },
+    );
+    expect(memberNarrowed).toEqual({
+      ambiguous: true,
+      groups: [{ term: '人数', candidates: ['metric:c', 'metric:d'], diffs: [], questions: [] }],
+      defaults: [],
+    });
   });
 
   it('catalog_expand 展开分组：组内条目每行带语义哈希并记进本轮检索，计划只经分组引用它们也通过', async () => {

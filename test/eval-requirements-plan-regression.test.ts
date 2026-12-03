@@ -16,6 +16,7 @@ import { closeDb } from '../app/.server/db/client';
 import type { Claim } from '../app/.server/knowledge/catalog';
 import { GOLDEN_ALL } from '../scripts/eval-requirements/golden';
 import { CONVERSATION_CASES } from '../scripts/eval-requirements/conversation-cases';
+import { REAL_CASES } from '../scripts/eval-requirements/real-cases';
 import { setupEvalTenant, type EvalTenant } from '../scripts/eval-requirements/conversation';
 import { resetDb } from './http/harness';
 
@@ -33,6 +34,13 @@ beforeAll(async () => {
 const questionOf = (id: string): string => {
   const c = CONVERSATION_CASES.find(x => x.id === id);
   if (!c) throw new Error(`对话评测题集里没有 ${id}，eval-requirements-plan-regression 的表要跟着改`);
+  return c.question;
+};
+
+/** 只在真实题集（REAL_CASES）里的题面：删题时同样直接抛错，表要跟着改 */
+const realQuestion = (id: string): string => {
+  const c = REAL_CASES.find(x => x.id === id);
+  if (!c) throw new Error(`真实题集里没有 ${id}，eval-requirements-plan-regression 的表要跟着改`);
   return c.question;
 };
 
@@ -234,6 +242,29 @@ const ROWS: Row[] = [
     status: 'needs_clarification',
     clarifyNeeded: true,
     ambiguityTerms: ['营收'],
+  },
+  // #1580：oc-paid-revenue-30d（over_clarify）——成员已把时间口径（支付时间）和窗口（近 30 天）说清，「营收」组经点名排除
+  // （支付时间留下 revenue_paid_30d 与 gmv_365d、30 天再排除掉 gmv_365d）只剩选中的条目，不再追问（不填 request 口径，与评测里模型的计划一致）
+  { id: 'oc-paid-revenue-30d', question: realQuestion('oc-paid-revenue-30d'), plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_paid_30d')), status: 'valid', clarifyNeeded: false },
+  // #1580 不回退：revenue-yoy 的「营收」组在 30 天窗口排除后还剩 3 个 30 天指标（下单 / 支付 / 含退款口径不同），选了组内的也照旧追问
+  { id: 'revenue-yoy-paid-30d', question: questionOf('revenue-yoy'), plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_paid_30d')), status: 'needs_clarification', clarifyNeeded: true, ambiguityTerms: ['营收'] },
+  // #1580 不回退：ac-sales-top50-180d 用 order 原始字段拼「销售额」（照 revenue-yoy-raw-fields），「近半年」不是数字天数、窗口排除不生效，
+  // 「销售额」组口径未定照旧判追问
+  {
+    id: 'ac-sales-top50-180d',
+    question: realQuestion('ac-sales-top50-180d'),
+    plan: c => ({
+      schemaVersion: 1,
+      mode: 'draft_query',
+      selected: ['field:order.amount', 'field:order.created_at', 'field:order.status'].map(id => selectedRef(anyEntryOf(c, id))),
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['field:order.amount', 'field:order.created_at', 'field:order.status'] }],
+      assumptions: [],
+      questions: [],
+    }),
+    status: 'needs_clarification',
+    clarifyNeeded: true,
+    ambiguityTerms: ['销售额'],
   },
   // spend-tier：按消费金额分 3 档的需求复用只有 high / normal 两档的标签，缺 mid、low 不吻合要判 invalid（#1471 起复用比档位）
   {
