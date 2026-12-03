@@ -43,7 +43,7 @@ node --env-file=.env --import tsx scripts/fmcg-seed/verify.ts fmcglab-smoke   # 
 
 ### 给 fmcglab 导入实体业务说明
 
-「已支付（已付款）订单」的口径（status 为 paid、shipped、completed 才算，见 `business-notes.yaml`）挂在 `order` 实体的业务说明上，助手起草查询时随平台候选块看到。跑结果评测（`docs/test-plans/requirements-eval-baseline.md` 的「结果评测（#1557）」）之前先给 fmcglab 写入：
+「已支付（已付款）订单」的口径（status 为 paid、shipped、completed 才算，见 `business-notes.yaml`）挂在 `order` 实体的业务说明上，助手起草查询时随平台候选块看到；按月或按时间段统计订单默认按下单时间 `created_at` 归属（成员明确说按支付时间才用 `paid_at`）。跑结果评测（`docs/test-plans/requirements-eval-baseline.md` 的「结果评测（#1557）」）之前先给 fmcglab 写入：
 
 ```bash
 node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab --step knowledge

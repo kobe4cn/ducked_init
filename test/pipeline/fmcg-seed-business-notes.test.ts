@@ -13,7 +13,7 @@ afterAll(async () => { await closeDb(); });
 beforeEach(async () => { await resetDb(); });
 
 describe('applyBusinessNotes', () => {
-  it('把实体业务说明写进租户：knowledgePanel 的 note.current 带已支付口径（paid、shipped、completed、已付款）', async () => {
+  it('把实体业务说明写进租户：knowledgePanel 的 note.current 带已支付口径（paid、shipped、completed、已付款）和时间口径（下单时间 created_at）', async () => {
     const acme = await newTenant('acme');
     const an = await memberOf(acme, 'an@acme.com', 'analyst');
     expect(await applyBusinessNotes(an)).toBe(1);
@@ -22,6 +22,10 @@ describe('applyBusinessNotes', () => {
     expect(note.current).toContain('shipped');
     expect(note.current).toContain('completed');
     expect(note.current).toContain('已付款');
+    // #1574 时间口径：按月 / 按时间段统计默认按下单时间归属，明说按支付时间才用 paid_at
+    expect(note.current).toContain('created_at');
+    expect(note.current).toContain('paid_at');
+    expect(note.current).toContain('下单时间');
     // 标准层的 order 没有 test_store 字段，说明里不能提它（照写会让模型拼出 WHERE NOT test_store）
     expect(note.current).not.toContain('test_store');
     // 写的是实体说明（target_id 非空，entity / field 留空）
