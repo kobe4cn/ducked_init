@@ -11,7 +11,7 @@
     "app/.server/auth.ts": 5,
     "app/.server/background.ts": 1,
     "app/.server/business-notes.ts": 8,
-    "app/.server/catalog/ambiguity.ts": 14,
+    "app/.server/catalog/ambiguity.ts": 15,
     "app/.server/catalog/capabilities.ts": 106,
     "app/.server/catalog/embeddings.ts": 4,
     "app/.server/catalog/expand.ts": 4,

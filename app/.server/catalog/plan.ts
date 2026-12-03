@@ -28,7 +28,7 @@ import { sha256 } from '../auth';
 import { stableJson } from '../knowledge/basis';
 import { describeSchemaError } from '../pipeline/mapping-spec';
 import { CONSUMER_ENTITY, FILTER_SCHEMA, type MetricSpec } from '../pipeline/dsl/metric-spec';
-import { claimsOf, type Ambiguity, type AmbiguityGroup } from './ambiguity';
+import { claimsOf, NAMED_METRIC_QUESTION, type Ambiguity, type AmbiguityGroup } from './ambiguity';
 import { expand, type Catalog, type CatalogEntry, type MetricEntry, type TagEntry } from './index';
 import { stripEntryStats } from './versions';
 
@@ -113,6 +113,8 @@ export interface PlanCheck {
   clarifyNeeded: boolean;
   /** 问过的组放行（#1513）：被放行的组的候选 id（成员回答过、这轮计划选一排余的组）；助手循环用它把放行的组从追问候选里去掉 */
   released?: string[];
+  /** 判追问的原话点名单候选指标（#1579）：词与候选——没有歧义组时助手循环用它给前端候选按钮 */
+  askedNamed?: { term: string; candidates: string[] }[];
 }
 
 /** 语义哈希：去掉统计后的条目（stripEntryStats）稳定 JSON 的 sha256 */
@@ -451,6 +453,10 @@ export function validatePlan(input: unknown, ctx: {
   // 没排除干净的照旧追问。问过与否由 ctx.answered（上一份计划问过的组的候选 id）与组候选的交集判定，不限 mode 与种类。
   // 原始字段绕过指标组（#1566，ADR-0047 修订）：模型不选指标候选、用原始字段自己拼也能绕开上面的「选中条目所在的组」，
   // 指标组的词出现在原话里、没选组内任何候选、也没问过时照样判追问（问题仍用检索给的候选对比）；字段组与标签组不变
+  // 原话点名单候选指标（#1579，ADR-0047 修订）：GMV 这类词只挂一条指标时组判不成（单成员组被丢掉），#1566 没有组可查——
+  // 原话点了指标词（named，单候选也算）、并同时点到口径声明类型（namedInText，如「不扣退款」）、计划只用原始字段（没选任何指标，
+  // 选了指标时口径疑问交给规则 b，避免两条规则同时追问）、没选这个词的任何候选、也没问过（answered 为空）时也判追问，
+  // 问题用 NAMED_METRIC_QUESTION 生成
   const picked = new Set(plan.selected.map(s => s.id));
   const excludedIds = new Set(plan.excluded?.map(x => x.id) ?? []);
   /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined */
@@ -481,8 +487,20 @@ export function validatePlan(input: unknown, ctx: {
   const askedGroups = (ctx.ambiguity?.groups ?? []).filter(g =>
     (g.candidates.some(id => picked.has(id)) && waivedFieldPick(g) === undefined && answeredPick(g) === undefined)
     || bypassedMetricGroup(g));
+  /** 原话点名单候选指标（#1579）：条件全成立才算——有原话（namedInText 非 undefined 即 memberText 非 undefined）且原话点到
+   *  口径声明类型、计划没选任何指标（只用原始字段）、这个词的候选一个都没选也没排除、本轮没问过（answered 为空——上一轮带
+   *  问题的计划被成员回答过就不再问，否则成员答「按原始字段」后下一轮计划仍只有字段，会无限追问） */
+  const bypassedNamedMetric = (n: { term: string; candidates: string[] }): boolean =>
+    namedInText !== undefined && namedInText.size > 0
+    && !plan.selected.some(s => expand(ctx.catalog, s.id)?.kind === 'metric')
+    && !n.candidates.some(id => picked.has(id) || excludedIds.has(id))
+    && !ctx.answered?.length;
+  const askedNamed = (ctx.ambiguity?.named ?? []).filter(bypassedNamedMetric);
+  // 问题文本（#1579）：候选 id 去掉 metric: 前缀用「、」连接，例：按GMV（gross_revenue_30d）算，还是按原始字段另算？
+  const namedQuestions = askedNamed.map(n =>
+    NAMED_METRIC_QUESTION.replace('{term}', n.term).replace('{names}', n.candidates.map(id => id.replace(/^metric:/, '')).join('、')));
   // mode 是 unsupported 的计划在说明做不到，不再把选中条目落在歧义组里当成要追问（#1475）；clarify 模式照旧
-  if (askedGroups.length && plan.mode !== 'unsupported') {
+  if ((askedGroups.length || askedNamed.length) && plan.mode !== 'unsupported') {
     clarifyNeeded = true;
     raise('needs_clarification');
   }
@@ -595,7 +613,9 @@ export function validatePlan(input: unknown, ctx: {
   const answeredQuestions = new Set((ctx.ambiguity?.groups ?? []).flatMap(g => (answeredPick(g) === undefined ? [] : g.questions)));
   const planOut = ctx.ambiguity === undefined ? plan : {
     ...plan,
-    questions: status === 'needs_clarification' && askedGroups.length ? askedGroups.flatMap(g => g.questions) : plan.questions.filter(q => !answeredQuestions.has(q)),
+    questions: status === 'needs_clarification' && (askedGroups.length || askedNamed.length)
+      ? [...askedGroups.flatMap(g => g.questions), ...namedQuestions]
+      : plan.questions.filter(q => !answeredQuestions.has(q)),
     assumptions: [...plan.assumptions.map(a => a.confirmed ? { ...a, confirmed: false } : a), ...assumptions],
     ...(supplemented.length ? { excluded: [...(plan.excluded ?? []), ...supplemented] } : {}),
   };
@@ -603,5 +623,5 @@ export function validatePlan(input: unknown, ctx: {
   // needs_clarification。计划卡读时的重算（plan-card.ts）不传 ambiguity，规则 (a) 看不到歧义组，靠这一条兜住存下来的
   // 问题；clarifyNeeded 不动（它是「代码判定必须追问」的信号，模型自写的问题不算，#1441 的兜底票靠它区分）
   if (status === 'valid' && planOut.questions.length > 0) raise('needs_clarification');
-  return { status, plan: planOut, issues, clarifyNeeded, ...(released.length ? { released } : {}) };
+  return { status, plan: planOut, issues, clarifyNeeded, ...(released.length ? { released } : {}), ...(askedNamed.length ? { askedNamed } : {}) };
 }

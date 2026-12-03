@@ -1019,27 +1019,30 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
     });
   });
 
+  /** 字段的引用不带 version（字段没有版本，照上面 #1499 的 ref 写法）；#1566 与 #1579 的 describe 共用 */
+  const fieldRef = (id: string) => ({ id, semanticHash: semanticHash(entryOf(RETRIEVAL_CATALOG, id)) });
+  /** 只用 order.* 原始字段自己拼的计划（eval 里漏追问那几次的形状），不选任何指标；#1566 与 #1579 共用 */
+  const rawFieldPlan = (selected: string[]): AnalysisPlan => ({
+    schemaVersion: 1,
+    mode: 'draft_query',
+    selected: selected.map(fieldRef),
+    request: { dimensions: [] },
+    steps: [{ id: 's1', action: 'answer' as const, inputs: selected }],
+    assumptions: [],
+    questions: [],
+  });
+  const FIELDS = ['field:order.amount', 'field:order.created_at', 'field:order.status'];
+  /** 带成员原话跑 validatePlan（#1566 与 #1579 共用）：retrieved 只放计划选中的条目，answered 模拟上一轮问过 */
+  const runRaw = (plan: AnalysisPlan, ambiguity: Ambiguity, memberText: string, answered?: string[]) => validatePlan(plan, {
+    catalog: RETRIEVAL_CATALOG,
+    retrieved: new Set(plan.selected.map(s => s.id)),
+    ambiguity,
+    memberText,
+    ...(answered && { answered }),
+  });
+
   describe('#1566 原始字段拼指标不绕过追问：指标组的词出现在原话里、计划没选组内候选也判追问', () => {
-    /** 字段的引用不带 version（字段没有版本，照上面 #1499 的 ref 写法） */
-    const fieldRef = (id: string) => ({ id, semanticHash: semanticHash(entryOf(RETRIEVAL_CATALOG, id)) });
-    /** 只用 order.* 原始字段自己拼的计划（eval 里漏追问那几次的形状），不选任何指标 */
-    const rawFieldPlan = (selected: string[]): AnalysisPlan => ({
-      schemaVersion: 1,
-      mode: 'draft_query',
-      selected: selected.map(fieldRef),
-      request: { dimensions: [] },
-      steps: [{ id: 's1', action: 'answer' as const, inputs: selected }],
-      assumptions: [],
-      questions: [],
-    });
-    const FIELDS = ['field:order.amount', 'field:order.created_at', 'field:order.status'];
-    const run = (plan: AnalysisPlan, ambiguity: Ambiguity, memberText: string, answered?: string[]) => validatePlan(plan, {
-      catalog: RETRIEVAL_CATALOG,
-      retrieved: new Set(plan.selected.map(s => s.id)),
-      ambiguity,
-      memberText,
-      ...(answered && { answered }),
-    });
+    const run = runRaw;
 
     it('① 原话「看下近 30 天营收同比」、计划只用原始字段（没选组内任何候选）时判追问，问题用检索给的候选对比；问过的组不因本规则再追问', () => {
       const group = revenueGroup();
@@ -1073,6 +1076,67 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
         '按渠道看下近 30 天的下单金额',
       );
       expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+    });
+  });
+
+  describe('#1579 原话点名单候选指标：GMV 只挂一条指标、组判不成，计划只用原始字段时也追问', () => {
+    /** 手拼 judgeAmbiguity 对 pl7 原话的产物：「GMV」只挂 gross_revenue_30d 一条指标，单成员组进不了 groups、落在 named */
+    const namedAmbiguity: Ambiguity = {
+      ambiguous: false,
+      groups: [],
+      defaults: [],
+      named: [{ term: 'GMV', candidates: ['metric:gross_revenue_30d'] }],
+    };
+    /** 选一个指标的计划（reuse_result）：指标引用要带 version */
+    const metricRef = (id: string) => {
+      const e = entryOf(RETRIEVAL_CATALOG, id) as MetricEntry;
+      return { id, version: e.version, semanticHash: semanticHash(e) };
+    };
+    const metricPlan = (id: string): AnalysisPlan => ({
+      schemaVersion: 1,
+      mode: 'reuse_result',
+      selected: [metricRef(id)],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: [id] }],
+      assumptions: [],
+      questions: [],
+    });
+
+    it('① 原话「近一年不扣退款的 GMV 前 10 名」点了口径声明、计划只用原始字段时判追问，问题由模板生成、askedNamed 带出词与候选', () => {
+      const r = runRaw(rawFieldPlan(FIELDS), namedAmbiguity, '近一年不扣退款的 GMV 前 10 名');
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.questions).toEqual(['按GMV（gross_revenue_30d）算，还是按原始字段另算？']);
+      expect(r.askedNamed).toEqual([{ term: 'GMV', candidates: ['metric:gross_revenue_30d'] }]);
+    });
+
+    it('② 原话没点口径声明类型（「近一年 GMV 前 10」）时不追问', () => {
+      const r = runRaw(rawFieldPlan(FIELDS), namedAmbiguity, '近一年 GMV 前 10');
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      expect(r.askedNamed).toBeUndefined();
+    });
+
+    it('③ 上一轮问过（answered 非空）、成员答「按原始字段」后计划仍只有字段时不追问，否则会无限追问', () => {
+      const r = runRaw(rawFieldPlan(FIELDS), namedAmbiguity, '近一年不扣退款的 GMV 前 10 名', ['metric:gross_revenue_30d']);
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+    });
+
+    it('④ 计划选了指标（哪怕不是这个词的候选）时本规则不触发：口径疑问交给规则 b，两条规则不同时追问', () => {
+      const r = runRaw(metricPlan('metric:aov_365d'), namedAmbiguity, '近一年不扣退款的 GMV 前 10 名');
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+    });
+
+    it('⑤ mode unsupported 的计划在说明做不到，不因本规则追问', () => {
+      const unsupported: AnalysisPlan = {
+        schemaVersion: 1, mode: 'unsupported', selected: [], request: { dimensions: [] }, steps: [], assumptions: [], questions: [],
+        reason: '目录里没有不扣退款的 GMV 口径，给不了，要起草新定义',
+      };
+      const r = runRaw(unsupported, namedAmbiguity, '近一年不扣退款的 GMV 前 10 名');
+      expect(r.status).toBe('unsupported');
       expect(r.clarifyNeeded).toBe(false);
     });
   });

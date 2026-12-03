@@ -266,6 +266,25 @@ const ROWS: Row[] = [
     clarifyNeeded: true,
     ambiguityTerms: ['销售额'],
   },
+  // #1579：pl7 漏追问那三次的形状——「GMV」只挂 gross_revenue_30d 一条指标，组判不成（单成员组被丢掉）、bypassedMetricGroup
+  // 没有组可查；原话点了「不扣退款」、计划不选任何指标、只用原始字段起草（draft_definition）→ 单候选指标词也判追问
+  {
+    id: 'pl7-raw-fields',
+    question: questionOf('pl7-pending-claim'),
+    plan: c => ({
+      schemaVersion: 1,
+      mode: 'draft_definition',
+      selected: ['field:order.amount', 'field:order.paid_at'].map(id => selectedRef(anyEntryOf(c, id))),
+      request: { dimensions: [], windowDays: 365 },
+      steps: [],
+      assumptions: [],
+      questions: [],
+    }),
+    status: 'needs_clarification',
+    clarifyNeeded: true,
+  },
+  // #1579 不回退：oc-gmv-30d-with-refund 的原话虽也点了「退款」，但计划选了 GMV 的候选 gross_revenue_30d——口径说全了照旧直接复用
+  { id: 'oc-gmv-30d-with-refund', question: realQuestion('oc-gmv-30d-with-refund'), plan: c => planOf('reuse_result', entryOf(c, 'metric:gross_revenue_30d')), status: 'valid', clarifyNeeded: false },
   // spend-tier：按消费金额分 3 档的需求复用只有 high / normal 两档的标签，缺 mid、low 不吻合要判 invalid（#1471 起复用比档位）
   {
     id: 'spend-tier', question: goldenQuestion('spend-tier'),
