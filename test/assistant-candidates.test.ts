@@ -1,6 +1,7 @@
 // test/assistant-candidates.test.ts —— 助手系统提示里的平台候选块 candidateBlock()（ADR-0062）：纯函数，不连库。
 // 前 5 个条目展开写（id、名称、类型、version、语义哈希、口径声明摘要），其余每个一行；整块超过预算从尾部逐个删，
-// ids 与块里实际展示的条目一致；成员看不到的条目（restricted 目录裁掉 source / table）不进候选块
+// ids 与块里实际展示的条目一致；成员看不到的条目（restricted 目录裁掉 source / table）不进候选块；
+// 块里展示的条目所属实体带业务说明（entity_notes: 一节，#1569），预算把这一节算进去
 import { describe, expect, it } from 'vitest';
 import { candidateBlock } from '../app/.server/assistant/candidates';
 import { buildCatalog, estimateTokens, type CatalogInput } from '../app/.server/catalog';
@@ -89,5 +90,32 @@ describe('平台候选块 candidateBlock()', () => {
     expect(block.text).not.toMatch(/table:/);
     expect(block.ids.every(id => !/^(source|table):/.test(id))).toBe(true);
     expect(block.ids.some(id => id.startsWith('metric:'))).toBe(true);
+  });
+
+  it('块里展示的条目所属实体带业务说明：entity_notes: 一节写在条目列表后（同一实体只出现一次），没传 entityNote 或没有说明时块和现在一样', () => {
+    const c = catalogOf(3);
+    const ranked = rankedOf(c);
+    // 指标的 window 引用（order_item.order_id -> order.created_at）把 order 实体的字段带进候选
+    const orderField = ranked.map(r => r.entry).find(e => e.kind === 'field' && e.entity === 'entity:order');
+    expect(orderField).toBeDefined();
+    const note = '已支付订单 = status 为 paid、shipped、completed';
+    const block = candidateBlock(ranked, { entityNote: entity => (entity === 'entity:order' ? note : undefined) });
+    expect(block.text).toContain('entity_notes:');
+    expect(block.text).toContain(`- entity:order: ${note}`);
+    expect(block.text.split('- entity:order:')).toHaveLength(2);
+    // entity 条目也取自身：给 entity:order 挂说明时块里同样带一节（entity 条目与字段条目去重成一行）
+    const withEntity = candidateBlock(ranked, { entityNote: entity => (entity === 'entity:order' ? note : undefined) });
+    expect(withEntity.text.split('- entity:order:')).toHaveLength(2);
+
+    // 没传 entityNote、传了但查不到说明时，块与现在完全一样
+    const plain = candidateBlock(ranked);
+    expect(plain.text).toBe(candidateBlock(ranked, { entityNote: () => undefined }).text);
+    expect(plain.text).not.toContain('entity_notes:');
+
+    // 预算把说明这一节算进去：预算恰好装下不带说明的整块时，带说明的要从尾部再删条目（估算含 entity_notes: 一节）
+    const noted = candidateBlock(ranked, { budget: estimateTokens(plain.text), entityNote: entity => (entity === 'entity:order' ? note : undefined) });
+    expect(noted.ids.length).toBeLessThan(plain.ids.length);
+    expect(noted.text).toContain('entity_notes:');
+    expect(estimateTokens(noted.text)).toBeLessThanOrEqual(estimateTokens(plain.text));
   });
 });

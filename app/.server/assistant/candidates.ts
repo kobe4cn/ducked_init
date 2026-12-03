@@ -2,6 +2,8 @@
 // 检索到的前 20 个条目由这里的纯函数 candidateBlock 排成一块文本拼进系统提示：前 5 个展开（id、名称、类型、version、语义哈希、口径声明摘要），
 // 其余每个一行（id、名称、语义哈希），整块超过预算（默认 2000 token，按 estimateTokens 估算）就从尾部逐个删条目；
 // 块里实际展示的条目由助手循环记进 ToolCtx.retrieved / shown（被截掉的没给模型哈希，不算展示过，模型要引用得再检索）。
+// 块里展示的条目所属实体若挂了业务说明（#1569），条目列表后再拼一节 entity_notes:（每行一条，同一实体只出现一次），
+// 起草 SQL 的口径（如订单状态过滤）从这里进上下文，不由系统提示硬编码。
 // 块头与字段键用英文（照 loop.ts 的 prior_plan: 写法，ADR-0060 的 i18n 棘轮按含汉字的非注释行计，新文件从 0 起），
 // 口径声明的中文说法是运行时数据（claimPhrase 渲染目录里的声明），不算提示词文案
 import { estimateTokens, type CatalogEntry } from '../catalog';
@@ -39,16 +41,38 @@ function entryLines(r: Ranked, i: number): string[] {
   ];
 }
 
+/** 一个候选条目所属实体的目录标识（#1569）：entity 条目取自身，field 条目取 e.entity（entity:<名>），其余种类没有所属实体 */
+const entityOfEntry = (e: CatalogEntry): string | undefined => (e.kind === 'entity' ? e.id : e.kind === 'field' ? e.entity : undefined);
+
+/** 前 n 个候选条目所属实体的业务说明行（#1569）：同一实体只取一次，有说明的才给；一条都没有时不加这一节 */
+function entityNoteLines(top: Ranked[], n: number, entityNote: (entity: string) => string | undefined): string[] {
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const r of top.slice(0, n)) {
+    const entity = entityOfEntry(r.entry);
+    if (!entity || seen.has(entity)) continue;
+    seen.add(entity);
+    const note = entityNote(entity);
+    if (note) lines.push(`- ${entity}: ${note}`);
+  }
+  return lines.length ? ['entity_notes:', ...lines] : [];
+}
+
 /**
  * 平台候选块（ADR-0062）：取 ranked 的前 CANDIDATE_LIMIT 个排成一块文本，token 超预算从尾部逐个删（写法照 model-draft.ts 的截断循环）；
- * ranked 为空或预算连第一个条目都放不下时返回空文本（systemPrompt 不加块）。ids 是块里实际展示的条目 id（与 text 一致，截掉的不在里面），
- * 助手循环用它把展示过的条目记进 ToolCtx.retrieved / shown
+ * entityNote 给了时（#1569，助手循环从目录取实体说明传入），块里实际展示的条目所属实体的说明以 entity_notes: 一节拼在条目列表后，
+ * 估算 token 时把这一节算进去（每个 n 都按前 n 个条目重算）。ranked 为空或预算连第一个条目都放不下时返回空文本（systemPrompt 不加块）。
+ * ids 是块里实际展示的条目 id（与 text 一致，截掉的不在里面），助手循环用它把展示过的条目记进 ToolCtx.retrieved / shown
  */
-export function candidateBlock(ranked: Ranked[], opts: { budget?: number } = {}): { text: string; ids: string[] } {
+export function candidateBlock(ranked: Ranked[], opts: { budget?: number; entityNote?: (entity: string) => string | undefined } = {}): { text: string; ids: string[] } {
   const budget = opts.budget ?? CANDIDATE_BUDGET;
   const top = ranked.slice(0, CANDIDATE_LIMIT);
+  const notes = (n: number) => (opts.entityNote ? entityNoteLines(top, n, opts.entityNote) : []);
   let n = top.length;
-  while (n > 0 && estimateTokens(['candidates:', ...top.slice(0, n).flatMap((r, i) => entryLines(r, i))].join('\n')) > budget) n--;
+  while (n > 0 && estimateTokens(['candidates:', ...top.slice(0, n).flatMap((r, i) => entryLines(r, i)), ...notes(n)].join('\n')) > budget) n--;
   if (!n) return { text: '', ids: [] };
-  return { text: ['candidates:', ...top.slice(0, n).flatMap((r, i) => entryLines(r, i))].join('\n'), ids: top.slice(0, n).map(r => r.entry.id) };
+  return {
+    text: ['candidates:', ...top.slice(0, n).flatMap((r, i) => entryLines(r, i)), ...notes(n)].join('\n'),
+    ids: top.slice(0, n).map(r => r.entry.id),
+  };
 }

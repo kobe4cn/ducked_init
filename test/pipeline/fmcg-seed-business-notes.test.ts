@@ -1,0 +1,56 @@
+// scripts/fmcg-seed/business-notes.ts 的 applyBusinessNotes：setup.ts 的 knowledge 步把 business-notes.yaml 里的实体业务说明写进租户（#1569）。
+// 写入后业务知识页（knowledgePanel 的 note.current）能看到说明；再跑一次已是同一内容、一条不写，business_notes 行数不变（幂等）
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { eq } from 'drizzle-orm';
+import { closeDb, getDb } from '../../app/.server/db/client';
+import { businessNotes } from '../../app/.server/db/schema';
+import { knowledgePanel } from '../../app/.server/knowledge/panel';
+import { applyBusinessNotes } from '../../scripts/fmcg-seed/business-notes';
+import { resetDb } from '../http/harness';
+import { memberOf, newTenant } from './fixtures';
+
+afterAll(async () => { await closeDb(); });
+beforeEach(async () => { await resetDb(); });
+
+describe('applyBusinessNotes', () => {
+  it('把实体业务说明写进租户：knowledgePanel 的 note.current 带已支付口径（paid、shipped、completed、已付款）', async () => {
+    const acme = await newTenant('acme');
+    const an = await memberOf(acme, 'an@acme.com', 'analyst');
+    expect(await applyBusinessNotes(an)).toBe(1);
+    const { note } = await knowledgePanel(an, 'entity:order');
+    expect(note.current).toContain('paid');
+    expect(note.current).toContain('shipped');
+    expect(note.current).toContain('completed');
+    expect(note.current).toContain('已付款');
+    // 标准层的 order 没有 test_store 字段，说明里不能提它（照写会让模型拼出 WHERE NOT test_store）
+    expect(note.current).not.toContain('test_store');
+    // 写的是实体说明（target_id 非空，entity / field 留空）
+    const [row] = await getDb().select().from(businessNotes).where(eq(businessNotes.tenantId, acme));
+    expect(row!.targetId).toBe('entity:order');
+    expect(row!.entity).toBeNull();
+    expect(row!.field).toBeNull();
+  });
+
+  it('重跑幂等：已是同一内容的说明一条不写，business_notes 行数不变；内容不同的才再写一版', async () => {
+    const acme = await newTenant('acme');
+    const an = await memberOf(acme, 'an@acme.com', 'analyst');
+    await applyBusinessNotes(an);
+    const rows = () => getDb().select().from(businessNotes).where(eq(businessNotes.tenantId, acme));
+    expect(await rows()).toHaveLength(1);
+    expect(await applyBusinessNotes(an)).toBe(0);
+    expect(await rows()).toHaveLength(1);
+    // 改了 yaml 里的正文：再跑写一版新行，knowledgePanel 以最新一行为准
+    expect(await applyBusinessNotes(an, [{ target: 'entity:order', note: '已支付订单 = status IN (paid, shipped, completed)' }])).toBe(1);
+    expect(await rows()).toHaveLength(2);
+    expect((await knowledgePanel(an, 'entity:order')).note.current).toBe('已支付订单 = status IN (paid, shipped, completed)');
+  });
+
+  it('只写本租户：别的租户已写过同样说明时照写不误', async () => {
+    const acme = await newTenant('acme');
+    const globex = await newTenant('globex');
+    await applyBusinessNotes(await memberOf(acme, 'an@acme.com', 'analyst'));
+    const an = await memberOf(globex, 'an@globex.com', 'analyst');
+    expect(await applyBusinessNotes(an)).toBe(1);
+    expect((await knowledgePanel(an, 'entity:order')).note.current).toContain('paid');
+  });
+});
