@@ -1031,7 +1031,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
   });
 
   it('实体的业务说明跟着候选块进系统提示（#1569）：order 实体挂上已支付口径后，原话命中 order 的字段时提示里有 entity_notes: 一节与说明原文', async () => {
-    const { acme, author, analyst } = await memberCountPlan();
+    const { author, analyst } = await memberCountPlan();
     await saveBusinessNote(author, { targetId: 'entity:order', note: '已支付（已付款）订单 = status 为 paid、shipped、completed' });
     // 成员原话提到订单：开局平台检索把 order 的字段带进候选块，说明随块进系统提示
     const { received } = fakeLlm(setLlmFetch, n => (n === 1 ? toolCalls({ name: 'catalog_search', args: { query: 'order' } }, TOOL_USAGE) : text('好的', TEXT_USAGE)));
@@ -1040,7 +1040,6 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     expect(system).toContain('candidates:');
     expect(system).toContain('entity_notes:');
     expect(system).toContain('- entity:order: 已支付（已付款）订单 = status 为 paid、shipped、completed');
-    void acme;
   });
 
   it('ADR-0062 反例：引用候选以外也没检索过的 order_count，validate_plan 判 invalid（不在本次检索结果里），planIssues 带出；不退回', async () => {

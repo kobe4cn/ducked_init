@@ -353,8 +353,8 @@ export async function assistantTurn(
     const search = await memberSearch(actor, ctx);
     // 实体的业务说明跟着候选块进上下文（#1569）：块里展示的 entity / field 条目所属实体，说明以 entity_notes: 一节拼在条目列表后，
     // 起草 SQL 的口径（如订单状态过滤）从这里来，不硬编码进系统提示；说明按成员自己的目录查（restricted 也看得见实体说明）
-    const notes = new Map((await catalogFor(actor)).entries.flatMap(e => (e.kind === 'entity' && e.knowledge?.note ? [[e.id, e.knowledge.note] as const] : [])));
-    const candidates = search && candidateBlock(search.ranked, { entityNote: entity => notes.get(entity) });
+    const notes = search && new Map((await catalogFor(actor)).entries.flatMap(e => (e.kind === 'entity' && e.knowledge?.note ? [[e.id, e.knowledge.note] as const] : [])));
+    const candidates = search && notes && candidateBlock(search.ranked, { entityNote: entity => notes.get(entity) });
     if (search && candidates?.text) {
       const shownIds = new Set(candidates.ids);
       for (const r of search.ranked) {
