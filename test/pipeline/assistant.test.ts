@@ -1000,6 +1000,90 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     expect(unwrap(tool.content)).toBe('未填入：计划的 mode 是 clarify，只有 draft_query 的计划能填入工作台');
   });
 
+  /** 给 member_count 挂中文别名「会员数」：不挂时原话「统计会员数」命不中（它的中文口径是「消费者数」） */
+  async function addMemberCountAlias(acme: string) {
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:member_count', alias: '会员数', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+  }
+
+  /** 挂别名后条目内容变了（knowledge.aliases 参与语义哈希）：计划里的选中引用按当前目录重算 */
+  async function planWithCurrentHash(analyst: CurrentMember, plan: AnalysisPlan) {
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === plan.selected[0].id)!;
+    return { ...plan, selected: [{ ...plan.selected[0], semanticHash: semanticHash(entry) }] };
+  }
+
+  it('ADR-0062 正例：成员原话命中候选时模型不检索、直接 validate_plan 引用候选条目（version / semanticHash 照抄候选），校验通过；候选块进系统提示', async () => {
+    const { acme, analyst, plan: before } = await memberCountPlan();
+    await addMemberCountAlias(acme);
+    const plan = await planWithCurrentHash(analyst, before);
+    const { received } = fakeLlm(setLlmFetch, n => n === 1
+      ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE)
+      : text('计划可用', TEXT_USAGE));
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE);
+    // 平台候选算预填（loop.ts 的 preloaded），这轮没调检索工具就没有 searched；计划 valid、没有退回
+    expect(turn).toEqual({ reply: '计划可用', toolsUsed: ['validate_plan'], plan, planStatus: 'valid' });
+    // 系统提示带候选块：前 5 个展开，member_count 的行带候选给出的 version 与 semanticHash
+    const system = received[0].body.messages[0].content as string;
+    expect(system).toContain('candidates:');
+    expect(system).toContain(
+      `id: metric:member_count | name: member_count | kind: metric | version: ${plan.selected[0].version} | semanticHash: ${plan.selected[0].semanticHash}`);
+  });
+
+  it('ADR-0062 反例：引用候选以外也没检索过的 order_count，validate_plan 判 invalid（不在本次检索结果里），planIssues 带出；不退回', async () => {
+    const { author, reviewer, analyst, plan } = await memberCountPlan();
+    // order 是标准实体，不需要映射；不挂别名（中文口径「订单数」，原话「统计会员数」命不中）
+    await createDefinition(author, 'metric', 'order_count', 'base: order\nmeasure: { agg: count }\n');
+    await publishDefinition(reviewer, 'metric', 'order_count', 1);
+    const orderEntry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:order_count')!;
+    if (orderEntry.kind !== 'metric') throw new Error('order_count 发布后不在目录里');
+    const wrong = {
+      ...plan,
+      selected: [{ id: 'metric:order_count', version: orderEntry.version, semanticHash: semanticHash(orderEntry) }],
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:order_count'] }],
+    };
+    const { received } = fakeLlm(setLlmFetch, n => n === 1
+      ? toolCalls({ name: 'validate_plan', args: { plan: wrong } }, TOOL_USAGE)
+      : text('计划可用', TEXT_USAGE));
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE);
+    // 结构合法的计划写进了 ctx.plan，不退回；校验不过时状态与问题清单随本轮返回
+    expect(turn.planStatus).toBe('invalid');
+    expect(turn.planIssues).toContainEqual({ path: 'selected.0.id', entryId: 'metric:order_count', message: '选中的条目不在本次检索结果里' });
+    // 校验结果回填给模型：tool 消息里说清为什么不行
+    const tool = received.at(-1)!.body.messages.filter(m => m.role === 'tool').at(-1)!;
+    expect(unwrap(tool.content)).toContain('不在本次检索结果里');
+    expect(unwrap(tool.content)).toContain('status: invalid');
+  });
+
+  it('ADR-0062 一轮只检索一次：memberAmbiguityFor 复用开局平台检索的向量（embedding 恰好 1 行）；系统提示不要求先调 catalog_overview、候选不算新检索过', async () => {
+    const { acme, analyst, plan: before } = await memberCountPlan();
+    await addMemberCountAlias(acme);
+    const plan = await planWithCurrentHash(analyst, before);
+    // embedding 配置放在 publish 之后：发布不请求向量端点，calls 里只剩本轮的行
+    platformEmbedding();
+    await getDb().update(tenants).set({ hybridSearch: true }).where(eq(tenants.id, acme));
+    // 假 fetch 按 body 分流：/embeddings 请求回向量，chat 请求自己计数（fakeLlm 的 n 把 embedding 也算进去）
+    let chats = 0;
+    const { received } = fakeLlm(setLlmFetch, (_n, body) => {
+      if ('input' in body) return embeddings([[0.1, 0.2]], { prompt_tokens: 3 });
+      chats += 1;
+      // 第 1 次 chat 直接 validate_plan：工具里的 memberAmbiguityFor 要用歧义判定，复用开局检索的 ctx.memberRanked，不再算向量
+      return chats === 1 ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE) : text('计划可用', TEXT_USAGE);
+    });
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '统计会员数' }], PAGE);
+    expect(turn).toEqual({ reply: '计划可用', toolsUsed: ['validate_plan'], plan, planStatus: 'valid' });
+    // 只有开局的平台检索算过一次向量；memberAmbiguityFor 复用 ctx.memberRanked，没有第二次
+    expect((await calls(acme)).filter(r => r.purpose === 'embedding')).toHaveLength(1);
+    // 先确认候选块真的在系统提示里（否则「不含」断言是空断言），再看提示词的取舍
+    const system = received.find(r => !('input' in r.body))!.body.messages[0].content as string;
+    expect(system).toContain('id: metric:member_count');
+    expect(system).toContain('先看系统提示末尾的候选条目');
+    expect(system).not.toContain('先用 catalog_overview');
+    // 候选算预填（preloaded），这轮没有新检索；一次通过也没有退回
+    expect(turn).not.toHaveProperty('searched');
+    expect(turn).not.toHaveProperty('retried');
+  });
+
   /** 第二轮：模型沿用对话里的计划，不检索，先 validate_plan 再 prefill_workbench（#1179） */
   async function reuseWithoutSearch(analyst: CurrentMember, plan: AnalysisPlan) {
     const steps = [
