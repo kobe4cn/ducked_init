@@ -12,6 +12,7 @@
 // 超时或客户端中止请求时 interrupt 本进程里的这个查询。每次查询都记审计（SQL、耗时、行数，失败时加原因），不记查询结果
 import { randomBytes } from 'node:crypto';
 import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
+import type { DuckDBPreparedStatement } from '@duckdb/node-api';
 import { assertCan, can } from './access';
 import { recordAudit, type AuditAction, type Tx } from './audit';
 import type { CurrentMember } from './auth';
@@ -77,18 +78,27 @@ export async function runQuery(
 }
 
 /**
- * 校验 AI 起草的 SQL（ADR-0043）：与 runQuery 同一套只读挂载、并发锁与白名单，只调 checkWorkbenchSql、不执行，
- * 记审计 workbench.ai_drafted { sql, valid }（不记需求原文；挂载等出错时另带 error），不记 workbench.query。
- * 返回规范化后的 SQL 与没通过白名单的原因（通过时为 null）；挂载出错、超时或已有查询在运行时与 runQuery 一样抛出 WorkbenchError
+ * 校验 AI 起草的 SQL（ADR-0043）：与 runQuery 同一套只读挂载、并发锁与白名单，白名单通过后再用 prepare 绑定一次（不执行，
+ * 拦下 DuckDB 里没有的函数、不存在的列这类只有绑定才报的错），记审计 workbench.ai_drafted { sql, valid }（不记需求原文；挂载等出错时另带 error），不记 workbench.query。
+ * 返回规范化后的 SQL 与没通过白名单或绑定失败的原因（通过时为 null）；挂载出错、超时或已有查询在运行时与 runQuery 一样抛出 WorkbenchError
  */
 export async function checkDraftedSql(actor: CurrentMember, rawSql: string): Promise<{ sql: string; problem: string | null }> {
   const query = normalizeWorkbenchSql(rawSql);
   const problem = await inWorkbench(actor, { timeoutMs: WORKBENCH_TIMEOUT_MS, readOnly: true }, async ({ session, mountAccess }) => {
     try {
-      await checkWorkbenchSql(session.con, query, await mountAccess());
-      return null;
+      const checked = await checkWorkbenchSql(session.con, query, await mountAccess());
+      // prepare 只绑定、不执行（绑定不算执行）：对任何语句都成立，包括成员自己写的 EXPLAIN ANALYZE，不用特判前缀
+      let stmt: DuckDBPreparedStatement | undefined;
+      try {
+        stmt = await session.con.prepare(checked.sql);
+        return null;
+      } finally {
+        stmt?.destroySync();
+      }
     } catch (e) {
       if (e instanceof WorkbenchSqlError) return e.message;
+      // 绑定错误（函数、列不存在等）：转成 problem 让模型换 DuckDB 写法重写；只取第一行，不带 LINE 与插入符
+      if (/^(Parser|Binder|Catalog) Error:/.test((e as Error).message)) return `SQL 在数据湖上绑定失败：${(e as Error).message.split('\n')[0]}`;
       throw e;
     }
   }, (result, _, error) => ({ action: 'workbench.ai_drafted', detail: { sql: query, valid: result === null, ...(error && { error }) } }));
