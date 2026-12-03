@@ -180,7 +180,7 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 
 ### 真值怎么算
 
-每道题一条真值 SQL，在 `scripts/fmcg-seed/out/truth.duckdb`（造数生成，不进仓库）上执行：驱动只读挂载 `ATTACH … AS t (READ_ONLY)`，对 `t.ord`（渠道与大区题经 `t.station`（`station_id = store_id`）连 `t.region`）计算，湖不进这个连接——助手的 SQL 走 `runQuery` 在租户湖上执行，两边各算各的再比。口径与 `scripts/fmcg-seed/verify.ts` 的指标核对一致：
+每道题一条真值 SQL，在 `scripts/fmcg-seed/out/truth.duckdb`（造数生成，不进仓库）上执行：驱动只读挂载 `ATTACH … AS t (READ_ONLY)`，对 `t.ord`（大区题经 `t.station`（`station_id = store_id`）连 `t.region`）计算，湖不进这个连接——助手的 SQL 走 `runQuery` 在租户湖上执行，两边各算各的再比。口径与 `scripts/fmcg-seed/verify.ts` 的指标核对一致：
 
 - 已付款是 `status IN ('paid', 'shipped', 'completed')`（真值里的 `status` 已是胜出方合并后的状态），另加 `NOT test_store` 排除测试门店。
 - 月份按下单时间 `created_utc` 取 `strftime(created_utc, '%Y-%m')`，时间都按 UTC 算。
