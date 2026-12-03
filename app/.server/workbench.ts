@@ -12,6 +12,7 @@
 // 超时或客户端中止请求时 interrupt 本进程里的这个查询。每次查询都记审计（SQL、耗时、行数，失败时加原因），不记查询结果
 import { randomBytes } from 'node:crypto';
 import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
+import type { DuckDBPreparedStatement } from '@duckdb/node-api';
 import { assertCan, can } from './access';
 import { recordAudit, type AuditAction, type Tx } from './audit';
 import type { CurrentMember } from './auth';
@@ -77,18 +78,28 @@ export async function runQuery(
 }
 
 /**
- * 校验 AI 起草的 SQL（ADR-0043）：与 runQuery 同一套只读挂载、并发锁与白名单，只调 checkWorkbenchSql、不执行，
- * 记审计 workbench.ai_drafted { sql, valid }（不记需求原文；挂载等出错时另带 error），不记 workbench.query。
- * 返回规范化后的 SQL 与没通过白名单的原因（通过时为 null）；挂载出错、超时或已有查询在运行时与 runQuery 一样抛出 WorkbenchError
+ * 校验 AI 起草的 SQL（ADR-0043）：与 runQuery 同一套只读挂载、并发锁与白名单，白名单通过后再用 prepare 绑定一次（不执行，
+ * 拦下 DuckDB 里没有的函数、不存在的列这类只有绑定才报的错），记审计 workbench.ai_drafted { sql, valid }（不记需求原文；挂载等出错时另带 error），不记 workbench.query。
+ * 返回规范化后的 SQL 与没通过白名单或绑定失败的原因（通过时为 null）；挂载出错、超时或已有查询在运行时与 runQuery 一样抛出 WorkbenchError
  */
 export async function checkDraftedSql(actor: CurrentMember, rawSql: string): Promise<{ sql: string; problem: string | null }> {
   const query = normalizeWorkbenchSql(rawSql);
-  const problem = await inWorkbench(actor, { timeoutMs: WORKBENCH_TIMEOUT_MS, readOnly: true }, async ({ session, mountAccess }) => {
+  const problem = await inWorkbench(actor, { timeoutMs: WORKBENCH_TIMEOUT_MS, readOnly: true }, async ({ session, mountAccess, redact: redactMessage }) => {
     try {
-      await checkWorkbenchSql(session.con, query, await mountAccess());
-      return null;
+      const checked = await checkWorkbenchSql(session.con, query, await mountAccess());
+      // prepare 只绑定、不执行（绑定不算执行）：对任何语句都成立，包括成员自己写的 EXPLAIN ANALYZE，不用特判前缀
+      let stmt: DuckDBPreparedStatement | undefined;
+      try {
+        stmt = await session.con.prepare(checked.sql);
+        return null;
+      } finally {
+        stmt?.destroySync();
+      }
     } catch (e) {
       if (e instanceof WorkbenchSqlError) return e.message;
+      // 绑定错误（函数、列不存在等）：转成 problem 让模型换 DuckDB 写法重写；只取第一行，不带 LINE 与插入符
+      const message = (e as Error).message;
+      if (/^(Parser|Binder|Catalog) Error:/.test(message)) return `SQL 在数据湖上绑定失败：${redactMessage(message.split('\n')[0])}`;
       throw e;
     }
   }, (result, _, error) => ({ action: 'workbench.ai_drafted', detail: { sql: query, valid: result === null, ...(error && { error }) } }));
@@ -357,13 +368,13 @@ async function inLockedLake<T>(
 /**
  * 工作台的一次操作：拿本租户的并发锁（拿不到抛 429，见 inLockedLake），挂载数据湖（readOnly 时用只读凭据），执行 work，
  * 超时或 signal 中止时 interrupt；work 在两步之间调 throwIfStopped()，挂载或上一步期间已被打断时就此停下。
- * mountAccess() 在会话里挂上原始层视图并给出这次能读的范围（每次操作只调一次）。
+ * mountAccess() 在会话里挂上原始层视图并给出这次能读的范围（每次操作只调一次）；redact() 遮掉湖凭据与 PII 盐，work 自己把 DuckDB 报错交出去时用。
  * 不论成败都在同一事务里按 audit 给出的动作与详情记审计（error 是展示给成员的原因），失败时抛出 WorkbenchError
  */
 async function inWorkbench<T>(
   actor: CurrentMember,
   { signal, timeoutMs, readOnly }: { signal?: AbortSignal; timeoutMs: number; readOnly: boolean },
-  work: (ctx: { session: TenantLakeSession; throwIfStopped: () => void; started: number; tx: Tx; mountAccess: () => Promise<SandboxAccess> }) => Promise<T>,
+  work: (ctx: { session: TenantLakeSession; throwIfStopped: () => void; started: number; tx: Tx; mountAccess: () => Promise<SandboxAccess>; redact: (message: string) => string }) => Promise<T>,
   audit: (result: T | undefined, durationMs: number, error: string | undefined) => { action: AuditAction; detail: Record<string, unknown> },
 ): Promise<T> {
   const tenantId = actor.tenant.id;
@@ -386,7 +397,8 @@ async function inWorkbench<T>(
       throwIfStopped();
       const con = mounted.session.con;
       const mountAccess = async () => ({ ...await sandboxAccess(tx, actor), raw: (await mountRaw(con, tenantId, salt)).mounted });
-      result = { value: await work({ session: mounted.session, throwIfStopped, started, tx, mountAccess }) };
+      const spec = mounted.spec;
+      result = { value: await work({ session: mounted.session, throwIfStopped, started, tx, mountAccess, redact: message => redact(message, spec, salt) }) };
     } catch (e) {
       error = stopped ? STOP_MESSAGES[stopped](timeoutMs)
         : e instanceof WorkbenchSqlError ? e.message

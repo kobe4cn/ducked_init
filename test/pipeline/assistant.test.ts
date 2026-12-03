@@ -965,6 +965,38 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     ]);
   });
 
+  it('填入前不只查语法还查绑定：to_char 这类 DuckDB 没有的函数、不存在的列被拒（#1567），合法的照常通过且不执行', async () => {
+    const { acme, analyst, plan } = await draftQueryPlan();
+    const steps = [
+      toolCalls({ name: 'catalog_search', args: { query: 'member_count' } }, TOOL_USAGE),
+      toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE),
+      toolCalls({ name: 'prefill_workbench', args: { sql: "SELECT to_char(now(), 'YYYY-MM') AS m FROM silver.customer" } }, TOOL_USAGE),
+      toolCalls({ name: 'prefill_workbench', args: { sql: 'SELECT no_such_col FROM silver.customer' } }, TOOL_USAGE),
+      toolCalls({ name: 'prefill_workbench', args: { sql: CITY_COUNT } }, TOOL_USAGE),
+    ];
+    const { received } = fakeLlm(setLlmFetch, n => steps[n - 1] ?? text('已准备好，去工作台执行', TEXT_USAGE));
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '按城市统计客户数，填进工作台' }], PAGE);
+    expect(turn).toEqual({
+      reply: '已准备好，去工作台执行',
+      toolsUsed: ['catalog_search', 'validate_plan', 'prefill_workbench', 'prefill_workbench', 'prefill_workbench'],
+      plan, planStatus: 'valid', workbenchSql: CITY_COUNT, searched: true,
+    });
+    // 方言函数与不存在的列：白名单都拦不住（json_serialize_sql 不做绑定），绑定检查报「绑定失败」并带原始报错第一行
+    const tools = received.at(-1)!.body.messages.filter(m => m.role === 'tool');
+    expect(unwrap(tools.at(-3)!.content)).toMatch(/^未填入：SQL 没有通过工作台校验：SQL 在数据湖上绑定失败：/);
+    expect(unwrap(tools.at(-3)!.content)).toContain('to_char');
+    expect(unwrap(tools.at(-2)!.content)).toMatch(/^未填入：SQL 没有通过工作台校验：SQL 在数据湖上绑定失败：/);
+    expect(unwrap(tools.at(-2)!.content)).toContain('no_such_col');
+    expect(unwrap(tools.at(-1)!.content)).toBe('已准备好填入工作台：成员点链接把 SQL 放进编辑器，自己执行');
+    // 审计：三条 ai_drafted 依次被拒、被拒、通过；合法的 SQL 也没执行，不记 workbench.query
+    expect((await drafted(acme, 'workbench.ai_drafted')).map(a => a.detail)).toEqual([
+      { sql: "SELECT to_char(now(), 'YYYY-MM') AS m FROM silver.customer", valid: false, via: 'assistant' },
+      { sql: 'SELECT no_such_col FROM silver.customer', valid: false, via: 'assistant' },
+      { sql: CITY_COUNT, valid: true, via: 'assistant' },
+    ]);
+    expect(await drafted(acme, 'workbench.query')).toEqual([]);
+  });
+
   it('两次请求之间发布了新版本指标（依赖变了）：拒绝填入、返回不带 workbenchSql，说明原因并提示重新检索', async () => {
     const { author, reviewer, analyst, plan } = await draftQueryPlan();
     await saveDslDraft(author, 'metric', 'member_count', `# 换个说法\n${COUNT_MEMBERS}`);
