@@ -43,13 +43,13 @@ node --env-file=.env --import tsx scripts/fmcg-seed/verify.ts fmcglab-smoke   # 
 
 ### 给 fmcglab 导入实体业务说明
 
-「已支付（已付款）订单」的口径（status 为 paid、shipped、completed 才算，见 `business-notes.yaml`）挂在 `order` 实体的业务说明上，助手起草查询时随平台候选块看到；按月或按时间段统计订单默认按下单时间 `created_at` 归属（成员明确说按支付时间才用 `paid_at`）。跑结果评测（`docs/test-plans/requirements-eval-baseline.md` 的「结果评测（#1557）」）之前先给 fmcglab 写入：
+「已支付（已付款）订单」的口径（status 为 paid、shipped、completed 才算，见 `business-notes.yaml`）挂在 `order` 实体的业务说明上，助手起草查询时随平台候选块看到；按月或按时间段统计订单默认按下单时间 `created_at` 归属（成员明确说按支付时间才用 `paid_at`）。「活跃会员」的口径（近 N 天有已支付订单的会员，默认 30 天、成员说了天数就按成员说的，按 `order.customer_id` 去重；「活跃用户（登录）」按 `event.event_type` 为 `login` 的登录事件统计，是另一个概念）挂在 `customer`、`membership`、`event` 三个实体的业务说明上（正文相同）。跑结果评测（`docs/test-plans/requirements-eval-baseline.md` 的「结果评测（#1557）」）之前先给 fmcglab 写入：
 
 ```bash
 node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab --step knowledge
 ```
 
-写入后到业务知识页 `/knowledge?item=entity:order` 核对（重跑不新增说明行）；改动口径只改 `business-notes.yaml`，再跑一次同一命令。
+写入后到业务知识页 `/knowledge?item=entity:order` 核对已支付口径、`/knowledge?item=entity:customer` 核对活跃会员口径（重跑不新增说明行）；改动口径只改 `business-notes.yaml`，再跑一次同一命令。
 
 ## 三、手工测试
 
