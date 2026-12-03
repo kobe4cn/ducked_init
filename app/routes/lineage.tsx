@@ -131,6 +131,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   const lineage = deriveLineage({ plans, sources, relations: [...published.values()].flatMap(e => e.relations ?? []) });
   const graph = relationGraph({
     edges: lineage.edges, connected, showAll, registered: [...published.keys()],
+    // 自定义实体的节点显示最新已发布登记的 label，没有的照旧显示原键（#1578）
+    labels: Object.fromEntries([...published].map(([name, e]) => [name, e.label])),
     identity: { rules, summary: summary && { groups: summary.groups, records: summary.records, merged: summary.merged, split: summary.split } },
   });
   const node = searchParams.get('node');
