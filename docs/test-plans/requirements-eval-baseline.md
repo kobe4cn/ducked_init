@@ -176,7 +176,7 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 
 ### 题目来源
 
-首批 8 道，只取 draft_query 类的汇总题（各渠道 / 各大区 / 各月的订单金额、单数与客单价），题面照成员口吻写。**时间一律写绝对月份**（如「2026 年 9 月」「2026 年 4 月到 9 月」）：真值的 `data_end` 是 2026-10-20，助手写 SQL 会用 `current_date`，「近 N 天」一定对不上。大区题题面写明「奶站订单」（只统计关联到奶站的订单，不出「未关联」行）。每题另标选对条目的金标（渠道题 `field:order.channel`、大区题 `metric:revenue_by_region`、月份题 `field:order.amount`，判定复用 `scripts/eval-requirements/gold.ts` 的 `goldHit`）。
+首批 8 道，只取 draft_query 类的汇总题（各渠道 / 各大区 / 各月的订单金额、单数与客单价），题面照成员口吻写。**时间一律写绝对月份**（如「2026 年 9 月」「2026 年 4 月到 9 月」）：真值的 `data_end` 是 2026-10-20，助手写 SQL 会用 `current_date`，「近 N 天」一定对不上。大区题题面写明「奶站订单」（只统计关联到奶站的订单，不出「未关联」行）。每题另标选对条目的金标（渠道题 `field:order.channel`、大区题 `metric:revenue_by_region`、月份金额题 `field:order.amount`、月份单数题 `field:order.status`（#1576 后改，原为 `field:order.amount`），判定复用 `scripts/eval-requirements/gold.ts` 的 `goldHit`）。
 
 ### 真值怎么算
 
@@ -224,6 +224,21 @@ pnpm eval:answers --models=qwen4-max --cases=channel-amount-2609   # 只跑这�
 - **月份按付款时间而非下单时间（4 次）**：题面「9 月的已付款订单」本身两种读法都说得通，真值按下单时间 `created_utc`。这属于题面歧义，不算助手错；后续可以把题面改成「9 月下单的已付款订单」，或让真值按付款时间算。
 - **SQL 方言（3 次执行失败）**：`prefill_workbench` 只用 `json_serialize_sql` 查语法与白名单，不绑定函数和列，`to_char`、`date_format` 这类 DuckDB 没有的函数照样通过，成员点开工作台才报错。另开票 #1567 修。
 - 测试门店：模型 SQL 都没排除 `test_store`，但 9 月测试门店没有已付款订单，没影响结果。
+
+### #1566、#1567、#1569、#1574 合并后（2026-12-03，main ece5e48c）
+
+| 模型 | 选对条目 | SQL 能执行 | 结果与真值一致 |
+|---|---|---|---|
+| qwen4-max | 15/24 | **24/24**（基线 21/24） | **24/24**（基线 9/24） |
+
+qwen4-max 每题 3 次，跑前已重导业务说明（`setup.ts --step knowledge`）。8 题全部 3/3 一致、3/3 能执行。三类原因都已修：
+
+- 没按状态过滤 → #1569（PR #1575）：order 实体的业务说明写明「已支付 = paid / shipped / completed，测试门店入湖时已排除」，进起草时的候选块。
+- 月份按付款时间 → #1574（PR #1576）：业务说明加「按月 / 按时间段统计订单默认按下单时间 `created_at`，成员明确说按支付时间才用 `paid_at`」。#1573 合并后两道按月金额题仍 0/6（偏差 0.9%–11.6%，都按 `paid_at` 分月），#1576 后 6/6。
+- SQL 方言 → #1567（PR #1573）：`prefill_workbench` 在白名单之后用 `prepare` 绑定（不执行），`to_char`、`date_format` 这类函数当场退回让模型改写。
+- 原始字段拼「营收 / 销售额」绕过追问 → #1566（PR #1571）：对话评测 revenue-yoy 2/3 → 9/9、ac-sales-top50-180d 0/3 → 9/9。
+
+选对未满的 9 次都不影响结果：region 两题 6 次用原始字段连 `custom_station` / `custom_region` 算，没复用 `metric:revenue_by_region`，结果一致；month-orders 3 次选了 `entity:order` + `created_at` + `status`，旧金标 `field:order.amount` 对单数题偏严，本次改为 `field:order.status`（下次跑起生效）。
 
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 

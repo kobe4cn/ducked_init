@@ -86,7 +86,7 @@ export const ANSWER_CASES: AnswerCase[] = [
   {
     id: 'month-orders-2604-09',
     question: '2026 年 4 月到 9 月，每个月有多少笔已付款订单？',
-    gold: ['field:order.amount'],
+    gold: ['field:order.status'], // 只问单数，不需要金额；「已付款」要靠状态判断
     truthSql: `SELECT strftime(created_utc, '%Y-%m') AS month, count(*) AS orders FROM t.ord
       WHERE ${PAID} AND NOT test_store AND strftime(created_utc, '%Y-%m') BETWEEN '2026-04' AND '2026-09' GROUP BY 1 ORDER BY 1`,
     dims: [{ col: 'month', kind: 'month' }],
