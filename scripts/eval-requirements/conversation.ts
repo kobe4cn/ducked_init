@@ -31,6 +31,7 @@ import { createTenant, tenantIdBySlug } from '../../app/.server/tenants';
 import { memberOf } from '../../test/pipeline/fixtures';
 import { publishedIdentitySources } from '../../test/pipeline/identity-fixtures';
 import type { ConversationCase } from './conversation-cases';
+import { summarizeGold, type GoldSummary } from './gold';
 import { pickConversationCases, type CaseGroup } from './real-cases';
 import { CATALOG_INPUT, CONTEXT } from './golden';
 import { ALIASES, EXTRA_DEFINITIONS } from './retrieval-catalog';
@@ -381,7 +382,9 @@ export const failureLines = (runs: ConversationRun[], c: ConversationCase): stri
   ]);
 
 /** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用）。
- *  #1507 起逐题带 group、另有按组的汇总（每组的题数、过了的题数与四项计数）；顶层 counts 只算人写题 + 调优集，留出集不进门槛 */
+ *  #1507 起逐题带 group、另有按组的汇总（每组的题数、过了的题数与四项计数）；顶层 counts 只算人写题 + 调优集，留出集不进门槛；
+ *  #1556 起另带 gold——按组的选对条目比例与选错清单。可选且不进 groups：toBaseline 会把 groups 复制进入库的基线 JSON，
+ *  本票不改基线格式（旧基线读时按没有这一字段处理） */
 export interface ModelSummary {
   model: string;
   cases: { id: string; group: CaseGroup; passes: number; pass3: boolean; valid: number; infraErrors: number; undetermined: boolean; runs: ConversationRun[] }[];
@@ -389,6 +392,8 @@ export interface ModelSummary {
   counts: CaseSignals;
   /** 基础设施错误的合计（#1508）：3 次尝试都碰上模型服务瞬时错误的运行次数，单列、不进四项计数 */
   infraErrors: number;
+  /** 选对条目（#1556）：分母是有金标且出了计划的运行数，不影响 passed 与门槛 */
+  gold?: GoldSummary;
 }
 
 /** 三组在输出里的叫法（#1507）：人写题、真实题·调优、真实题·留出 */
@@ -468,7 +473,18 @@ export async function runConversationEval(modelsArg = '', casesArg = '', holdout
         const infraTotal = cases.filter(c => c.group === g).reduce((n, c) => n + c.infraErrors, 0);
         console.log(`[${model}] ${GROUP_LABEL[g]}：过了 ${grp.passed} / ${grp.total}，多余追问 ${grp.counts.overClarify}，漏追问 ${grp.counts.underClarify}，没出计划卡 ${grp.counts.noPlan}，退回 ${grp.counts.retried}${infraTotal ? `，基础设施错误 ${infraTotal} 次` : ''}`);
       }
-      summaries.push({ model, cases, groups, counts, infraErrors: cases.reduce((n, c) => n + c.infraErrors, 0) });
+      // 选对条目（#1556）：在模式 / 状态通过率之外单独报——分母是「有金标且出了计划」的运行数，不影响 passed 与门槛。
+      // 每组打一行比例，选错的题（出了计划但没命中金标）另起一行，当次的 selected 都列出方便查为什么错
+      const gold = summarizeGold(cases.map(c => ({ id: c.id, group: c.group, gold: expected.get(c.id)?.gold, runs: c.runs })));
+      for (const g of CASE_GROUPS) {
+        const grp = gold.groups[g];
+        if (!grp) continue;
+        console.log(`[${model}] ${GROUP_LABEL[g]}：选对条目 ${grp.hits} / ${grp.runs}（${((grp.hits / grp.runs) * 100).toFixed(1)}%）`);
+      }
+      for (const m of gold.misses) {
+        console.log(`[${model}] ${GROUP_LABEL[m.group]} ${m.id}：出了计划但选错 ${m.misses} 次，selected ${m.selected.map(s => s.join('、') || '—').join('；')}`);
+      }
+      summaries.push({ model, cases, groups, counts, infraErrors: cases.reduce((n, c) => n + c.infraErrors, 0), gold });
     }
     const outDir = join(import.meta.dirname, 'out');
     mkdirSync(outDir, { recursive: true });

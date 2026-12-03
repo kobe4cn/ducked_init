@@ -41,6 +41,13 @@ describe('validateRealCases（#1507 验收标准 1）', () => {
     expect(validateRealCases([real({ notAggregated: 'metric:aov_365d' as unknown as string[] })], CONVERSATION_CASES).join('；')).toContain('notAggregated');
     expect(validateRealCases([real({ notAggregated: ['metric:aov_365d', 1 as unknown as string] })], CONVERSATION_CASES).join('；')).toContain('notAggregated');
   });
+
+  it('gold 如果有必须是非空字符串数组，空数组、非字符串项各自报错（#1556）', () => {
+    expect(validateRealCases([real({ gold: [] })], CONVERSATION_CASES).join('；')).toContain('gold');
+    expect(validateRealCases([real({ gold: ['metric:revenue_365d', 1 as unknown as string] })], CONVERSATION_CASES).join('；')).toContain('gold');
+    expect(validateRealCases([real({ gold: '' as unknown as string[] })], CONVERSATION_CASES).join('；')).toContain('gold');
+    expect(validateRealCases([real({ gold: ['metric:revenue_365d'] })], CONVERSATION_CASES)).toEqual([]);
+  });
 });
 
 describe('pickConversationCases（#1507 验收标准 1）', () => {

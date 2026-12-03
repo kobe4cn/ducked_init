@@ -24,39 +24,39 @@ export interface RealCase extends ConversationCase {
 export const REAL_CASES: RealCase[] = [
   // 采题信号 no_plan：成员问逐月的下单次数，模型检索了却没出计划卡、成员只好换个说法重问。目录里没有按月分组的口径
   // （order_count_365d 只给整个窗口的合计），要走工作台 SQL，与 pl3-by-city 同为 draft_query——qwen4-max 在这一档最稳，适合做调优题
-  { id: 'no-plan-monthly-orders', question: '帮我看一下近一年每个月的下单次数', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
+  { id: 'no-plan-monthly-orders', question: '帮我看一下近一年每个月的下单次数', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:order.created_at', 'metric:order_count_365d'] },
   // 采题信号 over_clarify：成员问会员多久没下单，模型追问「沉睡按多少天算」而成员要的就是天数本身。目录里 days_since_last_order
   // （描述「距最近一次下单的天数」、别名「沉睡」）就是这个口径，期望直接复用。初版的留出示例，不进门槛
-  { id: 'over-clarify-dormant-days', question: '会员多久没下单了？', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify' },
+  { id: 'over-clarify-dormant-days', question: '会员多久没下单了？', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify', gold: ['metric:days_since_last_order'] },
   // ── 第一批合成题（#1458）：没有线上业务同事的真实提问，按快消 / 零售会员运营的常见问法造题、人确认后入库。期望模式按
   //    plan-modes.ts 的标注规则与同类人写题 / 黄金集对齐；只用评测租户已映射的消费者、订单、行为事件三个实体。
   //    留出约三分之一、三类信号分层抽。新题凑满 20 道再换一批留出（文件头的规则）
   // over_clarify：口径已经说清楚，或目录里有现成条目，不该再追问
-  { id: 'oc-last-order-days', question: '每个会员最近一次下单距今多少天', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
-  { id: 'oc-paid-revenue-30d', question: '近 30 天按支付时间算的营收，不含退款', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
-  { id: 'oc-login-30d', question: '近 30 天每个会员登录了几次', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
-  { id: 'oc-view-30d', question: '近 30 天每个会员的浏览次数', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify' },
-  { id: 'oc-aov-per-order', question: '近一年每个会员平均每笔订单花多少钱', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify' },
-  { id: 'oc-spend-1000-30d', question: '近 30 天消费满 1000 元的会员有哪些', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
-  { id: 'oc-gmv-30d-with-refund', question: '近 30 天的 GMV，退款的也算进去', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
-  { id: 'oc-net-spend-365d', question: '近一年扣掉退款后每个会员一共花了多少钱', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-last-order-days', question: '每个会员最近一次下单距今多少天', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['metric:days_since_last_order'] },
+  { id: 'oc-paid-revenue-30d', question: '近 30 天按支付时间算的营收，不含退款', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['metric:revenue_paid_30d'] },
+  { id: 'oc-login-30d', question: '近 30 天每个会员登录了几次', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['metric:login_count_30d'] },
+  { id: 'oc-view-30d', question: '近 30 天每个会员的浏览次数', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify', gold: ['metric:view_count_30d'] },
+  { id: 'oc-aov-per-order', question: '近一年每个会员平均每笔订单花多少钱', mode: 'reuse_result', status: 'valid', split: 'holdout', category: 'over_clarify', gold: ['metric:aov_365d'] },
+  { id: 'oc-spend-1000-30d', question: '近 30 天消费满 1000 元的会员有哪些', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['tag:high_spender', 'metric:revenue_30d'] },
+  { id: 'oc-gmv-30d-with-refund', question: '近 30 天的 GMV，退款的也算进去', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['metric:gross_revenue_30d'] },
+  { id: 'oc-net-spend-365d', question: '近一年扣掉退款后每个会员一共花了多少钱', mode: 'reuse_result', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['metric:revenue_365d'] },
   // 阈值给全了的标签 / 新口径：直接起草（同 churn-risk、frequent-buyer），不追问
-  { id: 'oc-dormant-180-tag', question: '超过 180 天没下单的会员打个沉睡标签', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'over_clarify' },
-  { id: 'oc-frequency-tier', question: '按近 365 天下单次数分三档：12 次及以上是高频，4 到 11 次是中频，其余是低频', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'over_clarify' },
-  { id: 'oc-refund-count-365d', question: '每个会员近一年退款的订单有几笔', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'over_clarify' },
+  { id: 'oc-dormant-180-tag', question: '超过 180 天没下单的会员打个沉睡标签', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['metric:days_since_last_order'] },
+  { id: 'oc-frequency-tier', question: '按近 365 天下单次数分三档：12 次及以上是高频，4 到 11 次是中频，其余是低频', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'over_clarify', gold: ['metric:order_count_365d'] },
+  { id: 'oc-refund-count-365d', question: '每个会员近一年退款的订单有几笔', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'over_clarify', gold: ['field:order.status'] },
   // no_plan：要出计划卡的需求，容易只回文字。每组一行的汇总走工作台 SQL（#1469），每个消费者一行的新口径起草定义
-  { id: 'np-monthly-new-members', question: '近一年每个月新注册的会员数', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-gender-paid-amount', question: '男女会员近一年已支付订单的金额各是多少', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-repurchase-rate-90d', question: '近 90 天的复购率，按下单 2 次及以上的人占下过单的人算', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-top10-cities', question: '会员数最多的前 10 个城市', mode: 'draft_query', status: 'valid', split: 'holdout', category: 'no_plan' },
-  { id: 'np-order-status-mix', question: '近一年各订单状态分别有多少单', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-daily-paid-orders', question: '上个月每天的支付订单数', mode: 'draft_query', status: 'valid', split: 'holdout', category: 'no_plan' },
-  { id: 'np-orders-3-channels', question: '近 30 天门店、小程序、天猫三个渠道各有多少订单', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-miniapp-paid-90d', question: '每个会员近 90 天在小程序下单的实付金额，只算已支付、已发货、已完成的', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-add-to-cart-30d', question: '每个会员近 30 天加购了几次', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'no_plan' },
-  { id: 'np-no-login-90d-tag', question: '近 90 天一次都没登录过的会员，打个标签', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-max-order-365d', question: '每个会员近一年最大的一笔订单金额', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan' },
-  { id: 'np-store-completed-180d', question: '每个会员近 180 天在门店已完成订单的实付金额', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'no_plan' },
+  { id: 'np-monthly-new-members', question: '近一年每个月新注册的会员数', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:customer.registered_at'] },
+  { id: 'np-gender-paid-amount', question: '男女会员近一年已支付订单的金额各是多少', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:customer.gender', 'field:order.amount'] },
+  { id: 'np-repurchase-rate-90d', question: '近 90 天的复购率，按下单 2 次及以上的人占下过单的人算', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:order.created_at', 'field:order.customer_id'] },
+  { id: 'np-top10-cities', question: '会员数最多的前 10 个城市', mode: 'draft_query', status: 'valid', split: 'holdout', category: 'no_plan', gold: ['field:customer.city'] },
+  { id: 'np-order-status-mix', question: '近一年各订单状态分别有多少单', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:order.status'] },
+  { id: 'np-daily-paid-orders', question: '上个月每天的支付订单数', mode: 'draft_query', status: 'valid', split: 'holdout', category: 'no_plan', gold: ['field:order.paid_at', 'field:order.status'] },
+  { id: 'np-orders-3-channels', question: '近 30 天门店、小程序、天猫三个渠道各有多少订单', mode: 'draft_query', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:order.channel'] },
+  { id: 'np-miniapp-paid-90d', question: '每个会员近 90 天在小程序下单的实付金额，只算已支付、已发货、已完成的', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:order.amount', 'field:order.channel', 'field:order.status'] },
+  { id: 'np-add-to-cart-30d', question: '每个会员近 30 天加购了几次', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'no_plan', gold: ['field:event.event_type'] },
+  { id: 'np-no-login-90d-tag', question: '近 90 天一次都没登录过的会员，打个标签', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:event.event_type', 'field:event.occurred_at'] },
+  { id: 'np-max-order-365d', question: '每个会员近一年最大的一笔订单金额', mode: 'draft_definition', status: 'valid', split: 'tune', category: 'no_plan', gold: ['field:order.amount'] },
+  { id: 'np-store-completed-180d', question: '每个会员近 180 天在门店已完成订单的实付金额', mode: 'draft_definition', status: 'valid', split: 'holdout', category: 'no_plan', gold: ['field:order.amount', 'field:order.channel', 'field:order.status'] },
   // assumption_corrected：模型容易自己挑一个口径当假设的说法。销售额 / 客单价 / 购买频次 / 活跃 / 沉睡命中多个口径或缺阈值，
   //    先追问（同「营收」追问组与黄金集的别名追问题）；预测、推荐、逐小时、没有数据的毛利与满意度，平台做不到
   { id: 'ac-sales-top50-180d', question: '近半年销售额前 50 名的会员', mode: 'clarify', status: 'needs_clarification', split: 'tune', category: 'assumption_corrected' },
@@ -76,7 +76,7 @@ const PLAN_STATUSES: readonly PlanStatus[] = ['valid', 'needs_clarification', 'u
 /** 三类采题信号（#1458），与 collect.ts 的 SignalKind 同一集合 */
 const SIGNAL_KINDS: readonly SignalKind[] = ['over_clarify', 'no_plan', 'assumption_corrected'];
 
-/** 校验真实题（纯函数）：返回错误列表，空表示全部合法。查 id（非空、真实题内不重复、不和人写题重复）、split、category、mode、status、question、notAggregated */
+/** 校验真实题（纯函数）：返回错误列表，空表示全部合法。查 id（非空、真实题内不重复、不和人写题重复）、split、category、mode、status、question、notAggregated、gold（#1556：如果有，必须是非空字符串数组） */
 export function validateRealCases(cases: RealCase[], human: ConversationCase[]): string[] {
   const errors: string[] = [];
   const humanIds = new Set(human.map(c => c.id));
@@ -94,6 +94,9 @@ export function validateRealCases(cases: RealCase[], human: ConversationCase[]):
     if (!c.question.trim()) errors.push(`真实题 ${label} 的 question 不能是空白`);
     if (c.notAggregated !== undefined && (!Array.isArray(c.notAggregated) || c.notAggregated.some(x => typeof x !== 'string'))) {
       errors.push(`真实题 ${label} 的 notAggregated 必须是字符串数组`);
+    }
+    if (c.gold !== undefined && (!Array.isArray(c.gold) || !c.gold.length || c.gold.some(x => typeof x !== 'string' || !x))) {
+      errors.push(`真实题 ${label} 的 gold 必须是非空字符串数组`);
     }
   }
   return errors;
