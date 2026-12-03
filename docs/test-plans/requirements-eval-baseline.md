@@ -170,7 +170,7 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 
 **不影响门槛**：`passed` 的判定与 `countPassed` 不动，`--compare-baseline` 与 Sandcastle 门槛照旧只看模式 / 状态通过率与多余追问率；`gold` 是 `ModelSummary` 的可选顶层字段，不进 `groups`（`toBaseline` 会把 groups 复制进入库的基线 JSON，本票不改基线格式）。留出集的选对条目比例照 #1458 只检验、不调参。
 
-**期望改判（#1581）**：真实题 ac-aov-each-member（「看一下每个会员的客单价」）原期望 clarify，#1581 改为 `reuse_result` / `valid`，带 `unconfirmedAssumption`（要求计划里有未确认的「近一年」假设），金标 `metric:aov_365d`。原因：评测租户只灌 customer / order / event 三个实体，`item_aov_365d` 依赖 order_item，导入时定义连「客单价」别名一起跳过（conversation.ts 的 seedGoldenCatalog，#1443），所以「客单价」在评测租户没有歧义——模型选 `aov_365d`、把「近一年」作为未确认假设展示出来是合理行为，不必先追问；同类题 oc-aov-per-order（real-cases.ts）本来就是 reuse_result。这正是 acceptance-plan.md AI-E2 备注里「下一轮另开票」的 ac-aov 期望一条。qwen4-max 人工验收：x/3（待人跑，命令在 PR 描述里，预期 3 次过 ≥2 次；跑完把 x 记回本行）。
+**期望改判（#1581）**：真实题 ac-aov-each-member（「看一下每个会员的客单价」）原期望 clarify，#1581 改为 `reuse_result` / `valid`，带 `unconfirmedAssumption`（要求计划里有未确认的「近一年」假设），金标 `metric:aov_365d`。原因：评测租户只灌 customer / order / event 三个实体，`item_aov_365d` 依赖 order_item，导入时定义连「客单价」别名一起跳过（conversation.ts 的 seedGoldenCatalog，#1443），所以「客单价」在评测租户没有歧义——模型选 `aov_365d`、把「近一年」作为未确认假设展示出来是合理行为，不必先追问；同类题 oc-aov-per-order（real-cases.ts）本来就是 reuse_result。这正是 acceptance-plan.md AI-E2 备注里「下一轮另开票」的 ac-aov 期望一条。qwen4-max 人工验收：3/3（2026-12-04，模式、状态与选对条目 `metric:aov_365d` 都 3/3）。
 
 ## 结果评测（#1557）
 
