@@ -83,6 +83,7 @@ describe('平台候选块 candidateBlock()', () => {
     const restricted = visibleCatalog(full, 'restricted');
     expect(restricted.entries.some(e => e.kind === 'source' || e.kind === 'table')).toBe(false);
     // 照 tools.ts 的做法：检索词含数据源名「商城库」时 full 一路排到 source / table，restricted 一路没有
+    expect(candidateBlock(rankedOf(full, '近 30 天商城库的营收')).ids).toContain('source:商城库');
     const block = candidateBlock(rankedOf(restricted, '近 30 天商城库的营收', 'restricted'));
     expect(block.text).not.toMatch(/source:/);
     expect(block.text).not.toMatch(/table:/);
