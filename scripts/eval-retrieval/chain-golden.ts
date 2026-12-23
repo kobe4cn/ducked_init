@@ -14,18 +14,24 @@ export const CHAIN_GOLDEN: ChainCase[] = [
     ['tag:value_tier', 'metric:revenue_365d', 'field:order.status'],
   ] },
   { q: '高价值扫码人群是怎么定义的', chain: [
-    ['tag:high_value_scanner', 'metric:revenue_365d'],
-    ['tag:high_value_scanner', 'metric:scan_count_30d'],
+    ['tag:high_value_scanner', 'metric:revenue_365d', 'field:order.amount'],
+    ['tag:high_value_scanner', 'metric:revenue_365d', 'field:order.created_at'],
+    ['tag:high_value_scanner', 'metric:revenue_365d', 'field:order.status'],
+    ['tag:high_value_scanner', 'metric:scan_count_30d', 'field:event.event_type'],
+    ['tag:high_value_scanner', 'metric:scan_count_30d', 'field:event.occurred_at'],
   ] },
   { q: '只扫码不下单的人群怎么圈出来', chain: [
-    ['tag:scan_no_buy', 'metric:order_count_365d'],
-    ['tag:scan_no_buy', 'metric:scan_count_30d'],
+    ['tag:scan_no_buy', 'metric:order_count_365d', 'field:order.created_at'],
+    ['tag:scan_no_buy', 'metric:order_count_365d', 'field:order.status'],
+    ['tag:scan_no_buy', 'metric:scan_count_30d', 'field:event.event_type'],
+    ['tag:scan_no_buy', 'metric:scan_count_30d', 'field:event.occurred_at'],
   ] },
   { q: '客户生命周期阶段按什么指标划分', chain: [
-    ['tag:lifecycle', 'metric:days_since_last_order'],
+    ['tag:lifecycle', 'metric:days_since_last_order', 'field:order.created_at'],
+    ['tag:lifecycle', 'metric:days_since_last_order', 'field:order.status'],
   ] },
   { q: '订了奶卡的会员数怎么统计', chain: [
-    ['tag:subscriber', 'metric:active_subscriptions'],
+    ['tag:subscriber', 'metric:active_subscriptions', 'field:custom_subscription.status'],
   ] },
   // 指标起点
   { q: '优惠券的核销率是怎么算出来的', chain: [
