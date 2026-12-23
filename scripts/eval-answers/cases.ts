@@ -30,6 +30,10 @@ const REGION_AMOUNT = (months: string) => `
   WHERE ${PAID_ORD} AND strftime(o.created_utc, '%Y-%m') IN (${months})
   GROUP BY 1 ORDER BY 1`;
 
+/** 工作台入口（#1597）默认跑的 4 道：助手入口跑全部 8 道，工作台按题型各挑一道（渠道金额、渠道客单价、大区金额、月份金额），
+ *  控制费用；--cases 可覆盖 */
+export const WORKBENCH_CASE_IDS = ['channel-amount-2609', 'channel-aov-2609', 'region-amount-2609', 'month-amount-2604-09'] as const;
+
 export const ANSWER_CASES: AnswerCase[] = [
   {
     id: 'channel-amount-2609',

@@ -29,9 +29,10 @@ import { samplesAllowed } from './model-provider';
 import { UUID } from './tenants';
 import { looksSensitive } from '../lib/sensitive';
 
-/** 可以展示给成员的错误；状态码与 WorkbenchError 对齐（透传它的 status） */
+/** 可以展示给成员的错误；状态码与 WorkbenchError 对齐（透传它的 status）。options 透传给 Error（如 { cause }，#1597：
+ *  模型服务的错误原样带出，评测层据此区分瞬时错误） */
 export class WorkbenchAiError extends Error {
-  constructor(message: string, readonly status: 400 | 404 | 409 | 422 | 429) { super(message); }
+  constructor(message: string, readonly status: 400 | 404 | 409 | 422 | 429, options?: ErrorOptions) { super(message, options); }
 }
 
 /** 需求最多的字数 */
@@ -174,7 +175,7 @@ export async function draftWorkbenchSql(actor: CurrentMember, request: string, s
         // 客户端中止（#1250）：回复到手也不继续，unsupported 审计与 checkDraftedSql 的 valid 审计都不写
         throwIfAborted(signal);
       } catch (e) {
-        if (e instanceof LlmError) throw new WorkbenchAiError(`模型起草 SQL 失败：${e.message}`, 422);
+        if (e instanceof LlmError) throw new WorkbenchAiError(`模型起草 SQL 失败：${e.message}`, 422, { cause: e });
         throw e;
       }
       const reason = output.unsupported?.trim();
