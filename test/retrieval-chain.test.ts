@@ -35,6 +35,23 @@ describe('依赖链找全率黄金集', () => {
         for (let i = 0; i + 1 < path.length; i++) {
           if (!nextOf(path[i]).has(path[i + 1])) problems.push(`${c.q}：${path[i]} 不依赖 ${path[i + 1]}`);
         }
+        const last = path[path.length - 1];
+        if (!last.startsWith('field:')) problems.push(`${c.q}：链没走到字段 ${path.join(' → ')}`);
+      }
+      // 链完整：每个标签 / 指标节点的 dependencies.metrics 与 .fields 都在这一题的链里作为它的下一跳出现（实体可不收）
+      const hops = new Map<string, Set<string>>();
+      for (const path of c.chain) {
+        for (let i = 0; i + 1 < path.length; i++) {
+          if (!hops.has(path[i])) hops.set(path[i], new Set());
+          hops.get(path[i])!.add(path[i + 1]);
+        }
+      }
+      for (const id of new Set(c.chain.flat())) {
+        const e = byId.get(id);
+        if (!e || (e.kind !== 'metric' && e.kind !== 'tag')) continue;
+        for (const dep of [...e.dependencies.metrics, ...e.dependencies.fields]) {
+          if (!hops.get(id)?.has(dep)) problems.push(`${c.q}：${id} 的依赖 ${dep} 不在链里`);
+        }
       }
     }
     expect(problems).toEqual([]);
