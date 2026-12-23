@@ -252,7 +252,8 @@ try {
         const { dims } = EXPECTED[key];
         await expectedMetric(key, s.as_of, 'm');
         await con.run(`CREATE OR REPLACE TEMP TABLE m_a AS SELECT * FROM lake.${s.table.split('.').map(ident).join('.')}`);
-        await compare(label, 'm', dims, 'abs(e.value::DOUBLE - a.value::DOUBLE) >= 0.005');
+        // 一边为空一边有值算不符，两边都为空算相同（#231）
+        await compare(label, 'm', dims, 'coalesce(abs(e.value::DOUBLE - a.value::DOUBLE) >= 0.005, (e.value IS NULL) <> (a.value IS NULL))');
         show(`${key} 探针`, await probeRows('m', dims));
       } else {
         type Item = { metric: string } & Record<string, number | string>;
