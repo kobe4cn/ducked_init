@@ -1,0 +1,59 @@
+// test/retrieval-chain.test.ts —— 依赖链找全率的棘轮（scripts/eval-retrieval/chain-golden.ts）：每题标出起点条目与完整依赖链，
+// 链上标识都在目录快照里、每段链都对得上快照里的真实依赖；仅关键词、前 20 名的整链率 / 链上条目率不低于 FLOOR。
+// 检索改好或多跳（ADR-0063）落地后抬高 FLOOR；变低说明检索退步。纯函数，不读库、不调模型
+import { describe, expect, it } from 'vitest';
+import { rank } from '../app/.server/catalog/rank';
+import { CHAIN_GOLDEN, chainRecall } from '../scripts/eval-retrieval/chain-golden';
+import { REAL_CATALOG, REAL_ROWS } from '../scripts/eval-retrieval/real-golden';
+
+/** 仅关键词的下限：2026-12-23 实测整链率 2/10 = 20%、链上条目率 12/26 = 46.15%（向下取两位小数）。数值低是预期：
+ *  仅关键词的检索不带依赖展开，链尾的字段基本带不出来；多跳（ADR-0063）落地后抬高 */
+const FLOOR = { full: 0.2, items: 0.46 };
+
+const byId = new Map(REAL_CATALOG.entries.map(e => [e.id, e]));
+
+/** 快照里条目真实依赖的下一步：标签 / 指标条目取 dependencies.metrics、.entities 与 .fields（链里可不收实体），
+ *  实体条目没有 dependencies，取它名下的字段条目（字段条目的 entity 回指实体） */
+const nextOf = (id: string): Set<string> => {
+  const e = byId.get(id);
+  if (!e) return new Set();
+  if (e.kind === 'metric' || e.kind === 'tag') return new Set([...e.dependencies.metrics, ...e.dependencies.entities, ...e.dependencies.fields]);
+  if (e.kind === 'entity') return new Set(REAL_CATALOG.entries.filter(x => x.kind === 'field' && x.entity === id).map(x => x.id));
+  return new Set();
+};
+
+describe('依赖链找全率黄金集', () => {
+  it('至少 8 题，链上标识都在目录快照里、每段链都对得上快照里的真实依赖', () => {
+    expect(CHAIN_GOLDEN.length).toBeGreaterThanOrEqual(8);
+    const ids = new Set(byId.keys());
+    const problems: string[] = [];
+    for (const c of CHAIN_GOLDEN) {
+      if (!c.chain.length) problems.push(`${c.q}：没有链`);
+      for (const path of c.chain) {
+        if (path.length < 2) problems.push(`${c.q}：链不足两段 ${path.join(' → ')}`);
+        for (const id of path) if (!ids.has(id)) problems.push(`${c.q}：${id} 不在目录快照里`);
+        for (let i = 0; i + 1 < path.length; i++) {
+          if (!nextOf(path[i]).has(path[i + 1])) problems.push(`${c.q}：${path[i]} 不依赖 ${path[i + 1]}`);
+        }
+      }
+    }
+    expect(problems).toEqual([]);
+  });
+
+  it('起点覆盖标签、指标、实体三种', () => {
+    const kinds = new Set(CHAIN_GOLDEN.map(c => c.chain[0][0].split(':')[0]));
+    expect([...kinds].sort()).toEqual(['entity', 'metric', 'tag']);
+  });
+
+  it('仅关键词、前 20 名的整链率与链上条目率不低于下限', () => {
+    const rs = CHAIN_GOLDEN.map(c => ({ chain: c.chain, found: new Set(rank(REAL_ROWS, REAL_CATALOG, c.q, {}, 20, []).map(r => r.entry.id)) }));
+    expect(chainRecall(rs).full).toBeGreaterThanOrEqual(FLOOR.full);
+    expect(chainRecall(rs).items).toBeGreaterThanOrEqual(FLOOR.items);
+  });
+
+  it('chainRecall 接受任意一组找到的标识，不依赖 rank（多跳落地后直接复用来对比）', () => {
+    const chain = [['a', 'b'], ['a', 'c']];
+    expect(chainRecall([{ chain, found: new Set(['a', 'b', 'c']) }])).toEqual({ full: 1, items: 1 });
+    expect(chainRecall([{ chain, found: new Set(['a']) }])).toEqual({ full: 0, items: 1 / 3 });
+  });
+});
