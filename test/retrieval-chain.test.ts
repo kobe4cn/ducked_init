@@ -6,9 +6,9 @@ import { rank } from '../app/.server/catalog/rank';
 import { CHAIN_GOLDEN, chainRecall } from '../scripts/eval-retrieval/chain-golden';
 import { REAL_CATALOG, REAL_ROWS } from '../scripts/eval-retrieval/real-golden';
 
-/** 仅关键词的下限：2026-12-23 实测整链率 2/10 = 20%、链上条目率 12/26 = 46.15%（向下取两位小数）。数值低是预期：
+/** 仅关键词的下限：2026-12-23 实测整链率 2/10 = 20%、链上条目率 13/38 = 34.21%（向下取两位小数）。数值低是预期：
  *  仅关键词的检索不带依赖展开，链尾的字段基本带不出来；多跳（ADR-0063）落地后抬高 */
-const FLOOR = { full: 0.2, items: 0.46 };
+const FLOOR = { full: 0.2, items: 0.34 };
 
 const byId = new Map(REAL_CATALOG.entries.map(e => [e.id, e]));
 
@@ -64,8 +64,9 @@ describe('依赖链找全率黄金集', () => {
 
   it('仅关键词、前 20 名的整链率与链上条目率不低于下限', () => {
     const rs = CHAIN_GOLDEN.map(c => ({ chain: c.chain, found: new Set(rank(REAL_ROWS, REAL_CATALOG, c.q, {}, 20, []).map(r => r.entry.id)) }));
-    expect(chainRecall(rs).full).toBeGreaterThanOrEqual(FLOOR.full);
-    expect(chainRecall(rs).items).toBeGreaterThanOrEqual(FLOOR.items);
+    const recall = chainRecall(rs);
+    expect(recall.full).toBeGreaterThanOrEqual(FLOOR.full);
+    expect(recall.items).toBeGreaterThanOrEqual(FLOOR.items);
   });
 
   it('chainRecall 接受任意一组找到的标识，不依赖 rank（多跳落地后直接复用来对比）', () => {

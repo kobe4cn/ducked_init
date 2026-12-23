@@ -111,9 +111,9 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 多跳检索的对照基线（ADR-0063 多跳一节）：一句话需要的整条依赖链（标签 → 指标 → 字段）有多少出现在检索结果里。黄金集 `scripts/eval-retrieval/chain-golden.ts`（`CHAIN_GOLDEN`，10 题：标签起点 5、指标 3、实体 2，问句像成员问「怎么算的」；链不收指标挂的实体），与 `test/retrieval-chain.test.ts` 的棘轮一致；统计函数 `chainRecall(cases)` 接受任意一组「找到的条目标识」，多跳落地后传多跳结果即可直接对比。
 
 - 日期：2026-12-23
-- 提交：8ed45574（分支 sandcastle/issue-1599）
-- 仅关键词、前 20 名（`rank(REAL_ROWS, REAL_CATALOG, q, {}, 20, [])`）：整链率 2/10 = 20%（全中的是优惠券核销率、每个网点在哪个城市），链上条目率 12/26 = 46.15%
-- 数值低是预期：关键词检索不带依赖展开，链上 9 个字段只带出 2 个（coupon.status、custom_station.city），起点后的指标也常缺席（如 scan_count_30d）——这就是多跳要填的缺口。检索或多跳改好后抬高 `test/retrieval-chain.test.ts` 的 `FLOOR`（现 0.20 / 0.46）并重记这里
+- 提交：1db66bba（分支 sandcastle/issue-1599，标签起点 4 题补到字段后重测）
+- 仅关键词、前 20 名（`rank(REAL_ROWS, REAL_CATALOG, q, {}, 20, [])`）：整链率 2/10 = 20%（全中的是优惠券核销率、每个网点在哪个城市），链上条目率 13/38 = 34.21%
+- 数值低是预期：关键词检索不带依赖展开，链上 21 个字段只带出 3 个（coupon.status、custom_station.city，以及只扫码不下单那题的 order.status），起点后的指标也常缺席（如 scan_count_30d）——这就是多跳要填的缺口。检索或多跳改好后抬高 `test/retrieval-chain.test.ts` 的 `FLOOR`（现 0.20 / 0.34）并重记这里
 
 ```sh
 pnpm vitest run test/retrieval-chain.test.ts
