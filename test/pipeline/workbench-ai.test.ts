@@ -8,9 +8,9 @@ import { listAuditLogs } from '../../app/.server/audit';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { randomUUID } from 'node:crypto';
 import { assistantConversations, auditLogs, llmCalls, modelProviders, tasks } from '../../app/.server/db/schema';
-import { setLlmFetch } from '../../app/.server/llm';
+import { setLlmFetch, LlmError } from '../../app/.server/llm';
 import { uncitedNumbers } from '../../app/.server/interpretation-numbers';
-import { draftWorkbenchSql, interpretRequest, interpretResult, isDetail, previewInterpretation } from '../../app/.server/workbench-ai';
+import { draftWorkbenchSql, interpretRequest, interpretResult, isDetail, previewInterpretation, WorkbenchAiError } from '../../app/.server/workbench-ai';
 import { resetDb } from '../http/harness';
 import { listCatalog } from '../../app/.server/workbench';
 import { memberOf, onLake } from './fixtures';
@@ -82,6 +82,16 @@ describe('AI 起草 SQL', () => {
     platformDefault();
     fakeLlm(setLlmFetch, () => json({ query: 'SELECT 1' }));
     expect(await errorOf(draftWorkbenchSql(await analyst(), '每个城市的客户数'))).toMatch(/^422 /);
+  });
+
+  it('模型服务瞬时错误时 422，cause 带 transient 的 LlmError（#1597：结果评测靠它记 infraError 原样重跑）', async () => {
+    platformDefault();
+    fakeLlm(setLlmFetch, () => new Response('boom', { status: 500 }));
+    const e = await draftWorkbenchSql(await analyst(), '每个城市的客户数').then(() => null, (err: unknown) => err) as WorkbenchAiError;
+    expect(e).toBeInstanceOf(WorkbenchAiError);
+    expect(e.status).toBe(422);
+    expect(e.cause).toBeInstanceOf(LlmError);
+    expect((e.cause as LlmError).transient).toBe(true);
   });
 
   it.each([

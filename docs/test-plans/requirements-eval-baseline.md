@@ -187,7 +187,7 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 
 ## 结果评测（#1557）
 
-对话评测量「算出来的数对不对」的第二步：不只是看计划的模式与状态，还把助手 `draft_query` 计划填进工作台的 SQL 放到 fmcglab 测试租户（真实目录、真实湖）上执行，和真值库算出的期望比对。题集、金标与真值 SQL 在 `scripts/eval-answers/cases.ts`，比对纯函数在 `scripts/eval-answers/compare.ts`（`test/eval-answers.test.ts` 有单元测试，不连库、不调模型），驱动是 `pnpm eval:answers`（`scripts/eval-answers.ts`）。
+对话评测量「算出来的数对不对」的第二步：不只是看计划的模式与状态，还把助手 `draft_query` 计划填进工作台的 SQL 放到 fmcglab 测试租户（真实目录、真实湖）上执行，和真值库算出的期望比对。题集、金标与真值 SQL 在 `scripts/eval-answers/cases.ts`，比对纯函数在 `scripts/eval-answers/compare.ts`（`test/eval-answers.test.ts` 有单元测试，不连库、不调模型），驱动是 `pnpm eval:answers`（`scripts/eval-answers.ts`）。`--entry=workbench`（#1597，ADR-0063）换第二个入口：同样的题直接走工作台 AI 起草（`draftWorkbenchSql`，ADR-0043），执行后与真值比对——后面给工作台加业务知识时，用它看有没有提升。
 
 ### 题目来源
 
@@ -206,11 +206,14 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 前提：开发库 `crm_platform` 里有租户 fmcglab（`scripts/fmcg-seed/setup.ts` 建好），且**湖与 `truth.duckdb` 属于同一轮造数**（重跑 `seed.ts` 后要重跑 `setup.ts` 重新入湖，否则两边对不上）。跑之前先把「已支付订单」的口径写进租户：`node --env-file=.env --import tsx scripts/fmcg-seed/setup.ts --tenant fmcglab --step knowledge`（#1569，重跑幂等）。环境变量要有 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`；缺模型、缺真值库或缺租户时打一句提示后退出（退出码 0），`.env` 由 `--env-file-if-exists` 自动带上。
 
 ```sh
-pnpm eval:answers --models=qwen4-max            # 每题 3 次；不传 --models 用 LLM_REASONING_MODEL 或 LLM_MODEL
+pnpm eval:answers --models=qwen4-max            # 助手入口（默认）：全部 8 题、每题 3 次；不传 --models 用 LLM_REASONING_MODEL 或 LLM_MODEL
+pnpm eval:answers --entry=workbench --models=qwen4-max   # 工作台 AI 入口（#1597）：默认 WORKBENCH_CASE_IDS 里的 4 题
 pnpm eval:answers --models=qwen4-max --cases=channel-amount-2609   # 只跑这几题（验证单个修复时控制费用）
 ```
 
-提问人是 `an@fmcglab.test`（analyst）。每题每次：`assistantTurn` 提问 → 本轮出了 `valid` 的 `draft_query` 计划但没调 `prefill_workbench` 时，像成员那样追一句「填入工作台」（带上 priorPlan，最多 1 次，报告记 `followUp`）→ `runQuery` 在湖上执行 SQL（120 秒超时，同一租户串行，同时只能有一个工作台查询）→ `compareResult` 与真值比。模型服务瞬时错误原样重跑（最多再跑 2 次），仍失败记 `infraError` 不进分母。每题打一行「选对 a/3 · 能执行 b/3 · 一致 c/3」，不一致的那几次另起一行写 reason 与 SQL 前 200 字；JSON 报告写到 `scripts/eval-requirements/out/<ISO 时间戳>-answers.json`（与对话评测同一个目录，不提交），每次运行记 `selected`、`sql`、`executed`、`error`、`matched`、`reason`、`followUp`。
+`--entry` 只认 `assistant`（默认）与 `workbench`，其他值报错（参数解析是 `scripts/eval-answers/args.ts` 的纯函数 `parseArgs`，有单元测试）。不给 `--entry` 时行为与报告里的现有字段都不变；报告多写一个 `entry` 字段标明这次跑的哪个入口。
+
+提问人是 `an@fmcglab.test`（analyst）。助手入口每题每次：`assistantTurn` 提问 → 本轮出了 `valid` 的 `draft_query` 计划但没调 `prefill_workbench` 时，像成员那样追一句「填入工作台」（带上 priorPlan，最多 1 次，报告记 `followUp`）→ `runQuery` 在湖上执行 SQL（120 秒超时，同一租户串行，同时只能有一个工作台查询）→ `compareResult` 与真值比。工作台入口（`--entry=workbench`）没有提问与追问：每题每次 `draftWorkbenchSql` 直接拿题面起草，执行与比对同一段；工作台没有对话、没选过条目，**不统计「选对条目」**——打印与 JSON 里都不出现这一项，每题只打「能执行 b/3 · 一致 c/3」；模型判断做不到、起草的 SQL 没过校验等 422 记成失败原因（`failed`），不中断整轮。两个入口共同的部分：模型服务瞬时错误原样重跑（最多再跑 2 次，工作台起草抛出的 `WorkbenchAiError` 带 `cause: LlmError`，#1597），仍失败记 `infraError` 不进分母；模型都走 reasoning 档（`workbench_draft` 与 assistant 同档，ADR-0055）。每题打一行（助手入口「选对 a/3 · 能执行 b/3 · 一致 c/3」，工作台入口去掉选对一段），不一致的那几次另起一行写 reason 与 SQL 前 200 字；JSON 报告写到 `scripts/eval-requirements/out/<ISO 时间戳>-answers.json`（与对话评测同一个目录，不提交），每次运行记 `selected`、`sql`、`executed`、`error`、`matched`、`reason`、`followUp`（`selected` 与 `followUp` 只有助手入口有，工作台的运行里不出这两个键）。
 
 ### 比对规则
 

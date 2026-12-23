@@ -1,10 +1,13 @@
 // test/eval-answers.test.ts —— 结果评测（#1557）：比对函数 compareResult 是纯函数（容差 0.5%、按维度值对齐、忽略行序与列名），
 // 多出来的列与 DECIMAL / BIGINT 字符串都照常比；ANSWER_CASES 正好 8 道、id 不重复、gold 非空；每道题的真值 SQL 对一个小的内存
 // DuckDB 夹具能跑通且结果带 dims / measures 列，其中渠道金额、大区金额、月份金额 3 题断言具体数——退款单、测试门店单、范围外月份的单、
-// 线上单（store_id 为 null）都被口径排除。不连 PG、不调模型、不读 scripts/fmcg-seed/out/（真值库不进仓库）
+// 线上单（store_id 为 null）都被口径排除。工作台入口（#1597）：WORKBENCH_CASE_IDS 的 4 道都在题集里；参数解析 parseArgs
+// （scripts/eval-answers/args.ts 纯函数）默认 assistant、--entry=workbench 解析、其他值抛错。不连 PG、不调模型、不读
+// scripts/fmcg-seed/out/（真值库不进仓库）
 import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ANSWER_CASES, type AnswerCase } from '../scripts/eval-answers/cases';
+import { parseArgs } from '../scripts/eval-answers/args';
+import { ANSWER_CASES, WORKBENCH_CASE_IDS, type AnswerCase } from '../scripts/eval-answers/cases';
 import { compareResult } from '../scripts/eval-answers/compare';
 
 const caseById = (id: string): AnswerCase => ANSWER_CASES.find(c => c.id === id)!;
@@ -89,6 +92,31 @@ describe('结果比对 compareResult（#1557 验收标准 2）', () => {
     const v = compareResult(CHANNEL_EXPECTED, actual([['miniapp', '甲'], ['tmall', '乙'], ['station', '丙']]));
     expect(v.ok).toBe(false);
     expect(v.reason).toBe('找不到与 amount 对得上的列');
+  });
+});
+
+// ---------- 工作台入口（#1597）：题集与参数解析 ----------
+describe('工作台入口（#1597 验收标准 1）', () => {
+  it('WORKBENCH_CASE_IDS 正好 4 道、不重复，都在 ANSWER_CASES 里', () => {
+    expect(WORKBENCH_CASE_IDS.length).toBe(4);
+    expect(new Set(WORKBENCH_CASE_IDS).size).toBe(4);
+    for (const id of WORKBENCH_CASE_IDS) expect(ANSWER_CASES.some(c => c.id === id), id).toBe(true);
+  });
+});
+
+describe('参数解析 parseArgs（#1597 验收标准 1）', () => {
+  it('不传参数时入口是 assistant，模型与题集都没指定', () => {
+    expect(parseArgs([])).toEqual({ entry: 'assistant', models: [], caseIds: [] });
+  });
+
+  it('--entry=workbench 解析；--models 与 --cases 按逗号拆开、去空白与空项；不认识的参数忽略', () => {
+    expect(parseArgs(['--entry=workbench'])).toEqual({ entry: 'workbench', models: [], caseIds: [] });
+    expect(parseArgs(['--entry=workbench', '--models=qwen4-max, qwen-plus ,', '--cases=channel-amount-2609,, channel-aov-2609', '--foo=bar']))
+      .toEqual({ entry: 'workbench', models: ['qwen4-max', 'qwen-plus'], caseIds: ['channel-amount-2609', 'channel-aov-2609'] });
+  });
+
+  it('--entry 是其他值时抛错，报错里写明只认哪两个', () => {
+    expect(() => parseArgs(['--entry=helper'])).toThrow(/assistant.*workbench/);
   });
 });
 

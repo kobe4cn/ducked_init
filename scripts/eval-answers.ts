@@ -1,9 +1,14 @@
 // scripts/eval-answers.ts —— 结果评测驱动（#1557）：对话评测量「算出来的数对不对」的第二步，在 fmcglab 测试租户（真实目录、
 // 真实湖）上逐题跑助手（每题 3 次），取它 draft_query 计划填进工作台的 SQL 在租户湖上执行，和真值库（scripts/fmcg-seed/out/truth.duckdb，
 // 与湖同一轮造数）算出的期望比对，记录 选对条目 / SQL 能执行 / 结果与真值一致 三项并写 JSON 报告。
-// 用法：pnpm eval:answers --models=qwen4-max [--cases=id1,id2]。缺模型环境变量、真值库或租户时打一句提示后退出（退出码 0）。
-// 每题每次的步骤：assistantTurn 提问 → 本轮出了 valid 的 draft_query 计划但没填工作台时，像成员那样追一句「填入工作台」
-// （priorPlan 带上，最多 1 次，报告记 followUp）→ runQuery 在湖上执行 → compareResult 与真值比 → goldHit 判选对条目；
+// --entry=workbench（#1597）改走工作台 AI 起草（draftWorkbenchSql，ADR-0043）：同样的题起草 → 执行 → 与真值比对，默认跑
+// WORKBENCH_CASE_IDS 的 4 道；工作台没有对话、没选过条目，不统计「选对条目」（打印与 JSON 都不出这一项），模型判断做不到（422）
+// 记成失败原因，不中断整轮。报告写明 entry；不给 --entry 时与原来完全一样。
+// 用法：pnpm eval:answers [--entry=assistant|workbench] --models=qwen4-max [--cases=id1,id2]。缺模型环境变量、真值库或租户时
+// 打一句提示后退出（退出码 0）。
+// 每题每次的步骤（助手入口）：assistantTurn 提问 → 本轮出了 valid 的 draft_query 计划但没调 prefill_workbench 时，像成员那样追一句
+// 「填入工作台」（priorPlan 带上，最多 1 次，报告记 followUp）→ runQuery 在湖上执行 → compareResult 与真值比 → goldHit 判选对条目；
+// 工作台入口没有追问这一步：draftWorkbenchSql 起草 → 执行与比对同一段共用。
 // 模型服务瞬时错误（#1508）原样重跑，最多再跑 2 次，仍失败记 infraError 不进分母。
 // 不能 import scripts/eval-requirements/conversation.ts：它的第一个 import 是 conversation-env，会把库切到测试库、湖切到临时目录
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -15,8 +20,10 @@ import { closeDb } from '../app/.server/db/client';
 import { LlmError } from '../app/.server/llm';
 import { tenantIdBySlug } from '../app/.server/tenants';
 import { runQuery, WorkbenchError } from '../app/.server/workbench';
+import { draftWorkbenchSql, WorkbenchAiError } from '../app/.server/workbench-ai';
 import { memberOf } from '../test/pipeline/fixtures';
-import { ANSWER_CASES, type AnswerCase } from './eval-answers/cases';
+import { parseArgs } from './eval-answers/args';
+import { ANSWER_CASES, WORKBENCH_CASE_IDS, type AnswerCase } from './eval-answers/cases';
 import { compareResult } from './eval-answers/compare';
 import { goldHit } from './eval-requirements/gold';
 
@@ -30,21 +37,21 @@ const TRUTH = join(import.meta.dirname, 'fmcg-seed', 'out', 'truth.duckdb');
 /** 发问用的页面（与产品一致，systemPrompt 只把它拼进提示） */
 const PAGE = { path: '/app/metrics', title: '指标' };
 
-/** 一次运行的记录（JSON 报告里每题一个数组；infraError 的运行不进分母） */
+/** 一次运行的记录（JSON 报告里每题一个数组；infraError 的运行不进分母）。selected 与 followUp 只有助手入口有
+ *  （工作台没有对话、没选过条目，#1597），没参与时不出现在 JSON 里 */
 interface RunRecord {
-  selected: string[];
+  selected?: string[];
   sql: string | null;
   executed: boolean;
   error: string | null;
   matched: boolean;
   reason: string | null;
-  followUp: boolean;
+  followUp?: boolean;
   infraError?: string;
   failed?: string;
 }
 
 const lit = (s: string) => `'${s.replace(/'/g, "''")}'`;
-const argOf = (name: string) => ARGS.find(a => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? '';
 
 /** 一次运行的打印用状态（每题每次运行打一行） */
 function statusOf(r: RunRecord): string {
@@ -55,8 +62,20 @@ function statusOf(r: RunRecord): string {
   return r.matched ? '一致' : `不一致（${r.reason}）`;
 }
 
-/** 跑一次：提问（必要时追问「填入工作台」）→ 执行 → 比对 → 判选对条目 */
-async function runOnce(c: AnswerCase, actor: CurrentMember, truthRows: Record<string, unknown>[]): Promise<RunRecord> {
+/** 执行与比对（两个入口共用，#1597）：runQuery 在湖上执行 → compareResult 与真值比；WorkbenchError 记进 error 不往上抛 */
+async function executeAndCompare(actor: CurrentMember, sql: string, c: AnswerCase, truthRows: Record<string, unknown>[]) {
+  try {
+    const outcome = await runQuery(actor, sql, undefined, { timeoutMs: 120_000 });
+    const verdict = compareResult({ rows: truthRows, dims: c.dims, measures: c.measures }, { columns: outcome.columns, rows: outcome.rows });
+    return { executed: true, error: null, matched: verdict.ok, reason: verdict.reason ?? null };
+  } catch (e) {
+    if (e instanceof WorkbenchError) return { executed: false, error: e.message, matched: false, reason: null };
+    throw e;
+  }
+}
+
+/** 跑一次助手入口：提问（必要时追问「填入工作台」）→ 执行 → 比对 → 判选对条目 */
+async function runOnceAssistant(c: AnswerCase, actor: CurrentMember, truthRows: Record<string, unknown>[]): Promise<RunRecord> {
   try {
     let turn = await assistantTurn(actor, [{ role: 'user', content: c.question }], PAGE);
     let followUp = false;
@@ -85,20 +104,7 @@ async function runOnce(c: AnswerCase, actor: CurrentMember, truthRows: Record<st
       r.error = 'no_sql';
       return r;
     }
-    try {
-      const outcome = await runQuery(actor, turn.workbenchSql, undefined, { timeoutMs: 120_000 });
-      r.executed = true;
-      const verdict = compareResult({ rows: truthRows, dims: c.dims, measures: c.measures }, { columns: outcome.columns, rows: outcome.rows });
-      r.matched = verdict.ok;
-      r.reason = verdict.reason ?? null;
-    } catch (e) {
-      if (e instanceof WorkbenchError) {
-        r.error = e.message;
-        return r;
-      }
-      throw e;
-    }
-    return r;
+    return { ...r, ...await executeAndCompare(actor, turn.workbenchSql, c, truthRows) };
   } catch (e) {
     if (e instanceof AssistantError) {
       // 422 的 cause 是 transient 的 LlmError 时同样是瞬时错误（#1508）：记 infraError 交给驱动重跑；其余记 failed
@@ -111,9 +117,30 @@ async function runOnce(c: AnswerCase, actor: CurrentMember, truthRows: Record<st
   }
 }
 
+/** 跑一次工作台入口（#1597）：draftWorkbenchSql 起草 → 执行 → 比对。没有对话与选条目，selected / followUp 不进记录；
+ *  模型判断做不到、SQL 没过校验等 422 记 failed 不中断整轮；cause 是 transient 的 LlmError（#1597 起带出）是瞬时错误，记 infraError 交驱动重跑 */
+async function runOnceWorkbench(c: AnswerCase, actor: CurrentMember, truthRows: Record<string, unknown>[]): Promise<RunRecord> {
+  const base = { sql: null as string | null, executed: false, error: null as string | null, matched: false, reason: null as string | null };
+  try {
+    const { sql } = await draftWorkbenchSql(actor, c.question);
+    return { ...base, sql, ...await executeAndCompare(actor, sql, c, truthRows) };
+  } catch (e) {
+    if (e instanceof WorkbenchAiError) {
+      const cause = e.cause;
+      if (cause instanceof LlmError && cause.transient) return { ...base, infraError: cause.message };
+      return { ...base, failed: e.message };
+    }
+    throw e;
+  }
+}
+
 async function main(): Promise<void> {
   const startedAt = new Date();
   const started = Date.now();
+  // 参数先解析（纯函数，#1597）：--entry 不认的值直接报错，不等到连了库才失败
+  const { entry, models: wantedModels, caseIds } = parseArgs(ARGS);
+  const unknown = caseIds.filter(id => !ANSWER_CASES.some(c => c.id === id));
+  if (unknown.length) throw new Error(`没有这些结果评测题：${unknown.join('、')}`);
   // 前置检查：缺哪样都打一句提示后退出，不报错（退出码保持 0）
   const missing = ['LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY'].filter(k => !process.env[k]);
   if (missing.length) {
@@ -130,14 +157,13 @@ async function main(): Promise<void> {
     return;
   }
   const actor = await memberOf(tenantId, `an@${TENANT}.test`, 'analyst');
-  const modelsArg = argOf('models');
-  const models = modelsArg
-    ? modelsArg.split(',').map(m => m.trim()).filter(Boolean)
+  const models = wantedModels.length
+    ? wantedModels
     : [process.env.LLM_REASONING_MODEL || process.env.LLM_MODEL || ''].filter(Boolean);
-  const wanted = argOf('cases').split(',').map(s => s.trim()).filter(Boolean);
-  const unknown = wanted.filter(id => !ANSWER_CASES.some(c => c.id === id));
-  if (unknown.length) throw new Error(`没有这些结果评测题：${unknown.join('、')}`);
-  const cases = wanted.length ? wanted.map(id => ANSWER_CASES.find(c => c.id === id)!) : ANSWER_CASES;
+  // 工作台入口默认只跑 WORKBENCH_CASE_IDS 的 4 道（#1597），助手入口照旧全部
+  const pool = entry === 'workbench' ? WORKBENCH_CASE_IDS : ANSWER_CASES.map(c => c.id);
+  const cases = (caseIds.length ? caseIds : [...pool]).map(id => ANSWER_CASES.find(c => c.id === id)!);
+  const runOnce = entry === 'workbench' ? runOnceWorkbench : runOnceAssistant;
 
   let instance: InstanceType<typeof DuckDBInstance> | null = null;
   let con: DuckDBConnection | null = null;
@@ -149,11 +175,11 @@ async function main(): Promise<void> {
     const truth = new Map<string, Record<string, unknown>[]>();
     for (const c of cases) truth.set(c.id, (await con.runAndReadAll(c.truthSql)).getRowObjectsJson() as Record<string, unknown>[]);
 
-    const report = { startedAt: startedAt.toISOString(), tenant: TENANT, models: [] as { model: string; cases: { id: string; question: string; runs: RunRecord[] }[] }[] };
+    const report = { startedAt: startedAt.toISOString(), entry, tenant: TENANT, models: [] as { model: string; cases: { id: string; question: string; runs: RunRecord[] }[] }[] };
     for (const model of models) {
-      // assistant 用途走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
+      // assistant 与 workbench_draft 两个用途都走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
       process.env.LLM_REASONING_MODEL = model;
-      console.log(`\n结果评测：模型 ${model}，${cases.length} 题 × 每题 ${RUNS} 次`);
+      console.log(`\n结果评测${entry === 'workbench' ? '（工作台入口，#1597）' : ''}：模型 ${model}，${cases.length} 题 × 每题 ${RUNS} 次`);
       const byCase: { id: string; question: string; runs: RunRecord[] }[] = [];
       let totHits = 0, totExecs = 0, totMatches = 0, totValid = 0;
       for (const c of cases) {
@@ -166,21 +192,24 @@ async function main(): Promise<void> {
             r = await runOnce(c, actor, truth.get(c.id)!);
           }
           runs.push(r);
-          console.log(`[${model}] ${c.id} 第 ${i} 次：选对 ${goldHit(r.selected, c.gold)} · ${statusOf(r)}${r.followUp ? ' · 追问过「填入工作台」' : ''}`);
+          const hitPrefix = entry === 'assistant' ? `选对 ${goldHit(r.selected ?? [], c.gold)} · ` : '';
+          console.log(`[${model}] ${c.id} 第 ${i} 次：${hitPrefix}${statusOf(r)}${r.followUp ? ' · 追问过「填入工作台」' : ''}`);
         }
         const valid = runs.filter(r => !r.infraError);
-        const hits = valid.filter(r => goldHit(r.selected, c.gold)).length;
+        const hits = entry === 'assistant' ? valid.filter(r => goldHit(r.selected ?? [], c.gold)).length : 0;
         const execs = valid.filter(r => r.executed).length;
         const matches = valid.filter(r => r.matched).length;
         const infra = runs.length - valid.length;
-        console.log(`[${model}] ${c.id}：选对 ${hits} / ${valid.length} · 能执行 ${execs} / ${valid.length} · 一致 ${matches} / ${valid.length}${infra ? `（基础设施错误 ${infra} 次，未判定）` : ''}`);
+        const hitPrefix = entry === 'assistant' ? `选对 ${hits} / ${valid.length} · ` : '';
+        console.log(`[${model}] ${c.id}：${hitPrefix}能执行 ${execs} / ${valid.length} · 一致 ${matches} / ${valid.length}${infra ? `（基础设施错误 ${infra} 次，未判定）` : ''}`);
         for (const r of valid.filter(r => !r.matched)) {
           console.log(`[${model}] ${c.id} 不一致：${r.reason ?? r.error ?? '—'}${r.sql ? `；SQL：${r.sql.slice(0, 200)}` : ''}`);
         }
         byCase.push({ id: c.id, question: c.question, runs });
         totHits += hits; totExecs += execs; totMatches += matches; totValid += valid.length;
       }
-      console.log(`[${model}] 合计：选对 ${totHits} / ${totValid} · 能执行 ${totExecs} / ${totValid} · 一致 ${totMatches} / ${totValid}`);
+      const hitPrefix = entry === 'assistant' ? `选对 ${totHits} / ${totValid} · ` : '';
+      console.log(`[${model}] 合计：${hitPrefix}能执行 ${totExecs} / ${totValid} · 一致 ${totMatches} / ${totValid}`);
       report.models.push({ model, cases: byCase });
     }
 
