@@ -8,7 +8,8 @@ import { buildCatalog, type CatalogInput } from '../app/.server/catalog';
 import { SCORE_GAP, judgeAmbiguity } from '../app/.server/catalog/ambiguity';
 import { deriveProjection } from '../app/.server/catalog/projection';
 import { rank, type Ranked } from '../app/.server/catalog/rank';
-import type { Claim } from '../app/.server/knowledge/catalog';
+import type { Claim, Knowledge } from '../app/.server/knowledge/catalog';
+import type { Concept } from '../app/.server/knowledge/concepts';
 
 const SPACE = '00000000-0000-0000-0000-00000000000a';
 
@@ -167,5 +168,108 @@ describe('歧义判定 judgeAmbiguity()', () => {
     expect(judgeAmbiguity(expandOnly, c, '营收')).toEqual({
       ambiguous: false, groups: [], defaults: [], named: [{ term: '营收', candidates: ['metric:rev_a'] }],
     });
+  });
+});
+
+describe('业务概念参与一词多义（ADR-0063）', () => {
+  const VIP = '00000000-0000-4000-8000-000000000003';
+  /** 一行概念（照 test/catalog.test.ts 的 concept() 辅助：目录只用 conceptId、名称、定义、关联与需复核） */
+  const concept = (over: Partial<Concept & { needsReview: boolean }> = {}): Concept & { needsReview: boolean } => ({
+    id: '00000000-0000-4000-8000-00000000000f', tenantId: 'acme', conceptId: VIP, name: '营收', definition: '卖货收进来的钱',
+    relatedIds: [], basedOn: [], createdByEmail: 'an@acme.com', createdAt: new Date(0), retiredAt: null, retiredByEmail: null,
+    needsReview: false, ...over,
+  });
+  const TAG_YAML = 'metric: rev\nrules:\n  - { value: high, when: { gte: 1000 } }\ndefault: low\ndescription: 客户消费等级\n';
+  /** 目录：指标（defs，键对 yaml）与标签（tags，键即名称）各挂别名，defaults 给指标加词的默认指向，concepts 加业务概念 */
+  const catalogWith = (
+    concepts: CatalogInput['concepts'],
+    opts: { defs?: [string, Key][]; tags?: string[]; metricAlias?: string; tagAlias?: string; defaults?: Record<string, string[]> } = {},
+  ) => {
+    const defs = opts.defs ?? [['rev', 'item_by_order_time'] as [string, Key]];
+    const input: CatalogInput = {
+      definitions: [
+        ...defs.map(([key, y]) => ({ kind: 'metric' as const, key, version: 1, yaml: yaml[y], spaceId: SPACE })),
+        ...(opts.tags ?? []).map(key => ({ kind: 'tag' as const, key, version: 1, yaml: TAG_YAML, spaceId: SPACE })),
+      ],
+      knowledge: { byTarget: new Map([
+        ...defs.map(([key]): [string, Knowledge] => [`metric:${key}`, { aliases: [opts.metricAlias ?? '营收'], ...(opts.defaults?.[key] && { termDefaults: opts.defaults[key] }) }]),
+        ...(opts.tags ?? []).map((key): [string, Knowledge] => [`tag:${key}`, { aliases: [opts.tagAlias ?? '营收'] }]),
+      ]) },
+      concepts,
+    };
+    return buildCatalog(input);
+  };
+
+  it('概念名也是不在关联里的指标别名：判为歧义，候选概念在前、按 ranked 名次，diffs 只有含义，追问问指的是哪一个；词不再收进 named', () => {
+    const c = catalogWith([concept()]);
+    const a = judgeAmbiguity(ranked(c, '营收'), c, '营收');
+    expect(a.ambiguous).toBe(true);
+    expect(a.groups).toHaveLength(1);
+    expect(a.groups[0]!.term).toBe('营收');
+    expect(a.groups[0]!.candidates).toEqual([`concept:${VIP}`, 'metric:rev']);
+    expect(a.groups[0]!.diffs).toEqual([{ dimension: 'meaning', label: '含义', values: {
+      [`concept:${VIP}`]: '业务概念：卖货收进来的钱', 'metric:rev': '指标：rev',
+    } }]);
+    expect(a.groups[0]!.questions).toEqual(['营收指的是业务概念：卖货收进来的钱还是指标：rev？']);
+    expect(a.defaults).toEqual([]);
+    expect(a.named).toBeUndefined();
+  });
+
+  it('指标在概念的关联条目里时不算歧义：单候选指标词照收进 named', () => {
+    const c = catalogWith([concept({ relatedIds: ['metric:rev'] })]);
+    expect(judgeAmbiguity(ranked(c, '营收'), c, '营收')).toEqual({
+      ambiguous: false, groups: [], defaults: [], named: [{ term: '营收', candidates: ['metric:rev'] }],
+    });
+  });
+
+  it('不关联的指标恰好设了这个词的默认指向：不追问，记进 defaults', () => {
+    const c = catalogWith([concept()], { defaults: { rev: ['营收'] } });
+    expect(judgeAmbiguity(ranked(c, '营收'), c, '营收')).toEqual({
+      ambiguous: false, groups: [], defaults: [{ term: '营收', entryId: 'metric:rev' }],
+    });
+  });
+
+  it('概念加不关联的同名标签也歧义，标签取值带说明；两个同名标签之间仍不判定（与改前一致）', () => {
+    // 标签名与查询词相同会在 rank 里盖过指标的别名命中（名称跨度），所以这一组把指标别名换开，只看概念与标签
+    const c = catalogWith([concept()], { metricAlias: '订单量', tags: ['营收'] });
+    const a = judgeAmbiguity(ranked(c, '营收'), c, '营收');
+    expect(a.ambiguous).toBe(true);
+    expect(a.groups[0]!.candidates).toEqual([`concept:${VIP}`, 'tag:营收']);
+    expect(a.groups[0]!.diffs[0]!.values['tag:营收']).toBe('标签：营收，客户消费等级');
+    expect(a.groups[0]!.questions).toEqual(['营收指的是业务概念：卖货收进来的钱还是标签：营收，客户消费等级？']);
+    const noConcept = catalogWith([], { tags: ['t1', 't2'] });
+    expect(judgeAmbiguity(ranked(noConcept, '营收'), noConcept, '营收')).toEqual({
+      ambiguous: false, groups: [], defaults: [], named: [{ term: '营收', candidates: ['metric:rev'] }],
+    });
+  });
+
+  it('概念需复核或没写定义时，含义取值写「（定义待复核）」/「（未写定义）」', () => {
+    for (const [over, text] of [
+      [{ needsReview: true }, `业务概念：营收（定义待复核）`],
+      [{ needsReview: true, definition: null }, `业务概念：营收（定义待复核）`],
+      [{ definition: null }, `业务概念：营收（未写定义）`],
+    ] as const) {
+      const c = catalogWith([concept(over)]);
+      expect(judgeAmbiguity(ranked(c, '营收'), c, '营收').groups[0]!.diffs[0]!.values[`concept:${VIP}`], text).toBe(text);
+    }
+  });
+
+  it('词已进原有指标组时概念组照样加：两组 term 相同、候选不同，调用方按组展示；词不重复收进 named', () => {
+    const c = catalogWith([concept()], { defs: [['rev_a', 'item_by_order_time'], ['rev_b', 'item_by_paid_time']] });
+    const a = judgeAmbiguity(ranked(c, '营收'), c, '营收');
+    expect(a.ambiguous).toBe(true);
+    expect(a.groups).toHaveLength(2);
+    expect([...a.groups[0]!.candidates].sort()).toEqual(['metric:rev_a', 'metric:rev_b']);
+    expect(a.groups[1]!.term).toBe('营收');
+    expect(a.groups[1]!.candidates).toEqual([`concept:${VIP}`, 'metric:rev_a', 'metric:rev_b']);
+    expect(a.groups[1]!.diffs.map(d => d.dimension)).toEqual(['meaning']);
+    expect(a.named).toBeUndefined();
+  });
+
+  it('词不分大小写：概念名 GMV、指标别名 gmv 也算同一个词，term 取概念原文', () => {
+    const c = catalogWith([concept({ name: 'GMV' })], { metricAlias: 'gmv' });
+    const a = judgeAmbiguity(ranked(c, 'GMV'), c, 'GMV');
+    expect(a.groups[0]!.term).toBe('GMV');
+    expect(a.groups[0]!.candidates).toEqual([`concept:${VIP}`, 'metric:rev']);
   });
 });
