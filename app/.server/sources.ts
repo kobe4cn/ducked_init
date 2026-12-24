@@ -289,6 +289,7 @@ export async function confirmedTables(tenantId: string, sourceId: string) {
       keyConfirmedBy: key ? c.keyConfirmedByEmail : null,
       softDelete,
       softDeleteConfirmedBy: softDelete ? c.softDeleteConfirmedByEmail : null,
+      upsertOnly: c.upsertOnly,
     }];
   });
   return { latest, listing, tables, profiledAt };
@@ -298,17 +299,19 @@ export async function confirmedTables(tenantId: string, sourceId: string) {
  * 要同步的表：同步范围内、已经采集过的表中，成员确认了水位线字段（且该字段在最近一次采集中仍是候选）的按水位线增量同步，
  * 没有水位线候选、以及只有创建时间候选（只追加的表，确认前照常全量比对，#1404）的全量比对；
  * 有更新时间 / 自增主键候选、待确认的表不同步。源端已不存在、账号读不了的表不同步。
- * 带成员声明的业务主键与软删除字段，以及是否是全量比对的大表（默认每天同步一次）
+ * 带成员声明的业务主键与软删除字段、再次上传标记（upsert_only，只在有主键时带上，ADR-0037），以及是否是全量比对的大表（默认每天同步一次）
  */
 export async function syncTables(tenantId: string, sourceId: string): Promise<{ param: SyncTableParam; large: boolean }[]> {
   const { tables } = await confirmedTables(tenantId, sourceId);
-  return tables.flatMap(({ table, watermark, key, softDelete }) => {
+  return tables.flatMap(({ table, watermark, key, softDelete, upsertOnly }) => {
     if (awaitsWatermark(table, watermark?.column ?? null)) return [];
     const param: SyncTableParam = {
       name: table.name,
       ...(watermark && { column: watermark.column, kind: watermark.kind }),
       ...(key && { key }),
       ...(softDelete && { softDelete }),
+      // 再次上传（ADR-0037）只对有主键的表生效：没有主键时走整行多重集比对，跳过删除没有意义
+      ...((table.primaryKey?.length || key) && upsertOnly && { upsertOnly: true }),
     };
     return [{ param, large: isLarge(table, watermark?.column ?? null) }];
   });
