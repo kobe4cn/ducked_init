@@ -242,10 +242,11 @@ describe('Sandcastle 偶发失败开不开票 flakyTriage / flakyEnvironmental',
 });
 
 describe('Sandcastle 选模式评测门槛 needsPlanEval / gateEvalEnv', () => {
-  it('needsPlanEval：改到助手工具、对话循环、计划校验或 scripts/eval-requirements 下都命中', () => {
+  it('needsPlanEval：改到助手工具、对话循环、计划校验、知识上下文或 scripts/eval-requirements 下都命中', () => {
     expect(needsPlanEval(['app/routes/x.tsx', 'app/.server/assistant/tools.ts'])).toBe(true);
     expect(needsPlanEval(['app/.server/assistant/loop.ts'])).toBe(true);
     expect(needsPlanEval(['app/.server/catalog/plan.ts'])).toBe(true);
+    expect(needsPlanEval(['app/.server/catalog/knowledge-context.ts'])).toBe(true);
     expect(needsPlanEval(['scripts/eval-requirements/baseline.ts'])).toBe(true);
     expect(needsPlanEval(['scripts/eval-requirements/conversation.ts'])).toBe(true);
   });

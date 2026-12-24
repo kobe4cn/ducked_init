@@ -188,14 +188,15 @@ export const flakyTickets = (
 };
 
 /**
- * 选模式评测门槛的触发条件（#1444，决议 #1429 第 6 条）：改到助手工具、对话循环、计划校验，
- * 或评测脚本本身（含基线目录）时，合并门槛在原有测试后面再跑一遍对话评测。test/ 下的文件不命中：
- * 三个精确路径都在 app/ 下、前缀是 scripts/eval-requirements，只改测试本来就沾不上。
+ * 选模式评测门槛的触发条件（#1444，决议 #1429 第 6 条）：改到助手工具、对话循环、计划校验、知识上下文公共模块
+ * （助手与起草的检索都走它，ADR-0063），或评测脚本本身（含基线目录）时，合并门槛在原有测试后面再跑一遍对话评测。
+ * test/ 下的文件不命中：四个精确路径都在 app/ 下、前缀是 scripts/eval-requirements，只改测试本来就沾不上。
  */
 const PLAN_EVAL_PATHS = new Set([
   "app/.server/assistant/tools.ts",
   "app/.server/assistant/loop.ts",
   "app/.server/catalog/plan.ts",
+  "app/.server/catalog/knowledge-context.ts",
 ]);
 export const needsPlanEval = (changed: string[]): boolean =>
   changed.some((p) => PLAN_EVAL_PATHS.has(p) || p.startsWith("scripts/eval-requirements"));
