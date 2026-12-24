@@ -272,6 +272,18 @@ describe('业务概念参与一词多义（ADR-0063）', () => {
     expect(a.defaults).toEqual([{ term: '营收', entryId: 'metric:rev_a' }]);
   });
 
+  it('原有指标组已点名排除到只剩一个（narrowed）时，概念组不看默认指向、照样按含义追问（点名 > 默认，ADR-0056）', () => {
+    const c = catalogWith([concept()], { defs: [['rev_a', 'item_by_order_time'], ['rev_b', 'item_by_paid_time']], defaults: { rev_a: ['营收'] } });
+    const q = '按支付时间的营收';
+    const a = judgeAmbiguity(ranked(c, q), c, q);
+    expect(a.narrowed).toEqual([{ term: '营收', entryId: 'metric:rev_b' }]);
+    expect(a.defaults).toEqual([]);
+    expect(a.ambiguous).toBe(true);
+    expect(a.groups).toHaveLength(1);
+    expect(a.groups[0]!.candidates[0]).toBe(`concept:${VIP}`);
+    expect(a.groups[0]!.diffs.map(d => d.dimension)).toEqual(['meaning']);
+  });
+
   it('词不分大小写：概念名 GMV、指标别名 gmv 也算同一个词，term 取概念原文', () => {
     const c = catalogWith([concept({ name: 'GMV' })], { metricAlias: 'gmv' });
     const a = judgeAmbiguity(ranked(c, 'GMV'), c, 'GMV');
