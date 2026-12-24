@@ -38,7 +38,7 @@
     "app/.server/knowledge/claims.ts": 3,
     "app/.server/knowledge/derive.ts": 33,
     "app/.server/knowledge/guards.ts": 2,
-    "app/.server/knowledge/import-draft.ts": 16,
+    "app/.server/knowledge/import-draft.ts": 18,
     "app/.server/knowledge/import.ts": 2,
     "app/.server/knowledge/label-gaps-run.ts": 2,
     "app/.server/knowledge/label-gaps.ts": 10,

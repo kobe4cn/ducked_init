@@ -284,7 +284,8 @@ const normAlias = (content: unknown): string => {
 };
 
 /** 落库前兜底（#953）：提示词虽然写了不要再提，模型仍可能换个说法重复提出，这里保证不落库——目标已有待处理的 note、
- *  同类型的待处理 claim，或与待处理 / 已拒绝的别名相同的 alias（去空白、不分大小写）就跳过；subject 仍靠指纹（目标是邻接条目）。
+ *  同类型的待处理 claim，或与待处理 / 已拒绝的别名相同的 alias（去空白、不分大小写）就跳过；concept 同目标（concept-new:<小写名称>）
+ *  已有待处理的也跳过（#1610）；subject 仍靠指纹（目标是邻接条目）。
  *  快照是生成前查到的，模型应答期间别人新建的提案查不到；跳过的条数由调用方计进 existing */
 export function dropPending(
   inputs: ProposalInput[], proposalsByTarget: Map<string, ProposalBrief[]>,
@@ -304,6 +305,9 @@ export function dropPending(
     } else if (input.kind === 'alias') {
       const alias = normAlias(input.content);
       if (alias !== '' && briefs.some(b => b.kind === 'alias' && normAlias(b.content) === alias)) { skipped++; continue; }
+    } else if (input.kind === 'concept') {
+      // 同目标（concept-new:<小写名称>）已有待处理的概念提案就跳过（#1610）：否则同一来源每解析一次就多一条重复提案；已拒绝的不挡
+      if (briefs.some(b => b.status === 'proposed' && b.kind === 'concept')) { skipped++; continue; }
     }
     kept.push(input);
   }

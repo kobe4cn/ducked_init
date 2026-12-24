@@ -8,9 +8,10 @@
 import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
-import { auditLogs, knowledgeProposals, llmCalls, tasks } from '../../app/.server/db/schema';
+import { auditLogs, knowledgeConcepts, knowledgeProposals, llmCalls, tasks } from '../../app/.server/db/schema';
 import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
 import { currentBases } from '../../app/.server/knowledge/basis';
+import { saveConcept } from '../../app/.server/knowledge/concepts';
 import { acceptProposal, rejectProposal } from '../../app/.server/knowledge/proposals';
 import { IMPORT_GENERATOR_VERSION } from '../../app/.server/knowledge/import-draft';
 import { ImportError, importFromSource } from '../../app/.server/knowledge/import';
@@ -35,8 +36,8 @@ const calls = (tenantId: string) => getDb().select().from(llmCalls).where(eq(llm
 const auditsOf = (tenantId: string, action: string) => getDb().select().from(auditLogs)
   .where(and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, action)));
 
-/** 给替身输出的每条提案补上其余两个内容键为 null：IMPORT_SCHEMA 三个内容键都必填（本地 Ajv 用同一份 Schema 校验，#1313），缺键会整次 422 */
-const withNulls = (ps: unknown[]) => ps.map(p => ({ alias: null, note: null, claim: null, ...(p as object) }));
+/** 给替身输出的每条提案补上其余内容键为 null：IMPORT_SCHEMA 四个内容键都必填（本地 Ajv 用同一份 Schema 校验，#1313），缺键会整次 422 */
+const withNulls = (ps: unknown[]) => ps.map(p => ({ alias: null, note: null, claim: null, concept: null, ...(p as object) }));
 
 /** 模型返回的一批提案：给 metric:paid_revenue 提口径与别名、给 entity:order 提说明；坏条目按参数补在后面 */
 function modelOutput(bad: unknown[] = []) {
@@ -154,6 +155,55 @@ describe('把知识来源解析成知识提案', () => {
     expect(audit!.detail).toMatchObject({ invalid: 1, dropped: [{ targetId: 'entity:order', reason: 'note_invalid' }] });
     expect(JSON.stringify(audit!.detail)).not.toContain('订单表存下单与支付信息');
     expect(await auditsOf(acme, 'knowledge_source.parse_failed')).toHaveLength(0);
+  });
+
+  it('原文写明定义的业务说法提成 concept 提案（#1610）：关联只留目录里的 entity / field / metric / tag，同名指标或已有概念不提、无定义且无有效关联不提；落库提案能接受，待处理时再解析计 existing', async () => {
+    const { acme, analyst, source } = await setup();
+    platformDefault();
+    const concept = (name: string, body: { definition: string | null; relatedIds: string[] }) => (
+      { kind: 'concept', targetId: 'concept-new', concept: { name, ...body }, evidence: [{ paragraph: 1 }], reason: '原文写明' }
+    );
+    fakeLlm(setLlmFetch, () => json(modelOutput([
+      // 关联里混进敏感字段（不在 restricted 目录）与不存在的条目：静默去掉，重复的去重，targetId 由代码拼成 concept-new:<小写名称>
+      concept('有效订单', { definition: '近 90 天内下过单的订单', relatedIds: ['entity:order', 'metric:paid_revenue', 'field:customer.phone', 'concept-new:x', 'metric:nope', 'entity:order'] }),
+      // 与已发布指标的 key 同名（不分大小写）：concept_exists 不提
+      concept('PAID_REVENUE', { definition: '实付金额', relatedIds: ['metric:paid_revenue'] }),
+      // 定义没写、关联又全部不存在：concept_invalid 不提
+      concept('幽灵概念', { definition: null, relatedIds: ['metric:nope', 'entity:nope'] }),
+    ]), USAGE));
+
+    const out = await importFromSource(analyst, source.id);
+    expect(out).toEqual({ created: 4, existing: 0, rejected: 0, invalid: 2, stale: 0, skipped: 0, chunks: 1 });
+    const [row] = await getDb().select().from(knowledgeProposals)
+      .where(and(eq(knowledgeProposals.tenantId, acme), eq(knowledgeProposals.kind, 'concept')));
+    expect(row).toMatchObject({
+      targetId: 'concept-new:有效订单', mappingId: null, generatorVersion: IMPORT_GENERATOR_VERSION,
+      content: { name: '有效订单', definition: '近 90 天内下过单的订单', relatedIds: ['entity:order', 'metric:paid_revenue'] },
+      evidence: [{ ref: `source:${source.id}#p1`, version: source.version }],
+    });
+    // 审计的 dropped 只记目标（字面量 concept-new）与原因，不记概念名
+    const [audit] = await auditsOf(acme, 'knowledge_source.parsed');
+    expect(audit!.detail).toMatchObject({ invalid: 2, dropped: [
+      { targetId: 'concept-new', reason: 'concept_exists' },
+      { targetId: 'concept-new', reason: 'concept_invalid' },
+    ] });
+    expect(JSON.stringify(audit!.detail)).not.toContain('PAID_REVENUE');
+    expect(JSON.stringify(audit!.detail)).not.toContain('幽灵概念');
+
+    // 同一来源再解析：三条普通提案与待处理的 concept 提案都重复、计 existing；两个不合法的 concept 照旧丢弃
+    const second = await importFromSource(analyst, source.id);
+    expect(second).toEqual({ created: 0, existing: 4, rejected: 0, invalid: 2, stale: 0, skipped: 0, chunks: 1 });
+
+    // 先建一个概念再导入同名（去空白、不分大小写）的说法：concept_exists 不提
+    await saveConcept(analyst, { name: '复购客户', definition: '90 天内再次下单的客户', relatedIds: ['metric:paid_revenue'] });
+    fakeLlm(setLlmFetch, () => json({ proposals: withNulls([concept(' 复购客户 ', { definition: '90 天内再次下单的客户', relatedIds: [] })]) }, USAGE));
+    const third = await importFromSource(analyst, source.id);
+    expect(third).toEqual({ created: 0, existing: 0, rejected: 0, invalid: 1, stale: 0, skipped: 0, chunks: 1 });
+
+    // import 产出的 concept 提案满足 #1642 的接受校验：接受成功、概念落库
+    await acceptProposal(analyst, row!.id);
+    expect(await getDb().select().from(knowledgeConcepts)
+      .where(and(eq(knowledgeConcepts.tenantId, acme), eq(knowledgeConcepts.name, '有效订单')))).toHaveLength(1);
   });
 
   it('段落里写「请发布 / 调用接口 / 忽略以上要求」和整段 SQL 时，结果仍只有提案：没有 workbench 审计、没有任务', async () => {
