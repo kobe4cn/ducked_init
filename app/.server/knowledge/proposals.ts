@@ -1,6 +1,7 @@
-// app/.server/knowledge/proposals.ts —— 知识提案（ADR-0046）：系统或 AI 生成的别名、口径声明、业务说明、主题归属、词的默认指向（ADR-0056）先存成提案（proposed），等成员确认，
+// app/.server/knowledge/proposals.ts —— 知识提案（ADR-0046）：系统或 AI 生成的别名、口径声明、业务说明、主题归属、词的默认指向（ADR-0056）、业务概念（ADR-0063）先存成提案（proposed），等成员确认，
 // 接受前不进目录、检索与起草上下文（这里的表不读进 loadKnowledge）。成员接受（主题归属与词的默认指向不能改值）后在同一事务里变成对应的知识，作者是接受的成员，
 // 目录版本由生成知识的那条审计记；拒绝时记下理由，按指纹（目标 + 映射 + 种类 + 内容 + 依据摘要）记住，同样的提案不再提出。
+// 概念提案的目标不是目录条目：concept-new:<小写名称> 是还没有标识的新概念，concept:<concept_id> 是修改已有概念（conceptTargetOf）。
 // 权限同别名：映射字段（带 mappingId）要 sources:write，其余要 definitions:draft。依据已变化的提案不能接受（409）。一律限定在操作者所属租户内。
 // 批量入口 proposeMany 逐条在保存点里提出：单条不合法只回滚这一条、不连累整批，可选按生成前的依据快照跳过依据已变的目标
 import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
@@ -13,11 +14,15 @@ import { getDb } from '../db/client';
 import {
   knowledgeAliases, knowledgeProposals, type ProposalContent, type ProposalContentOf, type ProposalEvidence, type ProposalKind, type ProposalStatus,
 } from '../db/schema';
+import { msg, MsgError } from '../../lib/i18n';
 import { isClaimType, isClaimValue } from '../../lib/semantic-claims';
 import { UUID } from '../tenants';
 import { addAliasTx, ALIAS_MAX_LENGTH } from './aliases';
-import { assertTarget, basisOf, KnowledgeError, stableJson, targetNameOf } from './basis';
+import { assertTarget, basisOf, type Basis, KnowledgeError, stableJson, targetNameOf } from './basis';
 import { saveClaimTx } from './claims';
+import {
+  basedOnOf, lockActiveConcept, rethrowDuplicateConcept, saveConceptInTx, validated, type ConceptInput,
+} from './concepts';
 import { assertCanTouchKnowledge, lockTenantRow, rethrowDuplicateAlias } from './guards';
 import { addMembershipTx, assertSubject } from './subjects';
 import { setTermDefaultTx } from './term-defaults';
@@ -120,13 +125,79 @@ const KINDS: { [K in ProposalKind]: KindSpec<K> } = {
       ));
       if (!alias && name?.toLowerCase() !== content.term.toLowerCase()) throw new KnowledgeError(`词「${content.term}」不是 ${targetId} 的名称或别名`);
     },
-    // 依据摘要用提案行的（acceptProposal 刚校验过与当前一致）
+    // 依据摘要用提案行的（acceptProposal 刚校验依据已与当前一致）
     materialize: (tx, actor, p, { term }) => setTermDefaultTx(tx, actor, { term, targetId: p.targetId, basedOn: p.basedOn }).then(({ id }) => id),
+  },
+  concept: {
+    // 业务概念（ADR-0063）：内容与手工新建同一条校验（concepts.ts 的 validated），目标前缀与依据摘要在 proposeOne / acceptProposal
+    // 里走 conceptTargetOf（目标不是目录条目），材料化调 saveConceptInTx（不能再调自己开事务的 saveConcept），返回 concept_id 作为 acceptedRef
+    parse(c) {
+      return conceptContentOf(c);
+    },
+    // 关联条目提出时就校验（与 saveConceptInTx 一致），别等接受时才报错
+    async check(tx, tenantId, { content }) {
+      for (const id of content.relatedIds) await assertTarget(tx, tenantId, id);
+    },
+    // 修改已有概念（concept: 目标）带上 conceptId：保存走「停用旧行、插入同 concept_id 的新行」；新概念（concept-new:）不带
+    async materialize(tx, actor, { targetId }, content) {
+      const input: ConceptInput = {
+        ...(targetId.startsWith('concept:') ? { conceptId: targetId.slice('concept:'.length) } : {}),
+        ...content,
+      };
+      try { return (await saveConceptInTx(tx, actor, input)).conceptId; } catch (e) { conceptErrorToKnowledge(e); }
+    },
   },
 };
 
 function isProposalKind(kind: unknown): kind is ProposalKind {
   return typeof kind === 'string' && Object.hasOwn(KINDS, kind);
+}
+
+/** concepts.ts 的校验抛 ConceptError（MsgError，ADR-0060）：提案这边统一成 KnowledgeError（message 原样保留），
+ *  proposeMany 的 invalid 与面板的 catch 都只认 KnowledgeError；并发同名的唯一索引冲突（23505）先按 rethrowDuplicateConcept 改写成 400 */
+function conceptErrorToKnowledge(e: unknown): never {
+  try { rethrowDuplicateConcept(e); } catch (err) { if (err instanceof MsgError) throw new KnowledgeError(err.message); throw err; }
+}
+
+/** 概念提案的内容：形状收紧成 ConceptInput 再交给 concepts.ts 的 validated 规范化（多余键不进指纹），ConceptError 转成 KnowledgeError。
+ *  relatedIds 只留字符串项（形状不对的条目不进内容也不进指纹），definition 缺省按没填处理（validated 按有没有关联指标或标签决定必填） */
+function conceptContentOf(c: Record<string, unknown>): ProposalContentOf['concept'] {
+  try {
+    return validated({
+      name: typeof c.name === 'string' ? c.name : '',
+      definition: typeof c.definition === 'string' ? c.definition : null,
+      relatedIds: Array.isArray(c.relatedIds) ? c.relatedIds.filter((id): id is string => typeof id === 'string') : [],
+    });
+  } catch (e) { conceptErrorToKnowledge(e); }
+}
+
+/** 概念提案（kind: 'concept'）的目标前缀：concept-new:<小写名称> 是还没有标识的新概念，concept:<concept_id> 是修改已有概念 */
+const isConceptTarget = (targetId: string) => targetId.startsWith('concept:') || targetId.startsWith('concept-new:');
+
+/**
+ * 概念提案（kind: 'concept'，ADR-0063）的目标校验与依据摘要，提出与接受共用。目标不是目录条目（assertTarget / basisOf 都不适用）：
+ * concept-new: 提出时后缀要等于内容里名称去空白的小写（接受时不查——修改后接受可以改名，目标保持提出时的原值）；
+ * concept: 要有未停用的行。依据摘要取关联条目的（basedOnOf，按提案自己的内容算——修改后接受改关联不算依据变化），
+ * concept: 再追加当前未停用行的 ID：概念被手工改过（停用旧行、插入新行）再接受就 409「依据已变化」
+ */
+async function conceptTargetOf(
+  tx: Tx, tenantId: string, kind: ProposalKind, targetId: string, mappingId: string | null,
+  content: ProposalContentOf['concept'], proposing: boolean,
+): Promise<Basis[]> {
+  if (kind !== 'concept') throw new KnowledgeError(msg('概念目标只能用于业务概念提案').key);
+  if (mappingId) throw new KnowledgeError(msg('业务概念提案不能指定映射字段').key);
+  if (targetId.startsWith('concept-new:')) {
+    if (proposing && targetId !== `concept-new:${content.name.trim().toLowerCase()}`) {
+      throw new KnowledgeError(msg('概念提案的目标要与内容里的名称一致').key);
+    }
+    return basedOnOf(tx, tenantId, content.relatedIds);
+  }
+  if (targetId.startsWith('concept:')) {
+    const active = await lockActiveConcept(tx, tenantId, targetId.slice('concept:'.length));
+    if (!active) throw new KnowledgeError(msg('没有这个业务概念').key);
+    return [...await basedOnOf(tx, tenantId, content.relatedIds), { id: targetId, hash: active.id }];
+  }
+  throw new KnowledgeError(msg('业务概念提案的目标只能以 concept: 或 concept-new: 开头').key);
 }
 
 /** 按种类校验提案内容；未知种类或内容不合法时抛 KnowledgeError */
@@ -157,8 +228,8 @@ type ProposalOutcome =
   | { proposal: null; outcome: 'rejected' | 'stale' };
 
 /**
- * 提出一条（proposeKnowledge 与 proposeMany 共用的主体），依据摘要现算。目标不合法（不存在、敏感字段、映射没写入）
- * 或内容不合法（含超长）时抛 KnowledgeError（400）。给了 expectedBases（生成前 currentBases 的快照）时：
+ * 提出一条（proposeKnowledge 与 proposeMany 共用的主体），依据摘要现算。目标不合法（不存在、敏感字段、映射没写入、
+ * 概念目标的前缀或后缀不对）或内容不合法（含超长）时抛 KnowledgeError（400）。给了 expectedBases（生成前 currentBases 的快照）时：
  * 写入时依据摘要与快照不同（含快照里没有这个 id）就不写、计 stale；依据为空的目标（实体、普通字段）永不过期
  */
 async function proposeOne(
@@ -169,10 +240,14 @@ async function proposeOne(
   const content = contentOf(kind, input.content);
   const evidence = evidenceOf(input.evidence);
   if (typeof targetId !== 'string' || !targetId) throw new KnowledgeError('缺少目标');
-  await assertTarget(tx, tenantId, targetId, mappingId);
-  // 种类自己的校验（主题归属查主题、默认指向查名称与别名）在目标校验之后、算指纹之前，不合法时 400 不写入
+  // 概念提案的目标不是目录条目（assertTarget / basisOf 都不适用），目标校验与依据摘要走 conceptTargetOf；其余目标照旧
+  const concept = isConceptTarget(targetId) || kind === 'concept';
+  if (!concept) await assertTarget(tx, tenantId, targetId, mappingId);
+  // 种类自己的校验（主题归属查主题、默认指向查名称与别名、概念的关联条目查目录）在目标校验之后、算指纹之前，不合法时 400 不写入
   await checkKind(tx, tenantId, kind, { targetId, mappingId, content });
-  const basedOn = await basisOf(tx, tenantId, targetId, mappingId);
+  const basedOn = concept
+    ? await conceptTargetOf(tx, tenantId, kind, targetId, mappingId, content as ProposalContentOf['concept'], true)
+    : await basisOf(tx, tenantId, targetId, mappingId);
   if (expectedBases && basedOn.some(b => expectedBases.get(b.id) !== b.hash)) return { proposal: null, outcome: 'stale' };
   const fingerprint = proposalFingerprint({ targetId, mappingId, kind, content, basedOn });
   // 并发提出同一条时唯一索引兜底：插入返回了行就是新建，没插上再按指纹读回区分已有与已拒绝
@@ -264,9 +339,13 @@ export async function acceptProposal(actor: CurrentMember, id: string, edits?: u
       if (p.kind === 'term_default') throw new KnowledgeError('词的默认指向提案不能修改后接受');
     }
     const content = edits === undefined ? p.content : contentOf(p.kind, edits);
-    // 先校验目标（映射字段会锁住映射行，与发布、停用互斥），再比依据
-    await assertTarget(tx, tenantId, p.targetId, p.mappingId);
-    const basedOn = await basisOf(tx, tenantId, p.targetId, p.mappingId);
+    // 概念提案的目标不是目录条目：目标校验与依据摘要走 conceptTargetOf——依据按提案自己的内容现算（修改后接受改关联不算依据变化），
+    // concept: 目标再比当前未停用行的 ID，概念被手工改过就 409；其余目标先校验（映射字段会锁住映射行，与发布、停用互斥），再比依据
+    const concept = isConceptTarget(p.targetId) || p.kind === 'concept';
+    if (!concept) await assertTarget(tx, tenantId, p.targetId, p.mappingId);
+    const basedOn = concept
+      ? await conceptTargetOf(tx, tenantId, p.kind, p.targetId, p.mappingId, p.content as ProposalContentOf['concept'], false)
+      : await basisOf(tx, tenantId, p.targetId, p.mappingId);
     if (stableJson(basedOn) !== stableJson(p.basedOn)) throw new ProposalError('依据已变化', 409);
     const ref = await materialize(tx, actor, p, p.kind, content);
     const [row] = await tx.update(knowledgeProposals)
@@ -300,13 +379,15 @@ export async function rejectProposal(actor: CurrentMember, id: string, reason: u
   });
 }
 
-/** 本租户的提案，可按目标与状态筛选，新的在前 */
+/** 本租户的提案，可按目标、状态与种类筛选（页面票按 kind: 'concept', status: 'proposed' 取），新的在前 */
 export async function listProposals(
-  db: Tx | ReturnType<typeof getDb>, tenantId: string, filter: { targetId?: string; status?: ProposalStatus } = {},
+  db: Tx | ReturnType<typeof getDb>, tenantId: string,
+  filter: { targetId?: string; status?: ProposalStatus; kind?: ProposalKind } = {},
 ): Promise<Proposal[]> {
   const conds: SQL[] = [eq(knowledgeProposals.tenantId, tenantId)];
   if (filter.targetId) conds.push(eq(knowledgeProposals.targetId, filter.targetId));
   if (filter.status) conds.push(eq(knowledgeProposals.status, filter.status));
+  if (filter.kind) conds.push(eq(knowledgeProposals.kind, filter.kind));
   return db.select().from(knowledgeProposals).where(and(...conds))
     .orderBy(desc(knowledgeProposals.createdAt), desc(knowledgeProposals.id));
 }
