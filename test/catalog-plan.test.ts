@@ -10,6 +10,7 @@ import { buildCatalog, type Catalog, type MetricEntry } from '../app/.server/cat
 import type { Ambiguity, AmbiguityGroup } from '../app/.server/catalog/ambiguity';
 import { planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan } from '../app/.server/catalog/plan';
 import { planCardView } from '../app/.server/assistant/plan-card';
+import type { Concept } from '../app/.server/knowledge/concepts';
 import type { Claim } from '../app/.server/knowledge/catalog';
 import { RETRIEVAL_CATALOG } from '../scripts/eval-requirements/retrieval-catalog';
 
@@ -229,6 +230,67 @@ describe('分析计划校验 validatePlan()：硬性检查', () => {
     const aliased = buildCatalog({ definitions: [definition], knowledge: { byTarget: new Map([['metric:rev', { aliases: ['营收'] }]]) } });
     expect(semanticHash(entryOf(withStats, 'entity:order'))).toBe(semanticHash(entryOf(plain, 'entity:order')));
     expect(semanticHash(entryOf(aliased, 'metric:rev'))).not.toBe(semanticHash(entryOf(plain, 'metric:rev')));
+  });
+
+  it('selected 里的业务概念返回 invalid：message 列出关联的指标 / 标签（名称与 id），没有关联时带 next 提示先起草；概念只在 excluded 或只作为检索结果不报错（#1638）', () => {
+    // 黄金集目录没有概念（评测租户也没有），目录手工拼：一条指标、一个标签、两个概念
+    const VIP = '00000000-0000-4000-8000-000000000001';
+    const BARE = '00000000-0000-4000-8000-000000000002';
+    const concept = (over: Partial<Concept & { needsReview: boolean }>): Concept & { needsReview: boolean } => ({
+      id: '00000000-0000-4000-8000-00000000000f', tenantId: 'acme', conceptId: VIP, name: '概念', definition: null,
+      relatedIds: [], basedOn: [], createdByEmail: 'an@acme.com', createdAt: new Date(0), retiredAt: null, retiredByEmail: null,
+      needsReview: false, ...over,
+    });
+    const c = buildCatalog({
+      definitions: [
+        { kind: 'metric', key: 'rev', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n', spaceId: SPACE },
+        { kind: 'tag', key: 'spender', version: 1, yaml: 'metric: rev\nrules:\n  - { value: high, when: { gte: 1000 } }\ndefault: low\n', spaceId: SPACE },
+      ],
+      concepts: [
+        concept({ conceptId: VIP, name: '高价值客户', definition: '近一年消费最多的客户', relatedIds: ['metric:rev', 'tag:spender'] }),
+        concept({ conceptId: BARE, name: '未关联概念', relatedIds: [] }),
+      ],
+    });
+    const conceptPlan = (id: string): AnalysisPlan => {
+      const e = entryOf(c, id);
+      return {
+        schemaVersion: 1, mode: 'reuse_result',
+        selected: [{ id, ...('version' in e ? { version: e.version } : {}), semanticHash: semanticHash(e) }],
+        request: { dimensions: [] }, steps: [], assumptions: [], questions: [],
+      };
+    };
+    const checkConcept = (plan: AnalysisPlan, retrieved: string[]) =>
+      validatePlan(plan, { catalog: c, retrieved: new Set(retrieved) });
+
+    // 有关联的指标与标签：message 列出名称与 id（概念在目录里、语义哈希也对，只报「不能当度量」这一条）
+    const related = checkConcept(conceptPlan(`concept:${VIP}`), [`concept:${VIP}`]);
+    expect(related.status).toBe('invalid');
+    expect(related.issues).toEqual([{
+      path: 'selected.0.id',
+      entryId: `concept:${VIP}`,
+      message: '「高价值客户」是业务概念，不能当作度量计算；请改选它关联的指标 rev（metric:rev）、标签 spender（tag:spender）',
+    }]);
+
+    // 没有关联的指标或标签：提示先起草（next 指向 draft_definition）
+    const bare = checkConcept(conceptPlan(`concept:${BARE}`), [`concept:${BARE}`]);
+    expect(bare.status).toBe('invalid');
+    expect(bare.issues).toEqual([{
+      path: 'selected.0.id',
+      entryId: `concept:${BARE}`,
+      message: '「未关联概念」是业务概念，还没有关联的指标或标签，不能计算',
+      next: expect.stringContaining('draft_definition'),
+    }]);
+
+    // 概念只在 excluded、或只作为检索结果没被选中：不因概念报错
+    const onlyExcluded = checkConcept(conceptPlan('metric:rev'), ['metric:rev', `concept:${VIP}`, `concept:${BARE}`]);
+    expect(onlyExcluded.status).toBe('valid');
+    expect(onlyExcluded.issues).toEqual([]);
+    const withExcluded = validatePlan(
+      { ...conceptPlan('metric:rev'), excluded: [{ id: `concept:${VIP}`, reason: '按含义追问后再定' }] },
+      { catalog: c, retrieved: new Set(['metric:rev', `concept:${VIP}`]) },
+    );
+    expect(withExcluded.status).toBe('valid');
+    expect(withExcluded.issues).toEqual([]);
   });
 });
 
