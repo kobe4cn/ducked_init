@@ -87,8 +87,9 @@ export const columnType = (raw: unknown): string | null => {
 };
 
 /**
- * 解析上传登记表单的 options 字段（每张表的读取选项，ADR-0037）：JSON 字符串 `{ "<表名>": { encoding, delim, header, skip, columns } }`，
- * 只允许一个键且必须是本次登记的表名。不合法抛 SourceError（400）；空串 / 未给返回 undefined
+ * 解析上传登记表单的 options 字段（每张表的读取选项，ADR-0037）：JSON 字符串 `{ "<表名>": { format, encoding, delim, header, skip, columns } }`，
+ * 只允许一个键且必须是本次登记的表名。不合法抛 SourceError（400）；空串 / 未给返回 undefined。
+ * format 是 parquet 时除 format 不许再带别的键、是 xlsx 时只许再带 header（列名与类型都在文件里），违反时按格式点名不支持的键
  */
 export function parseUploadOptions(json: string | undefined, table: string): Record<string, UploadReadOptions> | undefined {
   const raw = (json ?? '').trim();
@@ -106,7 +107,10 @@ export function parseUploadOptions(json: string | undefined, table: string): Rec
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new SourceError(`表 ${table} 的读取选项必须是对象`);
   const opts: UploadReadOptions = {};
   for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    if (key === 'encoding') {
+    if (key === 'format') {
+      if (v !== 'parquet' && v !== 'xlsx') throw new SourceError('format 只能是 parquet 或 xlsx');
+      opts.format = v;
+    } else if (key === 'encoding') {
       if (v !== 'utf-8' && v !== 'gbk') throw new SourceError('编码只能是 utf-8 或 gbk');
       opts.encoding = v;
     } else if (key === 'delim') {
@@ -137,6 +141,11 @@ export function parseUploadOptions(json: string | undefined, table: string): Rec
       throw new SourceError(`不支持的读取选项：${key}`);
     }
   }
+  // Parquet 的列类型取文件自带的、xlsx 读第一个工作表：除了 format（与 xlsx 的 header）不允许别的读取选项（ADR-0037）
+  const given = Object.keys(value as Record<string, unknown>).filter(k => k !== 'format');
+  const extra = opts.format === 'parquet' ? given : given.filter(k => k !== 'header');
+  if (opts.format === 'parquet' && extra.length) throw new SourceError(`Parquet 文件不支持读取选项：${extra[0]}`);
+  if (opts.format === 'xlsx' && extra.length) throw new SourceError(`Excel 文件不支持读取选项：${extra[0]}`);
   return { [table]: opts };
 }
 

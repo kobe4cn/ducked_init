@@ -1,5 +1,6 @@
-// app/.server/uploads.ts —— 文件上传数据源的文件（ADR-0037）：存在租户数据湖前缀的 _uploads/<上传目录 ID>/<表名>.csv。
-// 登记时解码识别原编码（UTF-8 严格解码失败再按 GBK），统一转成 UTF-8 文本存湖，原编码记进审计。
+// app/.server/uploads.ts —— 文件上传数据源的文件（ADR-0037）：存在租户数据湖前缀的 _uploads/<上传目录 ID>/<表名>.<扩展名>。
+// CSV 登记时解码识别原编码（UTF-8 严格解码失败再按 GBK），统一转成 UTF-8 文本存湖，原编码记进审计；
+// Parquet / xlsx 是二进制，原样写湖（#1646），按扩展名读（source-engine 的 uploadReader）。
 // 只在平台进程里写与删：对象存储用平台账号，本地目录直接写文件（按 isS3 分派，同 lake-storage.ts）。
 // 路径每次由当前数据湖前缀拼出，不存绝对 URI，迁移数据湖前缀后照样能读
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -10,7 +11,7 @@ import { lakeRow } from './lake';
 import { deleteLakeFiles, isS3 } from './lake-storage';
 import { platformS3 } from './s3-accounts';
 import { putObject } from './s3-client';
-import { lit, lockConfiguration, rows, uploadReader, type UploadReadOptions } from './pipeline/source-engine';
+import { lit, lockConfiguration, rows, uploadReader, type UploadFormat, type UploadReadOptions } from './pipeline/source-engine';
 import { columnType, SourceError } from './source-config';
 
 /** 上传的表名：会拼进文件路径与原始层表名，先校验再用，防路径穿越 */
@@ -49,15 +50,17 @@ export function decodeUpload(bytes: Uint8Array, encoding?: 'utf-8' | 'gbk'): { t
   throw new SourceError('文件不是 UTF-8 或 GBK 编码，请另存为 UTF-8 后再上传');
 }
 
-/** 把一张表的 CSV 写进上传目录，已存在时覆盖 */
-export async function storeUpload(tenantId: string, dir: string, table: string, text: string) {
+/** 把一张表的上传文件写进上传目录（CSV 是转码后的文本，Parquet / xlsx 原样写二进制），已存在时覆盖 */
+export async function storeUpload(tenantId: string, dir: string, table: string, body: string | Uint8Array, format: UploadFormat = 'csv') {
   if (!UPLOAD_DIR.test(dir) || !UPLOAD_TABLE.test(table)) throw new SourceError('上传目录或表名不合法');
-  const uri = `${await uploadDirUri(tenantId, dir)}${table}.csv`;
+  const uri = `${await uploadDirUri(tenantId, dir)}${table}.${format}`;
   if (isS3(uri)) {
-    await putObject(platformS3(), uri, text);
+    if (typeof body === 'string') await putObject(platformS3(), uri, body);
+    // new Uint8Array(body) 复制一份才满足 Blob 的类型（buffer 可能挂在 SharedArrayBuffer 上）；上传文件受租户配额限制，这点复制可以接受
+    else await putObject(platformS3(), uri, new Blob([new Uint8Array(body)]).stream(), body.byteLength);
   } else {
     await mkdir(dirname(uri), { recursive: true });
-    await writeFile(uri, text);
+    await writeFile(uri, body);
   }
 }
 

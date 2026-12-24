@@ -1,14 +1,16 @@
 // 数据源登记的流水线接缝：成员登记数据源（领域函数）→ 平台探测只读、加密保存凭据、列出表 → 选入同步范围后调度器派发采集任务 → 查看列统计与水位线候选
 import { createHash, randomUUID } from 'node:crypto';
-import { readdir, rm, symlink } from 'node:fs/promises';
+import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
+import { mkdtemp, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import pg from 'pg';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { sources, tasks } from '../../app/.server/db/schema';
 import { createDispatcher } from '../../app/.server/pipeline/dispatcher';
-import { openSource } from '../../app/.server/pipeline/source-engine';
+import { loadExcel, openSource, uploadReader } from '../../app/.server/pipeline/source-engine';
 import { loadSourceSpec, parseUploadOptions } from '../../app/.server/source-config';
 import { confirmKey, confirmWatermark, getSource, registerSource, SourceError, testSource, updateSource } from '../../app/.server/sources';
 import { bronzeSchema } from '../../app/.server/pipeline/sync-engine';
@@ -373,6 +375,95 @@ describe('文件上传数据源', () => {
     expect(rows).toEqual([{ id: '1', name: '张三' }, { id: '2', name: '李四' }, { id: '3', name: '王五' }]);
   });
 
+  it('uploadReader 按文件扩展名分派：.parquet 用 read_parquet（忽略选项）、.xlsx 用 read_xlsx（只拼 header）、.csv 照旧 read_csv', () => {
+    expect(uploadReader('/lake/_uploads/d/metrics.parquet')).toBe(`read_parquet('/lake/_uploads/d/metrics.parquet')`);
+    expect(uploadReader('/lake/_uploads/d/metrics.parquet', { format: 'parquet', encoding: 'gbk' })).toBe(`read_parquet('/lake/_uploads/d/metrics.parquet')`);
+    expect(uploadReader('/lake/_uploads/d/metrics.xlsx', { format: 'xlsx' })).toBe(`read_xlsx('/lake/_uploads/d/metrics.xlsx')`);
+    expect(uploadReader('/lake/_uploads/d/metrics.xlsx', { format: 'xlsx', header: true })).toBe(`read_xlsx('/lake/_uploads/d/metrics.xlsx', header=true)`);
+    expect(uploadReader('/lake/_uploads/d/metrics.csv')).toBe(`read_csv('/lake/_uploads/d/metrics.csv')`);
+    expect(uploadReader('/lake/_uploads/d/metrics.csv', { delim: ';', header: true, skip: 1 })).toBe(`read_csv('/lake/_uploads/d/metrics.csv', delim=';', header=true, skip=1)`);
+  });
+
+  it('上传目录里的 Parquet 与 CSV 表按扩展名分别用 read_parquet / read_csv 读：同一目录两张表都同步进原始层，Parquet 列类型与文件一致', async () => {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const dir = randomUUID();
+    // 进程内 DuckDB 生成 Parquet 样本，读成字节经 storeUpload 原样写湖（二进制不转码）
+    const tmp = await mkdtemp(join(tmpdir(), 'crm-parquet-'));
+    try {
+      const instance = await DuckDBInstance.create(':memory:');
+      const con = await instance.connect();
+      await con.run(`COPY (SELECT 1::BIGINT AS id, '张三' AS name, DATE '2026-10-01' AS d UNION ALL
+        SELECT 2::BIGINT, '李四', DATE '2026-10-02') TO '${join(tmp, 'metrics.parquet')}' (FORMAT parquet)`);
+      const bytes = await readFile(join(tmp, 'metrics.parquet'));
+      await storeUpload(acme, dir, 'metrics', bytes, 'parquet');
+      await storeUpload(acme, dir, 'other', 'id,label\n1,老客户\n2,新客户\n');
+      con.closeSync();
+      instance.closeSync();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+    const options = JSON.stringify({ metrics: { format: 'parquet' } });
+    const { id, tables } = await registerSource(engineer, { kind: 'upload', name: '上传的指标', dir, table: 'metrics', options });
+    expect(tables).toEqual(['metrics', 'other']);
+    await selectAllTables(engineer, id);
+    await createDispatcher({ maxWorkers: 2 }).runUntilIdle();
+
+    // Parquet 表的列类型取文件自带的（BIGINT / VARCHAR / DATE）；CSV 表照旧
+    const metrics = (await getSource(engineer, id)).tables.find(t => t.name === 'metrics')!;
+    expect(metrics).toMatchObject({ name: 'metrics', rows: 2, syncMode: 'full_compare', watermarkCandidates: [] });
+    expect(Object.fromEntries(metrics.columns.map(c => [c.name, c.type]))).toMatchObject({ id: 'BIGINT', name: 'VARCHAR', d: 'DATE' });
+
+    await syncSource(engineer, id);
+    await createDispatcher({ maxWorkers: 2 }).runUntilIdle();
+    const cols = await onLake<{ column_name: string; column_type: string }>(acme, `DESCRIBE "${bronzeSchema(id)}"."metrics"`);
+    expect(Object.fromEntries(cols.map(c => [c.column_name, c.column_type]))).toMatchObject({ id: 'BIGINT', name: 'VARCHAR', d: 'DATE' });
+    const lakeRows = await onLake<{ id: string; name: string; d: string }>(acme,
+      `SELECT id::VARCHAR AS id, name, d::VARCHAR AS d FROM "${bronzeSchema(id)}"."metrics" ORDER BY id`);
+    expect(lakeRows).toEqual([{ id: '1', name: '张三', d: '2026-10-01' }, { id: '2', name: '李四', d: '2026-10-02' }]);
+    const other = await onLake<{ id: string; label: string }>(acme, `SELECT id::VARCHAR AS id, label FROM "${bronzeSchema(id)}"."other" ORDER BY id`);
+    expect(other).toEqual([{ id: '1', label: '老客户' }, { id: '2', label: '新客户' }]);
+  });
+
+  it('上传的 xlsx（第一个工作表）以 format=xlsx 登记后同步进原始层；excel 扩展装不上时报「无法加载 excel 扩展」，不会静默跳过这张表', async () => {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const dir = randomUUID();
+    const tmp = await mkdtemp(join(tmpdir(), 'crm-xlsx-'));
+    try {
+      const instance = await DuckDBInstance.create(':memory:');
+      const con = await instance.connect();
+      await con.run(`INSTALL excel; LOAD excel;
+        COPY (SELECT '甲' AS region, 120.5 AS amount UNION ALL SELECT '乙', 80 AS amount) TO '${join(tmp, 'sales.xlsx')}' (FORMAT xlsx, HEADER true)`);
+      const bytes = await readFile(join(tmp, 'sales.xlsx'));
+      await storeUpload(acme, dir, 'sales', bytes, 'xlsx');
+      con.closeSync();
+      instance.closeSync();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+    const options = JSON.stringify({ sales: { format: 'xlsx' } });
+    const { id, tables } = await registerSource(engineer, { kind: 'upload', name: '上传的销售', dir, table: 'sales', options });
+    expect(tables).toEqual(['sales']);
+    await selectAllTables(engineer, id);
+    await createDispatcher({ maxWorkers: 2 }).runUntilIdle();
+
+    // read_xlsx 把数字推成 DOUBLE（ADR-0037 只要求读出第一个工作表的内容），列统计照常
+    const [sales] = (await getSource(engineer, id)).tables;
+    expect(sales).toMatchObject({ name: 'sales', rows: 2, syncMode: 'full_compare' });
+    expect(sales.columns.map(c => c.name)).toEqual(['region', 'amount']);
+
+    await syncSource(engineer, id);
+    await createDispatcher({ maxWorkers: 2 }).runUntilIdle();
+    const lakeRows = await onLake<{ region: string; amount: number }>(acme, `SELECT region, amount FROM "${bronzeSchema(id)}"."sales" ORDER BY amount`);
+    expect(lakeRows).toEqual([{ region: '乙', amount: 80 }, { region: '甲', amount: 120.5 }]);
+
+    // excel 扩展装不上（用 run 必抛的假 con 模拟）时报出原因，而不是跳过这张表
+    const boom = { run: async () => { throw new Error('network down'); } } as unknown as DuckDBConnection;
+    await expect(loadExcel(boom)).rejects.toThrow(/^无法加载 excel 扩展：/);
+    await expect(loadExcel(boom)).rejects.toThrow('network down');
+  });
+
   it('上传前预览识别 GBK 编码、分隔符、表头行与每列类型，返回前 20 行；用完的临时目录即删（ADR-0037）', async () => {
     const preview = await previewUpload(GBK_SIGNUPS_CSV, 'signups');
     expect(preview.encoding).toBe('gbk');
@@ -528,13 +619,16 @@ fields:
     expect(row.name).toBe('活动报名（2026 秋）');
   });
 
-  it('读取选项不合法（JSON 不合法、键不是本表、分隔符不是单个字符、skip 不是非负整数、列类型不在白名单）时不登记，抛 400', () => {
+  it('读取选项不合法（JSON 不合法、键不是本表、分隔符不是单个字符、skip 不是非负整数、列类型不在白名单、format 不是 parquet / xlsx 或带了该格式不支持的键）时不登记，抛 400', () => {
     // 空串 / 未给没有选项；合法的存成规范化后的形状（列类型大写）
     expect(parseUploadOptions(undefined, 'signups')).toBeUndefined();
     expect(parseUploadOptions('  ', 'signups')).toBeUndefined();
     expect(parseUploadOptions('{"signups":{"delim":";"}}', 'signups')).toEqual({ signups: { delim: ';' } });
     expect(parseUploadOptions('{"signups":{"columns":{"amount":"decimal(10,2)","at":"TIMESTAMP"}}}', 'signups'))
       .toEqual({ signups: { columns: { amount: 'DECIMAL(10,2)', at: 'TIMESTAMP' } } });
+    // format=parquet 只许 format 本身；format=xlsx 只许再带 header（#1646）
+    expect(parseUploadOptions('{"signups":{"format":"parquet"}}', 'signups')).toEqual({ signups: { format: 'parquet' } });
+    expect(parseUploadOptions('{"signups":{"format":"xlsx","header":false}}', 'signups')).toEqual({ signups: { format: 'xlsx', header: false } });
 
     const rejects = (json: string) => {
       try {
@@ -564,6 +658,13 @@ fields:
       ['{"signups":{"columns":{"":"VARCHAR"}}}', '列名不能为空'],
       ['{"signups":{"columns":{"a":"VARCHAR"," a":"BIGINT"}}}', '列名重复'],
       ['{"signups":{"quotechar":"x"}}', '不支持的读取选项'],
+      ['{"signups":{"format":"excel"}}', 'format 只能是 parquet 或 xlsx'],
+      ['{"signups":{"format":"csv"}}', 'format 只能是 parquet 或 xlsx'],
+      ['{"signups":{"format":true}}', 'format 只能是 parquet 或 xlsx'],
+      ['{"signups":{"format":"parquet","delim":";"}}', 'Parquet 文件不支持读取选项：delim'],
+      ['{"signups":{"format":"parquet","header":true,"skip":1}}', 'Parquet 文件不支持读取选项：header'],
+      ['{"signups":{"format":"xlsx","encoding":"gbk"}}', 'Excel 文件不支持读取选项：encoding'],
+      ['{"signups":{"format":"xlsx","columns":{"id":"BIGINT"}}}', 'Excel 文件不支持读取选项：columns'],
     ] as const) {
       const err = rejects(json);
       expect(err, json).toBeInstanceOf(SourceError);
