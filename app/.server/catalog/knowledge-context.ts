@@ -46,5 +46,5 @@ export async function knowledgeContext(actor: CurrentMember, query: string,
 }
 
 /** 实体条目的业务说明（#1569）：目录里带说明的实体条目，id → 说明原文 */
-export const entityNotes = (catalog: Catalog): Map<string, string> =>
+const entityNotes = (catalog: Catalog): Map<string, string> =>
   new Map(catalog.entries.flatMap(e => (e.kind === 'entity' && e.knowledge?.note ? [[e.id, e.knowledge.note] as const] : [])));
