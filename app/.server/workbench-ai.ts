@@ -1,6 +1,8 @@
 // app/.server/workbench-ai.ts —— 工作台 AI 起草 SQL（ADR-0043）：按成员此刻能读的目录（listCatalog：表、字段与类型，不含取值）请模型写一条只读 SQL，
 // 在只读挂载上按工作台白名单校验（checkDraftedSql，不执行），通过后只交给页面填进编辑框，由成员自己执行。
 // 提示里的结果层快照按任务归组、每个指标 / 标签 / 模板只给最新一张；目录太长时先略去结果层与沙箱，silver 与原始表最后才裁（catalogText）。
+// 表目录之后另有单独一节业务知识（workbench-knowledge，#1602）：按需求检索命中的实体、字段、指标、标签的说明、口径、别名与所属实体的说明，
+// 单独限 MAX_KNOWLEDGE_TOKENS 个 token、不占表目录的预算；它也不进审计。
 // 审计 workbench.ai_drafted 记 SQL 与是否通过校验，不记需求原文；模型判断做不到时（需要的表不在目录里、要写数据）422 给出它的原因，审计只记 { unsupported: true }；不自动重试。成功时可带模型的口径假设 notes（最多 MAX_NOTES 条）给页面列出，notes 不进审计。
 // 结果解读：成员确认后服务端按 SQL 重新执行（不信客户端传来的行），租户打开「发送脱敏样本」时把前 INTERPRET_ROWS 行发给模型服务，
 // 没打开时只发 SQL、列名与类型、行数和每列统计（按全部结果行算），不发任何行；结果列无法回溯到字段，
@@ -23,6 +25,7 @@ import { dataOnlyNotice } from './llm-prompts';
 import { normalizeWorkbenchSql, type WorkbenchResult } from './pipeline/workbench-engine';
 import { ALL_SENSITIVE } from './pipeline/sql-refs';
 import { checkDraftedSql, listCatalog, runQuery, WorkbenchError, type CatalogEntry, type QueryOutcome, type WorkbenchCatalog } from './workbench';
+import { workbenchKnowledge } from './workbench-knowledge';
 import { SNAPSHOT_TABLE } from './pipeline/task-contracts';
 import { templateOfKind } from './pipeline/templates';
 import { samplesAllowed } from './model-provider';
@@ -68,9 +71,10 @@ const NOTE = { metric: '指标', tag: '标签', template: '模板', latest: '最
 /**
  * 结果层写进提示的行：<种类>__<任务 ID> 的快照按本租户的 platform.tasks 归组（模板任务按 kind，gold.dsl 按 params.kind:params.key），
  * 每组只留 finished_at 最新、succeeded 的那张并在行尾注明是谁的最新快照；名字不是快照、查不到任务或任务没成功的表原样保留。
+ * refs 是归组键（metric:<键> / tag:<键>，模板不归）→ 最新那张的表引用，给业务知识段对表名用（#1602）；
  * 只用在提示里，listCatalog 的输出（目录树、补全）不变
  */
-async function goldSnapshots(tenantId: string, gold: WorkbenchCatalog['gold']): Promise<string[]> {
+async function goldSnapshots(tenantId: string, gold: WorkbenchCatalog['gold']): Promise<{ lines: string[]; refs: Map<string, string> }> {
   const taskIdOf = (e: CatalogEntry) => (SNAPSHOT_TABLE.test(`gold.${e.name}`) && UUID.test(e.name.slice(-36)) ? e.name.slice(-36) : undefined);
   const ids = gold.map(taskIdOf).filter((id): id is string => id !== undefined);
   const found = ids.length
@@ -97,11 +101,16 @@ async function goldSnapshots(tenantId: string, gold: WorkbenchCatalog['gold']): 
     const best = latest.get(g.key);
     if (best === undefined || g.at > groups[best]!.at) latest.set(g.key, i);
   });
-  return gold.flatMap((e, i) => {
+  const refs = new Map<string, string>();
+  const lines = gold.flatMap((e, i) => {
     const g = groups[i];
     if (!g) return [tableLine(e)];
-    return latest.get(g.key) === i ? [`${tableLine(e)}  -- ${g.note} ${NOTE.latest}`] : [];
+    if (latest.get(g.key) !== i) return [];
+    // 业务知识段只认指标 / 标签的归组键（模板任务按 kind 归组，没有定义键）
+    if (g.key.startsWith('metric:') || g.key.startsWith('tag:')) refs.set(g.key, e.ref);
+    return [`${tableLine(e)}  -- ${g.note} ${NOTE.latest}`];
   });
+  return { lines, refs };
 }
 
 /**
@@ -134,7 +143,11 @@ export function catalogText(catalog: WorkbenchCatalog, gold: string[]): { text: 
   return { text: truncated ? `${text}\n${NOTE.truncated}` : text, truncated };
 }
 
-export function draftMessages(request: string, catalog: string): LlmMessage[] {
+/**
+ * 起草要发给模型的消息：system 是写 SQL 的要求与表目录，user 是需求原文。knowledge 给了时（#1602 的业务知识段，
+ * workbench-knowledge 排好、已自带头部与 token 预算）作为目录之后的一节接上；不传或为空时输出与原来逐字相同（score.ts 的提示词哈希不变）
+ */
+export function draftMessages(request: string, catalog: string, knowledge?: string): LlmMessage[] {
   return [
     {
       role: 'system',
@@ -144,6 +157,7 @@ export function draftMessages(request: string, catalog: string): LlmMessage[] {
         '只能读下面列出的表，表名照列出的引用写（带 schema 或数据源名与引号），不要编造表或字段；需要的表或字段不在下面列出的目录里，或需求要删除 / 修改 / 写入数据（工作台只读）时，不要编造、不要改写成别的查询，回答 {"unsupported": "一句话原因"}。',
         '能读的表（引用(字段 类型, …)）：',
         catalog || '（没有能读的表）',
+        ...(knowledge ? [knowledge] : []),
       ].join('\n'),
     },
     { role: 'user', content: request },
@@ -168,10 +182,17 @@ export async function draftWorkbenchSql(actor: CurrentMember, request: string, s
     if (!(await resolveProvider(tenantId))) throw new WorkbenchAiError('未配置模型服务：请让租户管理员在「模型服务」页配置，或由平台配置默认模型服务', 409);
     try {
       const catalog = await listCatalog(actor);
-      const { text, truncated } = catalogText(catalog, await goldSnapshots(tenantId, catalog.gold));
+      const { lines, refs } = await goldSnapshots(tenantId, catalog.gold);
+      const { text, truncated } = catalogText(catalog, lines);
+      // 业务知识段（#1602）：在目录之后单独一节，表名只认 listCatalog 列出的 silver / gold 表；这里会再查一次检索投影
+      //（开 hybrid_search 时可能调 embedding，已在 withLlmContext 内、resolveProvider 之后），投影不可用或没有命中时为空
+      const knowledge = await workbenchKnowledge(actor, request, {
+        silver: new Map(catalog.silver.map(t => [t.name, t.ref])),
+        gold: refs,
+      });
       let output: { sql?: string; unsupported?: string; notes?: unknown[] };
       try {
-        output = await chatJson<{ sql?: string; unsupported?: string; notes?: unknown[] }>(tenantId, 'workbench_draft', draftMessages(request, text), WORKBENCH_DRAFT_SCHEMA, { signal });
+        output = await chatJson<{ sql?: string; unsupported?: string; notes?: unknown[] }>(tenantId, 'workbench_draft', draftMessages(request, text, knowledge), WORKBENCH_DRAFT_SCHEMA, { signal });
         // 客户端中止（#1250）：回复到手也不继续，unsupported 审计与 checkDraftedSql 的 valid 审计都不写
         throwIfAborted(signal);
       } catch (e) {
