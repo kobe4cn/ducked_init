@@ -8,7 +8,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { CATALOG_ACTIONS } from '../../app/.server/catalog/tx';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { auditLogs, catalogVersions, knowledgeConcepts } from '../../app/.server/db/schema';
-import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
+import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { definitionHash } from '../../app/.server/knowledge/basis';
 import { listConcepts, retireConcept, saveConcept } from '../../app/.server/knowledge/concepts';
 import { resetDb } from '../http/harness';
@@ -149,5 +149,33 @@ describe('业务概念的增改停用', () => {
     expect(active.map(c => c.name).sort()).toEqual(['关联十个', '关联指标可不填定义', '定义五百字', 'vip 客户', '名'.repeat(30)].sort());
     expect(await auditOf(acme, 'concept.saved')).toHaveLength(7);
     expect(await auditOf(acme, 'concept.retired')).toHaveLength(1);
+  });
+
+  it('关联的指标改过定义或已经不在了就是需复核；重新保存取新依据后不再需复核；只关联实体或字段的永远不需要', async () => {
+    const { acme, analyst, reviewer } = await setup();
+    const { conceptId } = await saveConcept(analyst, { name: '高价值客户', relatedIds: ['metric:revenue_365d'] });
+    const needsReview = async (id: string) => (await listConcepts(getDb(), acme)).find(c => c.conceptId === id)!.needsReview;
+
+    // 保存时取的依据与当前一致：不需复核
+    expect(await needsReview(conceptId)).toBe(false);
+
+    // 指标改了定义、发布 v2：依据摘要不同 → 需复核
+    await saveDslDraft(analyst, 'metric', 'revenue_365d', GMV);
+    await publishDefinition(reviewer, 'metric', 'revenue_365d', 2);
+    expect(await needsReview(conceptId)).toBe(true);
+
+    // 重新保存概念（取新的依据摘要）→ 不再需复核
+    await saveConcept(analyst, { conceptId, name: '高价值客户', relatedIds: ['metric:revenue_365d'] });
+    expect(await needsReview(conceptId)).toBe(false);
+
+    // 指标删掉了：依据已经不在 → 需复核
+    await deleteDefinition(reviewer, 'metric', 'revenue_365d');
+    expect(await needsReview(conceptId)).toBe(true);
+
+    // 再保存时换成实体与字段（没有依据）→ 不需复核；这样的概念保存前后都不需复核
+    await saveConcept(analyst, { conceptId, name: '高价值客户', definition: '下单多的客户', relatedIds: ['entity:order', 'field:order.status'] });
+    expect(await needsReview(conceptId)).toBe(false);
+    const { conceptId: plain } = await saveConcept(analyst, { name: '普通概念', definition: '有状态的单', relatedIds: ['entity:order', 'field:order.status'] });
+    expect(await needsReview(plain)).toBe(false);
   });
 });
