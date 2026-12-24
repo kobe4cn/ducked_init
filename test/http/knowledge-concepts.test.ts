@@ -1,5 +1,6 @@
 // test/http/knowledge-concepts.test.ts —— 业务概念页 /knowledge/concepts（ADR-0063，#1608）的 HTTP 接缝：
 // 列表卡片带名称、定义、关联条目名称与「需复核」徽章，分析师能新建、修改、停用、确认仍然有效，查看者只读、提交 403；
+// 关联指标被删后「确认仍然有效」400、错误与提示在该卡片；?edit= 在卡片位置展开预填表单，编辑表单校验失败也保留已填内容；
 // 校验失败 400 保留已填内容、错误在对应字段下方；搜索资源路由只回 entity/field/metric/tag；
 // /knowledge 页头的「业务概念」入口对能看的成员都在，中英文界面都有文案
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -115,6 +116,29 @@ describe('业务概念页', () => {
     expect(errCard).toContain('请先修改关联条目再保存');
     // 错误只在卡片上：去掉这张卡后页面里没有 role="alert"
     expect(html.replace(errCard, '')).not.toContain('role="alert"');
+  }, 180_000);
+
+  it('?edit=<conceptId> 在该卡片展开预填的编辑表单；编辑表单保存失败 400，已填名称与定义保留、错误在该卡片表单的名称下方', async () => {
+    const { analyst } = await setup();
+    const an = await loginAs(app, 'an@acme.com');
+    const { conceptId } = await saveConcept(analyst, { name: '高价值客户', definition: '实付金额高的客户', relatedIds: [TARGET] });
+    const editPage = `${PAGE}?edit=${conceptId}`;
+    const editForm = (html: string) => html.match(new RegExp(`<form[^>]*data-concept-form="${conceptId}"[\\s\\S]*?</form>`))?.[0] ?? '';
+
+    const html = await pageOf(an, editPage);
+    expect(html).not.toContain('data-concept-form="new"');
+    const form = editForm(html);
+    expect(form).toContain('高价值客户');
+    expect(form).toContain('实付金额高的客户');
+    expect(form).toContain(`name="relatedIds" value="${TARGET}"`);
+
+    // 浏览器里编辑表单提交到当前地址（带 ?edit=），失败时这张卡仍展开表单
+    const bad = await an.post(editPage, { intent: 'concept.save', conceptId, name: '名'.repeat(31), definition: '保留这段定义', relatedIds: TARGET });
+    expect(bad.status).toBe(400);
+    const bform = editForm(decode(await bad.text()));
+    expect(bform).toContain('名'.repeat(31));
+    expect(bform).toContain('保留这段定义');
+    expect(bform).toMatch(new RegExp('aria-invalid="true"[\\s\\S]*?name="name"[\\s\\S]*?role="alert"[^>]*>[^<]*30'));
   }, 180_000);
 
   it('校验失败 400：保留已填内容、错误在对应字段下方；关联不存在的条目错误在关联条目区；搜索只回 entity/field/metric/tag，查看者也能搜', async () => {
