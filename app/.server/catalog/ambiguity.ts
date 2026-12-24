@@ -239,6 +239,8 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
   const mtRows = ranked.filter((r): r is Ranked & { entry: MetricEntry | TagEntry } =>
     (r.entry.kind === 'metric' || r.entry.kind === 'tag') && r.reasons.some(x => x.lane !== 'expand'));
   const presentConcepts = named(conceptRows.map(r => r.entry.name), q);
+  // 原有组已对这个词点名排除（narrowed）时概念组不看默认指向、照样追问：点名 > 默认（ADR-0056，#1637 评论代拍板选 a）
+  const narrowedTerms = new Set(narrowed.map(n => n.term.toLowerCase()));
   for (const r of conceptRows) {
     const concept = r.entry;
     const term = concept.name;
@@ -248,7 +250,7 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
     if (!others.length) continue;
     // 词的默认指向照 ADR-0056，只看这些指标 / 标签：恰好一个带这个词的有效默认就不追问、按默认条目处理
     const withDefault = others.filter(x => x.entry.knowledge?.termDefaults?.some(t => t.toLowerCase() === term.toLowerCase()));
-    if (withDefault.length === 1) {
+    if (withDefault.length === 1 && !narrowedTerms.has(term.toLowerCase())) {
       const entryId = withDefault[0]!.entry.id;
       // 原有指标组可能已把同一个词、同一条目记进 defaults，不重复推（否则 plan 会补两条一样的默认口径假设）
       if (!defaults.some(d => d.term.toLowerCase() === term.toLowerCase() && d.entryId === entryId)) defaults.push({ term, entryId });
