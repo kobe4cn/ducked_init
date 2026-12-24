@@ -321,7 +321,7 @@ export function validatePlan(input: unknown, ctx: {
   if (issues.length) return { status: 'invalid', plan: null, issues, clarifyNeeded: false };
 
   // 硬性检查：引用的条目必须来自本轮的平台候选 / 工具检索，或对话里最近一份计划（ADR-0062 修订 ADR-0050），且在可见目录里，版本与语义哈希与当前一致
-  const KIND_LABEL: Record<string, string> = { metric: '指标', tag: '标签', template: '模板' };
+  const KIND_LABEL: Record<string, string> = { metric: '指标', tag: '标签', template: '模板', concept: '业务概念' };
   let status = modeStatus(plan.mode);
   const raise = (s: PlanStatus) => { if (SEVERITY[s] > SEVERITY[status]) status = s; };
   for (const [i, s] of plan.selected.entries()) {
@@ -334,6 +334,22 @@ export function validatePlan(input: unknown, ctx: {
       issues.push({ path: `selected.${i}.id`, entryId: s.id, message: '选中的条目不在可见目录里（无权限、未发布或已停用）', kind: 'hidden' });
       raise('invalid');
       continue;
+    }
+    // 业务概念不是可计算的度量（ADR-0063）：指出该改选它关联的哪些指标 / 标签（related 已按读者可见目录裁过），
+    // 没有关联的就提示先起草成指标或标签；不挡后面的哈希检查（概念有 semanticHash）
+    if (e.kind === 'concept') {
+      const computable = e.related
+        .filter(r => r.id.startsWith('metric:') || r.id.startsWith('tag:'))
+        .map(r => `${KIND_LABEL[r.id.split(':')[0]!]} ${r.name}（${r.id}）`)
+        .join('、');
+      issues.push(computable
+        ? { path: `selected.${i}.id`, entryId: s.id, message: `「${e.name}」是业务概念，不能当作度量计算；请改选它关联的${computable}` }
+        : {
+          path: `selected.${i}.id`, entryId: s.id,
+          message: `「${e.name}」是业务概念，还没有关联的指标或标签，不能计算`,
+          next: `先用 draft_definition 把「${e.name}」做成指标或标签，再改选那个定义计算`,
+        });
+      raise('invalid');
     }
     if (e.kind === 'metric' || e.kind === 'tag' || e.kind === 'template') {
       if (s.version === undefined) {
