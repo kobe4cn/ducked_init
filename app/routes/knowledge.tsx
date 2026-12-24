@@ -7,9 +7,10 @@
 // 页头的「粘贴导入」（ADR-0046 入口③，#527）进 /knowledge/import 粘贴文档原文：成功 302 回集中页带《标题》与计数，入口只对有起草权限的成员显示
 // 页头的「补全中文名称」（#1539）给管理员（model_provider:manage）把全租户没有中文名的条目批量生成提案：没配模型服务时按钮禁用并写明原因
 // （直接提交 409），成功 302 回集中页带 labelsFilled / labelsSkipped 计数，非管理员由 generateLabelGaps 抛 403
+// 页头的「业务概念」（ADR-0063，#1608）进 /knowledge/concepts 列表页：能看的成员（definitions:read）都有这个入口
 import type { Route } from './+types/knowledge';
 import { data, Form, Link, redirect, useNavigation } from 'react-router';
-import { AlertTriangle, CheckCircle2, CircleHelp, Inbox, Languages, PackageCheck, Sparkles } from 'lucide-react';
+import { AlertTriangle, BookMarked, CheckCircle2, CircleHelp, Inbox, Languages, PackageCheck, Sparkles } from 'lucide-react';
 import { can, requirePermission } from '~/.server/access';
 import { catalogFor } from '~/.server/assistant/tools';
 import { expand } from '~/.server/catalog';
@@ -239,8 +240,10 @@ export default function Knowledge({ loaderData, actionData }: Route.ComponentPro
     <AppShell email={email} nav={nav}>
       <PageHeader
         title={t('业务知识')} description={t('按分析主题列出待确认的知识提案与缺失的口径声明，点开条目在本页处理')}
-        actions={(canSuggest || canFillLabels) && (
+        actions={(
+          // 「业务概念」入口在条件外：只有 definitions:read 的查看者也能进列表页（ADR-0063），其余按钮各自保留原条件
           <div className="flex items-center gap-2">
+            <Button asChild variant="outline"><Link to="/knowledge/concepts"><BookMarked />{t('业务概念')}</Link></Button>
             {canSuggest && (
               <>
                 <Button asChild variant="outline"><Link to="/knowledge/import">{t('粘贴导入')}</Link></Button>
