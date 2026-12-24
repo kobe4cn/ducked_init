@@ -36,8 +36,8 @@ const panelOf = (html: string, targetId: string) =>
 const theSource = async (tenantId: string) =>
   (await getDb().select().from(knowledgeSources).where(eq(knowledgeSources.tenantId, tenantId)))[0]!;
 
-/** 给替身输出的每条提案补上其余两个内容键为 null：IMPORT_SCHEMA 三个内容键都必填（本地 Ajv 用同一份 Schema 校验，#1313） */
-const withNulls = (ps: Record<string, unknown>[]) => ps.map(p => ({ alias: null, note: null, claim: null, ...p }));
+/** 给替身输出的每条提案补上其余内容键为 null：IMPORT_SCHEMA 四个内容键都必填（本地 Ajv 用同一份 Schema 校验，#1313） */
+const withNulls = (ps: Record<string, unknown>[]) => ps.map(p => ({ alias: null, note: null, claim: null, concept: null, ...p }));
 
 /** 模型替身返回的一批提案（照 pipeline/knowledge-import.test.ts）：给 metric:paid_revenue 提口径与别名、给 entity:order 提说明，证据指三段 */
 const modelOutput = () => ({ proposals: withNulls([
