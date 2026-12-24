@@ -67,6 +67,60 @@ export async function removeUpload(tenantId: string, dir: string) {
   await deleteLakeFiles(await uploadDirUri(tenantId, dir));
 }
 
+/** 校验上传的文件与表名（登记、预览与再次上传共用），返回收窄后的文件；表名拼进文件路径，先校验再用，防路径穿越 */
+export function requireUpload(file: FormDataEntryValue | null, table: string): File {
+  if (!(file instanceof File) || !file.name.toLowerCase().endsWith('.csv')) throw new SourceError('请选择一份 .csv 文件');
+  if (file.size === 0) throw new SourceError('文件是空的');
+  if (!UPLOAD_TABLE.test(table)) throw new SourceError(UPLOAD_TABLE_RULE);
+  return file;
+}
+
+/** 没给 delim 时 DuckDB read_csv 自动识别的分隔符 */
+const SNIFFED_DELIMS = [',', ';', '\t', '|'];
+
+/** 带 columns 读取选项时按选项核对文件的列数（登记、预览与再次上传共用）：登记的探测不读行，列数不符在这里拦下（否则要到首次同步才失败） */
+export function checkUploadColumns(opts: UploadReadOptions | undefined, text: string) {
+  if (!opts?.columns) return;
+  const expected = Object.keys(opts.columns).length;
+  const firstRow = text.split(/\r?\n/).slice(opts.skip ?? 0).find(l => l.trim() !== '');
+  // 没给 delim 时 DuckDB 仍自动识别分隔符，按它会识别的几种分别数，任一种对上就放行
+  const counts = (opts.delim ? [opts.delim] : SNIFFED_DELIMS).map(d => (firstRow ? csvFieldCount(firstRow, d) : 0));
+  if (!counts.includes(expected)) {
+    const found = Math.max(...counts);
+    throw new SourceError(`读取选项给了 ${expected} 列，但文件开头的一行是 ${found} 列，请检查分隔符、跳过的行数与列类型`);
+  }
+}
+
+/**
+ * 读 multipart 表单，整个请求体超过 maxBytes 时返回 null（ADR-0037）。formData() 会把请求体全读进内存，
+ * 所以先看 Content-Length，超了不读；没有或没超时边读边计数，超过即中止（分块上传没有 Content-Length）
+ */
+export async function readLimitedForm(request: Request, maxBytes: number): Promise<FormData | null> {
+  if (Number(request.headers.get('content-length') ?? 0) > maxBytes) return null;
+  if (!request.body) return request.formData();
+  let read = 0;
+  let exceeded = false;
+  const counter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      read += chunk.byteLength;
+      if (read > maxBytes) {
+        exceeded = true;
+        controller.error(new Error('请求体超过上传上限'));
+      } else controller.enqueue(chunk);
+    },
+  });
+  // 重建请求后原 request 不能再读
+  const limited = new Request(request.url, {
+    method: request.method, headers: request.headers, body: request.body.pipeThrough(counter), duplex: 'half',
+  } as RequestInit);
+  try {
+    return await limited.formData();
+  } catch (e) {
+    if (exceeded) return null;
+    throw e;
+  }
+}
+
 /** 一行 CSV 按分隔符数的字段个数（引号里的分隔符不算）：带 columns 读取选项登记时核对文件的列数用 */
 export function csvFieldCount(line: string, delim: string): number {
   let count = 1;

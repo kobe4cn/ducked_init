@@ -1,22 +1,25 @@
 // 同步的流水线接缝：确认水位线（没有水位线的表全量比对）→ 手动触发或按周期入队同步任务 → 调度器派发 → 变更批次追加到原始层 → 查看每张表的同步历史
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { and, eq } from 'drizzle-orm';
 import { MongoClient } from 'mongodb';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
-import { sourceTables, tenants } from '../../app/.server/db/schema';
+import { auditLogs, sourceTables, tenants } from '../../app/.server/db/schema';
 import { lakeRow, lakeSpecOf } from '../../app/.server/lake';
 import { openTenantLake } from '../../app/.server/pipeline/lake-engine';
 import { bronzeSchema } from '../../app/.server/pipeline/sync-engine';
-import { enqueueDueSyncs, getSyncStatus, syncSource } from '../../app/.server/source-sync';
+import { enqueueDueSyncs, getSyncStatus, reuploadTable, syncSource } from '../../app/.server/source-sync';
 import { verifySource } from '../../app/.server/source-verify';
 import { getKeyChecks } from '../../app/.server/source-key-check';
 import { confirmKey, confirmSoftDelete, confirmWatermark, getSource, registerSource, SourceError } from '../../app/.server/sources';
 import { listAuditLogs } from '../../app/.server/audit';
 import { getTask, listTasks } from '../../app/.server/tasks';
+import { storeUpload } from '../../app/.server/uploads';
 import { resetDb } from '../http/harness';
 import { drain, memberOf, newTenant, selectAllTables } from './fixtures';
 import { DuckDBInstance } from '@duckdb/node-api';
-import { duckdbSourceFile, grantOnSource, MONGO_USERS, pgSourceInput, READER, s3SourceFiles, seedMongoSource, seedMysqlSource } from './source-fixtures';
+import { drainUntilSucceeded, duckdbSourceFile, grantOnSource, MONGO_USERS, pgSourceInput, READER, s3SourceFiles, seedMongoSource, seedMysqlSource } from './source-fixtures';
 
 afterAll(async () => { await closeDb(); });
 beforeEach(async () => { await resetDb(); });
@@ -58,6 +61,24 @@ async function pgSourceWithWatermarks(prepare?: string) {
 
 const historyOf = async (engineer: Parameters<typeof getSource>[0], id: string, table: string) =>
   (await getSyncStatus(engineer, id)).history[table] ?? [];
+
+/**
+ * 上传数据源：登记 3 行（no 唯一、无水位线）→ 选表采集 → 确认业务主键 no → 同步一次（批次 1）。
+ * 返回 stored()：读当前湖里的上传文件内容
+ */
+async function uploadSourceWithKey() {
+  const acme = await newTenant('acme');
+  const engineer = await memberOf(acme, 'de@acme.com');
+  const dir = randomUUID();
+  await storeUpload(acme, dir, 'signups', 'no,name\n1,张三\n2,李四\n3,王五\n');
+  const { id } = await registerSource(engineer, { kind: 'upload', name: '活动报名', dir, table: 'signups' });
+  await selectAllTables(engineer, id);
+  await drain();
+  expect((await declareKey(engineer, id, 'signups', ['no'])).result).toMatchObject({ ok: true });
+  await sync(engineer, id);
+  const stored = async () => readFile(`${(await lakeRow(acme))!.dataPath}_uploads/${dir}/signups.csv`, 'utf8');
+  return { acme, engineer, id, stored };
+}
 
 /** 在 fn 执行期间设置环境变量（调度器派发的工作进程继承它） */
 async function withEnv(vars: Record<string, string>, fn: () => Promise<void>) {
@@ -289,6 +310,60 @@ describe('水位线增量同步到原始层', () => {
     expect(ops((await bronze(acme, id, 'legacy_orders', 'order_no')).filter(r => r._batch === 3), 'order_no', 'amount'))
       .toEqual([['L3', null, 'delete']]);
     expect((await historyOf(engineer, id, 'legacy_orders'))[0]).toMatchObject({ batch: 3, mode: 'compare', deleted: 1 });
+  });
+
+  it('再次上传同名文件按业务主键增量只新增与更新、不发现删除；整表替换发现删除；审计带 mode', async () => {
+    const { acme, engineer, id, stored } = await uploadSourceWithKey();
+    // 改一行、加一行、删一行
+    const changed = 'no,name\n1,张三丰\n3,王五\n4,赵六\n';
+    const task = await reuploadTable(engineer, id, 'signups', 'upsert', new File([changed], 'x.csv'));
+    await drainUntilSucceeded('同步', task, () => syncSource(engineer, id));
+    // 增量（upsert_only）：批次 2 只有 1 更新 1 新增，0 删除；被删的 no=2 只留第一批的新增
+    expect(ops((await bronze(acme, id, 'signups', 'no')).filter(r => r._batch === 2), 'no', 'name'))
+      .toEqual([['1', '张三丰', 'update'], ['4', '赵六', 'insert']]);
+    expect((await bronze(acme, id, 'signups', 'no')).filter(r => r.no === '2').map(r => [r._batch, r._op])).toEqual([[1, 'insert']]);
+    expect((await historyOf(engineer, id, 'signups'))[0]).toMatchObject({ batch: 2, mode: 'compare', inserted: 1, updated: 1, deleted: 0 });
+
+    // 同一份文件整表替换：发现删除
+    const task2 = await reuploadTable(engineer, id, 'signups', 'replace', new File([changed], 'x.csv'));
+    await drainUntilSucceeded('同步', task2, () => syncSource(engineer, id));
+    expect(ops((await bronze(acme, id, 'signups', 'no')).filter(r => r._batch === 3), 'no')).toEqual([['2', 'delete']]);
+    expect((await historyOf(engineer, id, 'signups'))[0]).toMatchObject({ batch: 3, mode: 'compare', inserted: 0, updated: 0, deleted: 1 });
+
+    // 两次再次上传各记一条 source.file_uploaded，detail 带 mode；文件按登记时的读取选项转码后覆盖
+    expect((await getDb().select().from(auditLogs).where(and(eq(auditLogs.tenantId, acme), eq(auditLogs.action, 'source.file_uploaded')))).map(l => l.detail))
+      .toEqual([
+        expect.objectContaining({ table: 'signups', mode: 'upsert' }),
+        expect.objectContaining({ table: 'signups', mode: 'replace' }),
+      ]);
+    expect(await stored()).toBe(changed);
+  });
+
+  it('没确认业务主键时按增量再次上传 400 且文件不动；有同步在排队或运行时 400，文件与库都不动', async () => {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const dir = randomUUID();
+    await storeUpload(acme, dir, 'signups', 'no,name\n1,张三\n');
+    const { id } = await registerSource(engineer, { kind: 'upload', name: '活动报名', dir, table: 'signups' });
+    await selectAllTables(engineer, id);
+    await drain();
+    const stored = async () => readFile(`${(await lakeRow(acme))!.dataPath}_uploads/${dir}/signups.csv`, 'utf8');
+
+    // 没有源端主键也没确认业务主键：增量 400「先确认业务主键」，文件不动；整表替换照常
+    const before = await stored();
+    await expect(reuploadTable(engineer, id, 'signups', 'upsert', new File(['no,name\n1,张三丰\n'], 'x.csv')))
+      .rejects.toThrow('先确认业务主键');
+    expect(await stored()).toBe(before);
+    const task = await reuploadTable(engineer, id, 'signups', 'replace', new File(['no,name\n1,张三丰\n'], 'x.csv'));
+    await drainUntilSucceeded('同步', task, () => syncSource(engineer, id));
+
+    // 有同步在排队（入队后不 drain）时再次上传 400，文件与 upsert_only 都不动
+    const before2 = await stored();
+    await syncSource(engineer, id);
+    await expect(reuploadTable(engineer, id, 'signups', 'replace', new File(['no,name\n9,新人\n'], 'x.csv')))
+      .rejects.toThrow('已有一次同步在排队或运行中');
+    expect(await stored()).toBe(before2);
+    expect((await getSource(engineer, id)).tables[0]).toMatchObject({ name: 'signups' });
   });
 
   it('源表新增字段后照常同步，原始层随之加列', async () => {

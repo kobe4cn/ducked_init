@@ -3,15 +3,17 @@
 // 同步本身在工作进程里进行（pipeline/sync-engine.ts）；每张表每次同步的变更批次、行数、耗时与水位线记在任务结果里
 import { and, desc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { assertCan } from './access';
-import type { Tx } from './audit';
+import { recordAudit, type Tx } from './audit';
 import type { CurrentMember } from './auth';
-import { getDb } from './db/client';
-import { sources, tasks, tenants, type TaskStatus } from './db/schema';
+import { getDb, type Db } from './db/client';
+import { sourceTables, sources, tasks, tenants, type TaskStatus } from './db/schema';
+import type { UploadReadOptions } from './pipeline/source-engine';
 import type { TaskKind } from './pipeline/handlers';
 import { readResult, type InputOf } from './pipeline/task-contracts';
 import type { SyncRecord } from './pipeline/sync-engine';
 import { requireSource, SourceError } from './source-config';
-import { largeTableSyncHours, syncIntervalMinutes, syncTables } from './sources';
+import { confirmedTables, largeTableSyncHours, syncIntervalMinutes, syncTables } from './sources';
+import { checkUploadColumns, decodeUpload, requireUpload, storeUpload } from './uploads';
 import { insertTask } from './tasks';
 
 /** 同步历史取最近多少次同步任务 */
@@ -25,6 +27,13 @@ const SOURCE_TASK_LABELS: Record<SourceTaskKind, string> = { 'source.sync': '同
 export const ofSource = (tenantId: string, sourceId: string, kinds: TaskKind[] = ['source.sync']) =>
   and(eq(tasks.tenantId, tenantId), inArray(tasks.kind, kinds), sql`${tasks.params}->>'sourceId' = ${sourceId}`);
 
+/** 同一数据源有同步或核对在排队或运行时返回原因（互斥，见 enqueueSourceTask），没有时 null。写文件、改库之前先查它，免得报错了改动却已生效 */
+async function pendingReason(db: Tx | Db, tenantId: string, sourceId: string): Promise<string | null> {
+  const [pending] = await db.select({ kind: tasks.kind }).from(tasks)
+    .where(and(ofSource(tenantId, sourceId, SOURCE_TASK_KINDS), inArray(tasks.status, ['queued', 'running']))).limit(1);
+  return pending ? `已有一次${SOURCE_TASK_LABELS[pending.kind as SourceTaskKind]}在排队或运行中` : null;
+}
+
 /**
  * 锁住数据源行后检查并入队：同一数据源同时只有一个同步或核对在排队或运行（两次同步写同一批原始层表会互相冲突，
  * 核对与同步同时进行时读到的是写了一半的结果）。dueBefore 给出时，只有最近一次同类任务早于这个时间才入队（按周期）。
@@ -34,9 +43,8 @@ export async function enqueueSourceTask<K extends SourceTaskKind>(
   tx: Tx, tenantId: string, sourceId: string, kind: K, params: Omit<InputOf<K>, 'sourceId'>, dueBefore?: Date,
 ) {
   await tx.select({ id: sources.id }).from(sources).where(eq(sources.id, sourceId)).for('update');
-  const [pending] = await tx.select({ kind: tasks.kind }).from(tasks)
-    .where(and(ofSource(tenantId, sourceId, SOURCE_TASK_KINDS), inArray(tasks.status, ['queued', 'running']))).limit(1);
-  if (pending) return { task: null, reason: `已有一次${SOURCE_TASK_LABELS[pending.kind as SourceTaskKind]}在排队或运行中` };
+  const reason = await pendingReason(tx, tenantId, sourceId);
+  if (reason) return { task: null, reason };
   const [latest] = await tx.select({ createdAt: tasks.createdAt }).from(tasks)
     .where(ofSource(tenantId, sourceId, [kind])).orderBy(desc(tasks.createdAt)).limit(1);
   if (dueBefore && latest && latest.createdAt > dueBefore) return { task: null, reason: `本周期已经${SOURCE_TASK_LABELS[kind]}过` };
@@ -57,6 +65,42 @@ export async function syncSource(actor: CurrentMember, sourceId: string, { recon
     enqueueSourceTask(tx, actor.tenant.id, sourceId, 'source.sync', { tables, ...(reconcile && { reconcile: true }) }));
   if (!task) throw new SourceError(reason!);
   return task;
+}
+
+/**
+ * 再次上传（ADR-0037）：对文件上传数据源已登记的表再次上传同名文件，按这张表登记时的读取选项转码后覆盖原文件，
+ * 同一事务里改这张表的 upsert_only 并记审计，提交后入队一次同步。mode 为 upsert（按业务主键增量，只新增与更新、不发现删除）
+ * 要求这张表有主键（源端主键或已确认的业务主键），replace（整表替换）走现有全量比对、发现删除。
+ * 预检到有同步或核对在排队或运行就 400，文件与库都还没动；预检之后到 syncSource 之间被别的同步抢先的极小窗口不做补偿（下个周期接上）
+ */
+export async function reuploadTable(actor: CurrentMember, sourceId: string, table: string, mode: 'replace' | 'upsert', file: FormDataEntryValue | null) {
+  assertCan(actor, 'sources:write');
+  const source = await requireSource(actor.tenant.id, sourceId);
+  if (source.kind !== 'upload') throw new SourceError('只有文件上传数据源可以再次上传');
+  // 上传数据源只有登记的那一张表；新增表不在支持范围（xlsx/parquet 是 #248）
+  if (table !== source.config.table) throw new SourceError('只能再次上传登记过的那张表');
+  if (mode === 'upsert') {
+    const t = (await confirmedTables(actor.tenant.id, sourceId)).tables.find(t => t.table.name === table);
+    if (!t || !(t.table.primaryKey?.length || t.key)) throw new SourceError('先确认业务主键');
+  }
+  const reason = await pendingReason(getDb(), actor.tenant.id, sourceId);
+  if (reason) throw new SourceError(reason);
+  const upload = requireUpload(file, table);
+  // 读取选项按登记时校验过的 config.options（读法同 source-config 的 uploadSpec）；转码沿用原编码，不重新预览
+  const opts = source.config.options ? (JSON.parse(source.config.options) as Record<string, UploadReadOptions>)[table] : undefined;
+  const { text, encoding } = decodeUpload(new Uint8Array(await upload.arrayBuffer()), opts?.encoding);
+  checkUploadColumns(opts, text);
+  await storeUpload(actor.tenant.id, source.config.dir, table, text);
+  await getDb().transaction(async tx => {
+    await tx.update(sourceTables).set({ upsertOnly: mode === 'upsert' })
+      .where(and(eq(sourceTables.sourceId, sourceId), eq(sourceTables.tableName, table)));
+    // detail 自己拼：UploadMeta 没有 mode（照首次上传的 source.file_uploaded，但不显示在 describe 里）
+    await recordAudit(tx, {
+      tenantId: actor.tenant.id, actor, action: 'source.file_uploaded', targetType: 'source', targetId: sourceId,
+      detail: { table, file: upload.name, bytes: upload.size, encoding, mode },
+    });
+  });
+  return syncSource(actor, sourceId);
 }
 
 /** 数据源各表在 since 之后最近一次同步（成功或失败）的开始时间，取自这段时间内的全部同步任务 */
