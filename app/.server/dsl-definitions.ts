@@ -188,15 +188,19 @@ export type DraftExplanation = { items: { path: string; reason: string }[]; unkn
 
 /**
  * 用模型按自然语言需求生成定义草稿（ADR-0003、ADR-0035）：上下文取自本租户的语义目录（ADR-0041：分层目录、按需求检索出的条目与该种类的能力说明）；
- * 检索与助手 catalog_search 同一条路（draftSearch，#827：按成员权限的目录、租户开 hybrid_search 时带向量一路），需求有歧义时照常起草，
- * 另把歧义词与候选带回页面提示成员；模型输出按该种类的 Schema 校验、转成 YAML 后须过该种类的校验，返回 YAML 与逐项说明（指标沿用一句话解析的
+ * 检索与助手 catalog_search 同一条路（draftSearch，#827：按成员权限的目录、租户开 hybrid_search 时带向量一路）。需求有歧义时先停下（#1636、
+ * ADR-0063，照工作台 #1627 的做法）：没有 chosen 就返回待选组，不调模型、不写审计；传了 chosen 也由服务端重新检索后核对（词集合与歧义组
+ * 完全一致、每个标识都在本组候选里，名称与同组其他候选取算出的那份、不信表单），不通过按「过期」返回 stale，同样不调模型、不写审计；
+ * 重新检索后已经没有歧义（期间设了默认指向、需求改得不再歧义）时忽略 chosen 照常起草，检索回退或词有默认指向也不打断。
+ * 核对通过则按所选口径起草：提示里带「成员已选」行、同组没被选的候选条目不进提示；
+ * 模型输出按该种类的 Schema 校验、转成 YAML 后须过该种类的校验，返回 YAML 与逐项说明（指标沿用一句话解析的
  * 输出形状，#1162；标签没有说明），不保存（之后照常保存草稿、双人发布）。
  * 没配置模型服务、或上下文里没东西可用（标签没有可引用的指标）时 400、不发请求；
  * 模型失败或转出的 YAML 不过校验时记审计 definition.model_draft_failed（不含需求原文、逐项说明、模型原文与取值），抛 422；
  * 模型判断做不到（标签草稿输出 unsupported，#1165；指标 spec 为空对象且 unsupported 非空，#1323）时 422 只带模型给的原因、不带问题列表，
  * 审计阶段 unsupported 只记原因条数
  */
-export async function modelDraftForDefinition(actor: CurrentMember, kind: string, request: string): Promise<{ yaml: string; ambiguity: DraftAmbiguity | null; explanation: DraftExplanation | null }> {
+export async function modelDraftForDefinition(actor: CurrentMember, kind: string, request: string, chosen?: { term: string; entryId: string }[]): Promise<{ yaml: string; ambiguity: null; explanation: DraftExplanation | null } | { ambiguity: DraftAmbiguity; stale?: true }> {
   // 整个入口包进 withLlmContext（#1257）：这次操作里的模型调用（含 hybrid_search 时检索的 embedding）在 llm_calls 里记发起人、共用一个 turn_id
   return withLlmContext({ actorEmail: actor.email }, async () => {
     assertCan(actor, 'definitions:draft');
@@ -209,7 +213,28 @@ export async function modelDraftForDefinition(actor: CurrentMember, kind: string
       tenantId, actor, action: 'definition.model_draft_failed', targetType: 'definition', detail: { kind, ...detail },
     });
     const { catalog, entries, ambiguity, notes } = await draftSearch(actor, request, SEARCH_LIMIT);
-    const messages = definitionDraftMessages(kind, request, catalog, entries, notes);
+    // 一词多义先停下（#1636，核对照 workbench-ai.ts 的 #1627）：候选待选就返回，不调模型、也不走下面的 failed 审计；
+    // 选择由服务端核对：词集合与歧义组完全一致（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
+    let picks: { term: string; entryId: string; name: string }[] | undefined;
+    let filtered = entries;
+    if (ambiguity) {
+      if (!chosen?.length) return { ambiguity };
+      const groups = new Map(ambiguity.groups.map(g => [g.term, g]));
+      const ok = chosen.length === ambiguity.groups.length && new Set(chosen.map(c => c.term)).size === chosen.length
+        && chosen.every(c => groups.get(c.term)?.candidates.some(d => d.id === c.entryId));
+      if (!ok) return { ambiguity, stale: true };
+      // 名称与同组没被选的候选取服务端算出的这份（不信表单）：others 从条目里去掉、不再进提示，选中项写进「成员已选」行
+      picks = [];
+      const others = new Set<string>();
+      for (const g of ambiguity.groups) {
+        const pick = chosen.find(c => c.term === g.term)!;
+        const entry = g.candidates.find(d => d.id === pick.entryId)!;
+        picks.push({ term: g.term, entryId: entry.id, name: entry.name });
+        for (const d of g.candidates) if (d.id !== entry.id) others.add(d.id);
+      }
+      filtered = entries.filter(e => !others.has(e.id));
+    }
+    const messages = definitionDraftMessages(kind, request, catalog, filtered, notes, picks);
     if (!Array.isArray(messages)) throw new DslError(messages.unavailable);
     // 指标沿用一句话解析的输出形状（#1162）：宽松 Schema 放行平铺输出（llm_calls.schema_valid 记的是宽松校验的结果，与 #959 一致），
     // 收拢（normalizeParseOutput）后先判整条做不到（#1323：spec 为空对象且 unsupported 非空，否则严格校验会报缺 base / measure 的
@@ -248,7 +273,7 @@ export async function modelDraftForDefinition(actor: CurrentMember, kind: string
       await failed({ stage: 'definition', issues: checked.issues.length, paths: checked.issues.slice(0, 10).map(i => i.path) });
       throw new DslError(`模型生成的${DSL_KINDS[kind].label}定义有 ${checked.issues.length} 处问题，未采用，编辑框保持原内容（行号指模型生成的那份）`, 422, checked.issues);
     }
-    return { yaml, ambiguity, explanation };
+    return { yaml, ambiguity: null, explanation };
   });
 }
 

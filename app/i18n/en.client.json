@@ -1711,6 +1711,7 @@
   "选一个源列": "Pick a source column",
   "选一张已采集的源表，生成实体的登记草稿（实体名留空时为 custom_'<'表名>，别的数据源已有同名表时另填一个）（每列一个字段，类型与敏感标记取自源列，主键取源表主键或声明的业务主键）和覆盖全部列的映射草稿。两份草稿都需由另一位数据工程师或管理员发布。": "Pick a collected source table to generate a registration draft for the entity (when the entity name is left blank it becomes custom_'<'table>; enter another one if a different data source already has a table with the same name) (one field per column, with the type and sensitivity flag taken from the source column, and the primary key from the source table's primary key or declared business primary key) and a mapping draft covering every column. Both drafts must be published by another data engineer or administrator.",
   "选好每个词的口径后再点「AI 起草」": "Pick a definition for each word, then click \"AI draft\".",
+  "选好每个词的口径后再点「用模型生成草稿」": "Pick a definition for each word, then click \"Generate draft with the model\".",
   "选择主题": "Choose a subject",
   "选择取值": "Choose a value",
   "选择记录所在的映射，填写源表主键与解密原因。原因会记入审计日志。": "Pick the mapping that holds the record, then enter the source-table primary key and the reason. The reason is written to the audit log.",

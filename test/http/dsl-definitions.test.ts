@@ -18,16 +18,17 @@
 import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
-import { dslVersions, snapshots, tasks } from '../../app/.server/db/schema';
+import { auditLogs, dslVersions, snapshots, tasks } from '../../app/.server/db/schema';
 import { createDefinition, getDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { addAlias } from '../../app/.server/knowledge/aliases';
+import { acceptProposal, proposeKnowledge } from '../../app/.server/knowledge/proposals';
 import { syncSource } from '../../app/.server/source-sync';
 import { todayUtc } from '../../app/.server/templates';
 import { entityOf } from '../../app/lib/canonical-model';
 import { formToYaml, type MetricForm } from '../../app/lib/metric-form';
 import { formToYaml as tagFormToYaml, type TagForm } from '../../app/lib/tag-form';
 import { drain, memberOf, newTenant } from '../pipeline/fixtures';
-import { fakeLlm, json, platformDefault } from '../pipeline/llm-fixtures';
+import { fakeLlm, json, platformDefault, type LlmRequest } from '../pipeline/llm-fixtures';
 import { publishedIdentitySources } from '../pipeline/identity-fixtures';
 import { grantOnSource } from '../pipeline/source-fixtures';
 import { loginAs, resetDb, startApp, type TestApp } from './harness';
@@ -36,7 +37,7 @@ let app: TestApp;
 beforeAll(async () => { app = await startApp(); });
 afterAll(async () => { await app?.close(); await closeDb(); });
 beforeEach(async () => { await resetDb(); app.outbox.length = 0; });
-afterEach(() => { app.setLlmFetch(undefined); vi.unstubAllEnvs(); });
+afterEach(() => { app.setLlmFetch(undefined); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 const REVENUE = 'base: order\nmeasure: { agg: sum, field: amount }\ndimensions:\n  - { name: city, path: order.customer_id -> customer.city }\n';
 
@@ -752,6 +753,24 @@ function modelReplies(content: unknown) {
   fakeLlm(f => app.setLlmFetch(f), () => json(content));
 }
 
+/** 种两个窗口字段不同的已发布指标、别名都是同一个词（检索判成歧义）；每个用例换一个词，避免互相影响、单独跑也能过 */
+async function seedAmbiguity(anEmail: string, deEmail: string, alias: string, keys: [string, string][]) {
+  const { acme } = await publishedIdentitySources({ orders: true });
+  const me = await memberOf(acme, anEmail, 'analyst');
+  const reviewer = await memberOf(acme, deEmail, 'data_engineer');
+  const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+  for (const [key, field] of keys) {
+    await createDefinition(me, 'metric', key, windowed(field));
+    await publishDefinition(reviewer, 'metric', key, 1);
+    await addAlias(me, { targetId: `metric:${key}`, alias });
+  }
+  return { acme, analyst: await loginAs(app, anEmail) };
+}
+
+/** 发给模型的 user 消息里「与需求相关的条目」一节（标题与需求标题之间） */
+const entriesSection = (received: LlmRequest[]) =>
+  received[0]!.body.messages.find(m => m.role === 'user')!.content.split('# 与需求相关的条目')[1]!.split('# 需求')[0]!;
+
 describe('用模型生成指标草稿', () => {
   it('分析师写需求生成草稿填进编辑框、不保存，填键后保存为第 1 版草稿；不过校验时 422 保持原内容', async () => {
     const acme = await newTenant('acme');
@@ -788,7 +807,7 @@ describe('用模型生成指标草稿', () => {
     expect(editorYaml(badHtml)).toBe(REVENUE);
   });
 
-  it('需求里的词挂两个同别名指标时：草稿照常生成，页面上出现「这些词有多种理解」与指向业务知识页的候选链接', async () => {
+  it('需求里的词挂两个同别名指标时：先停下列出候选单选、不调模型也不写审计，需求原文与编辑框都还在（#1636）', async () => {
     const { acme } = await publishedIdentitySources({ orders: true });
     const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
     const reviewer = await memberOf(acme, 'de@acme.com', 'data_engineer');
@@ -800,17 +819,166 @@ describe('用模型生成指标草稿', () => {
       await addAlias(analyst, { targetId: `metric:${key}`, alias: '营收' });
     }
 
-    modelReplies({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] });
+    platformDefault();
+    const existing = 'base: order\nmeasure: { agg: count, field: order_id }\n';
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
     const res = await (await loginAs(app, 'analyst@acme.com'))
+      .post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '营收', yaml: existing });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    // 先停下（#1636，有意的行为变化）：候选列成单选（choice:<词> radio），需求原文与编辑框内容都还在，模型没被调用
+    expect(html).toMatch(/data-ambiguity[^>]*>.*?这些词有多种理解/s);
+    expect(html).toContain('type="radio"');
+    expect(html).toContain('name="choice:营收"');
+    expect(html).toContain('value="metric:revenue_365d"');
+    expect(html).toContain('value="metric:gmv_365d"');
+    expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>营收<\/textarea>/);
+    expect(editorYaml(html)).toBe(existing);
+    expect(received).toEqual([]); // 没有调模型
+    const audits = await getDb().select().from(auditLogs).where(and(eq(auditLogs.tenantId, acme), eq(auditLogs.action, 'definition.model_draft_failed')));
+    expect(audits).toHaveLength(0);
+  });
+
+  it('歧义候选可点选（#1636）：不选就提交 400 并重新列出候选；选中后按所选口径生成，提示带「成员已选」、没被选的候选不进条目', async () => {
+    const { analyst } = await seedAmbiguity('an-pick@acme.com', 'de-pick@acme.com', '成交额', [['revenue_pick', 'created_at'], ['gmv_pick', 'paid_at']]);
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
+
+    // 候选列出来了但不选就点「用模型生成草稿」：每组 radio 前的隐藏空值也提交（choice:成交额=），400、重新列出候选、提示重新选择，模型没被调用
+    const none = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '近 30 天成交额', yaml: '', 'choice:成交额': '' });
+    expect(none.status).toBe(400);
+    const noneHtml = await none.text();
+    expect(noneHtml).toContain('data-ambiguity');
+    expect(noneHtml).toContain('type="radio"');
+    expect(noneHtml).toContain('name="choice:成交额"');
+    expect(noneHtml).toContain('value="metric:revenue_pick"');
+    expect(noneHtml).toContain('data-stale');
+    expect(noneHtml).toContain('所选口径已失效或不在候选里，请重新选择');
+    expect(noneHtml).toMatch(/<textarea[^>]*name="request"[^>]*>近 30 天成交额<\/textarea>/);
+    expect(editorYaml(noneHtml)).toBe('');
+    expect(received).toEqual([]); // 没有调模型
+
+    // 选中 revenue_pick 再提交：草稿生成，提示里带「成员已选」行，没被选的 gmv_pick 不在「与需求相关的条目」里
+    const res = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '近 30 天成交额', yaml: '', 'choice:成交额': 'metric:revenue_pick' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(editorYaml(html)).toContain('# 模型根据需求生成，请核对');
+    expect(html).toContain('data-generated');
+    expect(received).toHaveLength(1); // 第二次才调了模型
+    const prompt = received[0]!.body.messages.find(m => m.role === 'user')!.content;
+    expect(prompt).toContain('成员已选：按 revenue_pick（metric:revenue_pick）理解『成交额』');
+    const entries = entriesSection(received);
+    expect(entries).not.toContain('gmv_pick');
+    expect(entries).toContain('metric:revenue_pick');
+  });
+
+  it('伪造的所选口径（标识不在候选里）报 400（#1636）：重新列出候选并提示重新选择，需求原文不变，模型没被调用', async () => {
+    const { analyst } = await seedAmbiguity('an-stale@acme.com', 'de-stale@acme.com', '流水', [['revenue_stale', 'created_at'], ['gmv_stale', 'paid_at']]);
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
+
+    const res = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '按月看流水', yaml: '', 'choice:流水': 'metric:nonexistent' });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain('data-ambiguity');
+    expect(html).toContain('type="radio"');
+    expect(html).toContain('data-stale');
+    expect(html).toContain('所选口径已失效或不在候选里，请重新选择');
+    expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>按月看流水<\/textarea>/);
+    expect(received).toEqual([]); // 没有调模型
+  });
+
+  it('编辑框已有内容时先点选再生成（#1636）：给出只读草稿与需求，确认覆盖（applyDraft）后才替换', async () => {
+    const { analyst } = await seedAmbiguity('an-cover@acme.com', 'de-cover@acme.com', '销售额', [['revenue_cover', 'created_at'], ['gmv_cover', 'paid_at']]);
+    platformDefault();
+    fakeLlm(f => app.setLlmFetch(f), () => json(DRAFT_REPLY));
+
+    // 先停下列单选，编辑框已有内容原样带回
+    const stopped = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '近 30 天销售额', yaml: REVENUE, 'choice:销售额': '' });
+    expect(stopped.status).toBe(400);
+    expect(editorYaml(await stopped.text())).toBe(REVENUE);
+
+    // 选中后照常进「确认覆盖」：编辑框保持原内容、草稿只读、有 applyDraft 按钮
+    const res = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '近 30 天销售额', yaml: REVENUE, 'choice:销售额': 'metric:revenue_cover' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(editorYaml(html)).toBe(REVENUE);
+    expect(html).not.toContain('data-generated');
+    expect(html).toContain('data-draft-confirm');
+    const draft = draftYaml(html);
+    expect(draft).toContain('# 模型根据需求生成，请核对');
+
+    const applied = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'applyDraft', kind: 'metric', key: '', yaml: REVENUE, draft });
+    expect(applied.status).toBe(200);
+    const appliedHtml = await applied.text();
+    expect(editorYaml(appliedHtml)).toBe(draft);
+    expect(appliedHtml).toContain('data-generated');
+  });
+
+  it('标签起草遇到歧义同样先停下（#1636）：候选列成单选、不调模型，需求原文不变；不选再点一次同样 400', async () => {
+    const { analyst } = await seedAmbiguity('an-tag@acme.com', 'de-tag@acme.com', '成交金额', [['revenue_tag', 'created_at'], ['gmv_tag', 'paid_at']]);
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ rules: [{ value: 'high', when: { gte: 10 } }], unsupported: [] }));
+
+    const res = await analyst.post('/analytics/definitions/new?kind=tag&mode=yaml', { intent: 'model-draft', kind: 'tag', key: '', request: '成交金额高的人', yaml: '' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('data-ambiguity');
+    expect(html).toContain('type="radio"');
+    expect(html).toContain('value="metric:revenue_tag"');
+    expect(html).not.toContain('data-stale');
+    expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>成交金额高的人<\/textarea>/);
+    expect(received).toEqual([]); // 没有调模型
+
+    // 候选已经列出、一个都没选就再点一次（提交的是隐藏空值）：服务端按过期核对，400、提示重新选择
+    const again = await analyst.post('/analytics/definitions/new?kind=tag&mode=yaml', { intent: 'model-draft', kind: 'tag', key: '', request: '成交金额高的人', yaml: '', 'choice:成交金额': '' });
+    expect(again.status).toBe(400);
+    expect(await again.text()).toContain('所选口径已失效或不在候选里，请重新选择');
+    expect(received).toEqual([]); // 仍然没有调模型
+  });
+
+  it('接受「营收 → revenue_365d」的默认指向后不再待选：不带选择也照常生成（#1636，AC 检索回退 / 默认指向不打断）', async () => {
+    const { acme } = await seedAmbiguity('an-default@acme.com', 'de-default@acme.com', '营收', [['revenue_365d', 'created_at'], ['gmv_365d', 'paid_at']]);
+    const proposal = (await getDb().transaction(tx => proposeKnowledge(tx, acme, {
+      targetId: 'metric:revenue_365d', kind: 'term_default', content: { term: '营收' },
+      evidence: [{ ref: 'metric:revenue_365d', version: 1 }], generatorVersion: 'test-gen-1',
+    })))!;
+    await acceptProposal(await memberOf(acme, 'an-default@acme.com', 'analyst'), proposal.id);
+
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
+    const res = await (await loginAs(app, 'an-default@acme.com'))
       .post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '营收', yaml: '' });
     expect(res.status).toBe(200);
     const html = await res.text();
-    // 草稿照常生成，编辑框上方出现歧义提示：词、两个候选链接与说明
+    expect(html).not.toContain('data-ambiguity');
     expect(editorYaml(html)).toContain('# 模型根据需求生成，请核对');
-    expect(html).toMatch(/data-ambiguity[^>]*>.*?这些词有多种理解/s);
-    expect(html).toMatch(/<a[^>]*href="\/knowledge\?item=metric%3Arevenue_365d"[^>]*>revenue_365d<\/a>/);
-    expect(html).toMatch(/<a[^>]*href="\/knowledge\?item=metric%3Agmv_365d"[^>]*>gmv_365d<\/a>/);
-    expect(html).toContain('请确认模型选的是否是你要的口径，或在需求里写明');
+    expect(received).toHaveLength(1);
+  });
+
+  it('歧义消失前选好的口径在重新检索后已无歧义时被忽略（#1636，AC2 最后一句）：照常起草，提示不带「成员已选」，旧选项外的候选不被当落选项去掉', async () => {
+    const { acme } = await seedAmbiguity('an-gone@acme.com', 'de-gone@acme.com', '营收', [['revenue_365d', 'created_at'], ['gmv_365d', 'paid_at']]);
+    const proposal = (await getDb().transaction(tx => proposeKnowledge(tx, acme, {
+      targetId: 'metric:revenue_365d', kind: 'term_default', content: { term: '营收' },
+      evidence: [{ ref: 'metric:revenue_365d', version: 1 }], generatorVersion: 'test-gen-1',
+    })))!;
+    await acceptProposal(await memberOf(acme, 'an-gone@acme.com', 'analyst'), proposal.id);
+
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
+    // 设默认指向之前页面列出过候选、成员选了 gmv_365d；默认指向设好后歧义消失，这个旧选择应被忽略
+    const res = await (await loginAs(app, 'an-gone@acme.com'))
+      .post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '营收', yaml: '', 'choice:营收': 'metric:gmv_365d' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain('data-ambiguity');
+    expect(html).not.toContain('data-stale');
+    expect(html).toContain('data-generated');
+    expect(received).toHaveLength(1);
+    const prompt = received[0]!.body.messages.find(m => m.role === 'user')!.content;
+    expect(prompt).not.toContain('成员已选');
+    // 没有按旧选择裁剪：gmv_365d 仍在「与需求相关的条目」里
+    expect(entriesSection(received)).toContain('metric:gmv_365d');
   });
 
   it('编辑框为空时直接填入完整 YAML，上方逐项说明、认不出的词与不支持的说法（固定原因），没有「没有填入」的提示', async () => {

@@ -38,6 +38,7 @@ import { navFor } from '~/.server/nav';
 import { AppShell } from '~/components/app-shell';
 import { MappingEditor, MappingErrors } from '~/components/mapping-editor';
 import { formOfEcho, MetricBuilder, type BuilderEntity } from '~/components/metric-builder';
+import { CircleAlert } from 'lucide-react';
 import { formOfTagEcho, TagBuilder, type TagMetricOption } from '~/components/tag-builder';
 import { MetricParsePanel } from '~/components/metric-parse-panel';
 import { PageHeader } from '~/components/page-header';
@@ -272,8 +273,10 @@ export async function action({ request }: Route.ActionArgs) {
   const keep = {
     key, request: requirement, generated: false, form: echo, tagForm: tagEcho, echoId: crypto.randomUUID(),
     dropped: undefined as DroppedItem[] | undefined,
-    /** model-draft 检索判出的歧义（#827、#853）：词与候选，草稿照常生成、在上方提示成员确认；其余分支占位让组件统一读 */
+    /** model-draft 检索判出的歧义（#827、#853）：先点选后生成（#1636），词与候选列成单选；其余分支占位让组件统一读 */
     ambiguity: undefined as DraftAmbiguityInfo | undefined,
+    /** model-draft 的选择过期（#1636，伪造或漏选由服务端核对出来）：提示重新选择；其余分支占位 */
+    stale: false as boolean,
     /** 指标 model-draft 的逐项说明与待确认的草稿（编辑框已有内容时才有 draft，#1163）；其余分支占位 */
     explanation: null as DraftExplanation | null,
     draft: null as string | null,
@@ -336,13 +339,24 @@ export async function action({ request }: Route.ActionArgs) {
       return { ...keep, mode: 'builder', tagForm: JSON.stringify(tagFormOf(JSON.stringify(parsed))), yaml: undefined, error: null, issues: [], summary: null, sql: null };
     }
     if (intent === 'model-draft') {
-      const generated = await modelDraftForDefinition(member, kind, requirement);
+      // 歧义候选的点选（#1636，照工作台 #1627）：收集 choice:<词> 字段（词可能含空格或标点，按前缀截出，不用 split）传给起草核对。
+      // 每组 radio 前有组件渲染的同名隐藏空值：一个都没选时提交的是空串，服务端按「标识不在候选里」核对为过期；选了时每个词取最后一个
+      const picked = new Map<string, string>();
+      for (const [k, v] of form.entries()) if (k.startsWith('choice:')) picked.set(k.slice('choice:'.length), String(v));
+      const chosen = [...picked].map(([term, entryId]) => ({ term, entryId }));
+      const generated = await modelDraftForDefinition(member, kind, requirement, chosen);
+      // 一词多义先停下（#1636）：不调模型，需求原文与编辑框内容原样带回（choice: 字段同在定义表单里，save / check 等其他 intent 会忽略）；
+      // 选择伪造或过期（服务端核对没过）时 400：候选重新列出、提示重新选择，不带草稿也不带说明
+      if (generated.ambiguity) {
+        const waiting = { error: null, issues: [] as DslIssue[], yaml: yamlInput, summary: null, sql: null, ...keep, ambiguity: generated.ambiguity, stale: !!generated.stale };
+        return generated.stale ? data(waiting, { status: 400 }) : waiting;
+      }
       // 指标：编辑框为空或还是示例时直接填入；已有内容时 yaml 回显原内容（echoId 变了编辑框会重挂载），草稿等成员确认覆盖
       const blank = yamlInput.trim() === '' || yamlInput.trim() === EXAMPLES.metric.example.trim();
       if (kind === 'metric' && !blank) {
-        return { error: null, issues: [], yaml: yamlInput, summary: null, sql: null, ...keep, ambiguity: generated.ambiguity, explanation: generated.explanation, draft: generated.yaml };
+        return { error: null, issues: [], yaml: yamlInput, summary: null, sql: null, ...keep, explanation: generated.explanation, draft: generated.yaml };
       }
-      return { error: null, issues: [], yaml: generated.yaml, summary: null, sql: null, ...keep, generated: true, ambiguity: generated.ambiguity, explanation: generated.explanation };
+      return { error: null, issues: [], yaml: generated.yaml, summary: null, sql: null, ...keep, generated: true, explanation: generated.explanation };
     }
     if (kind === 'metric' && intent === 'applyDraft') {
       // 确认覆盖：隐藏草稿是客户端回传的，重新 checkMetric，不合法按行列 400、编辑框保持原内容；不回传说明（只显示「已用模型生成草稿」）
@@ -459,8 +473,9 @@ export default function NewDefinition({ loaderData, actionData }: Route.Componen
                   </div>
                 </Field>
                 {actionData?.generated && <p className="text-sm text-muted-foreground" data-generated>已用模型生成草稿，请核对后填写键并保存。</p>}
+                {actionData?.stale && <p className="flex items-center gap-1 text-sm text-red-600" data-stale><CircleAlert className="size-4" />{t('所选口径已失效或不在候选里，请重新选择')}</p>}
                 {actionData?.ambiguity && (
-                  <DraftAmbiguity ambiguity={actionData.ambiguity} hint="请确认模型选的是否是你要的口径，或在需求里写明；常用的理解可以在助手里选定后设为默认口径。" />
+                  <DraftAmbiguity ambiguity={actionData.ambiguity} select hint={t('选好每个词的口径后再点「用模型生成草稿」')} />
                 )}
                 {kind === 'metric' && actionData?.explanation && <MetricParsePanel parse={actionData.explanation} />}
                 {kind === 'metric' && actionData?.draft && (

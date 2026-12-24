@@ -174,15 +174,16 @@ const entityNotesOf = (hits: CatalogEntry[], notes: ReadonlyMap<string, string>)
   return lines;
 };
 
-/** 排序出的条目的 Markdown，估算超过 SEARCH_TOKENS 时减少条数（notes 与条目一起算预算，被减条目带进来的说明随之去掉）；
+/** 排序出的条目的 Markdown，估算超过 SEARCH_TOKENS 时减少条数（notes 与条目一起算预算，被减条目带进来的说明随之去掉；reserve 是
+ *  不参与裁剪的预留量——「成员已选」行的估算 token 数，比较时加上）；
  *  notes 是实体条目 id → 业务说明（draftSearch 透传，检索回退时为空）：有的话指标 / 标签条目在节末带「## 所属实体的业务说明」小节，
  *  没传或为空时输出与原来逐字相同 */
-function relevantMarkdown(hits: CatalogEntry[], notes?: ReadonlyMap<string, string>): string {
+function relevantMarkdown(hits: CatalogEntry[], notes?: ReadonlyMap<string, string>, reserve = 0): string {
   for (let n = hits.length; n > 0; n--) {
     const md = toMarkdown(hits.slice(0, n));
     const lines = notes?.size ? entityNotesOf(hits.slice(0, n), notes) : [];
     const text = lines.length ? `${md}\n\n## 所属实体的业务说明\n\n${lines.join('\n')}` : md;
-    if (estimateTokens(text) <= SEARCH_TOKENS) return text;
+    if (estimateTokens(text) + reserve <= SEARCH_TOKENS) return text;
   }
   return toMarkdown([]);
 }
@@ -192,13 +193,18 @@ function relevantMarkdown(hits: CatalogEntry[], notes?: ReadonlyMap<string, stri
  * 条目由调用方经 catalog/draft-search.ts 排好传入（这里保持纯函数，不读库），只按 SEARCH_TOKENS 截断；
  * notes 是实体条目 id → 业务说明（#1635，draftSearch 从 knowledgeContext 透传）：命中的指标 / 标签条目在「与需求相关的条目」一节末尾
  * 带所属实体的说明（写法照工作台知识段），检索回退时调用方传空 Map、输出与原来逐字相同；
+ * picks 是成员点选的口径（#1636，服务端核对过）：每组一行「成员已选：…」（写法照 ADR-0056）写在「与需求相关的条目」一节开头（调用方已把
+ * 没被选的候选条目去掉），这些行不参与裁剪；不传或为空时输出与原来逐字相同；
  * 目录里没有可用的东西时（如标签没有可引用的指标）返回提示，调用方不发请求
  */
-export function definitionDraftMessages(kind: DslKind, request: string, catalog: Catalog, ranked: CatalogEntry[], notes?: ReadonlyMap<string, string>): LlmMessage[] | { unavailable: string } {
+export function definitionDraftMessages(kind: DslKind, request: string, catalog: Catalog, ranked: CatalogEntry[], notes?: ReadonlyMap<string, string>, picks?: { term: string; entryId: string; name: string }[]): LlmMessage[] | { unavailable: string } {
   const { system, unavailable } = DRAFTS[kind];
   const hint = unavailable(catalog);
   if (hint) return { unavailable: hint };
-  const user = [layeredContext(catalog, ranked, OVERVIEW_TOKENS), `# 与需求相关的条目\n\n${relevantMarkdown(ranked, notes)}`, `# 需求\n\n${request}`].join('\n\n');
+  const pickLines = (picks ?? []).map(c => `成员已选：按 ${c.name}（${c.entryId}）理解『${c.term}』`);
+  const entries = relevantMarkdown(ranked, notes, estimateTokens(pickLines.join('\n')));
+  const searchPart = pickLines.length ? `# 与需求相关的条目\n\n${pickLines.join('\n')}\n\n${entries}` : `# 与需求相关的条目\n\n${entries}`;
+  const user = [layeredContext(catalog, ranked, OVERVIEW_TOKENS), searchPart, `# 需求\n\n${request}`].join('\n\n');
   return [
     { role: 'system', content: system },
     { role: 'user', content: user },

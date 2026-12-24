@@ -9,6 +9,7 @@ import { auditLogs, dslVersions, llmCalls } from '../../app/.server/db/schema';
 import { buildCatalog, estimateTokens, OVERVIEW_TOKENS, type CatalogInput } from '../../app/.server/catalog';
 import { deriveProjection } from '../../app/.server/catalog/projection';
 import { rank } from '../../app/.server/catalog/rank';
+import * as rankModule from '../../app/.server/catalog/rank';
 import { knowledgeKey } from '../../app/.server/knowledge/catalog';
 import { saveBusinessNote } from '../../app/.server/business-notes';
 import { addAlias } from '../../app/.server/knowledge/aliases';
@@ -23,7 +24,7 @@ import { publishedIdentitySources } from './identity-fixtures';
 
 afterAll(async () => { await closeDb(); });
 beforeEach(async () => { await resetDb(); });
-afterEach(() => { setLlmFetch(undefined); vi.unstubAllEnvs(); });
+afterEach(() => { setLlmFetch(undefined); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 /** 答复带的 token 数，记进 llm_calls */
 const USAGE = { prompt_tokens: 600, completion_tokens: 100 };
@@ -57,6 +58,13 @@ const failures = (tenantId: string) => getDb().select().from(auditLogs)
 /** 调用应当失败：返回抛出的错误 */
 const failure = (p: Promise<unknown>) => p.then(() => { throw new Error('应当失败'); }, (e: unknown) => e as DslError);
 
+/** 起草并取成功分支（#1636 起返回值是联合类型）：这些用例的租户没有歧义词，歧义 / 过期分支由本文件末尾的「一词多义」用例覆盖 */
+async function drafted(actor: Parameters<typeof modelDraftForDefinition>[0], kind: string, request: string) {
+  const r = await modelDraftForDefinition(actor, kind, request);
+  if (!('yaml' in r)) throw new Error('意外被判歧义，用例假设没有歧义');
+  return r;
+}
+
 describe('用模型生成指标定义草稿', () => {
   it('分析师按需求生成：YAML 过校验、带核对注释、不写 dsl_versions；上下文不含敏感字段；保存后由另一位数据工程师发布', async () => {
     const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
@@ -64,7 +72,7 @@ describe('用模型生成指标定义草稿', () => {
     platformDefault();
     const { received } = fakeLlm(setLlmFetch, () => json(MODEL_REVENUE, USAGE));
 
-    const { yaml, explanation } = await modelDraftForDefinition(analyst, 'metric', REQUEST);
+    const { yaml, explanation } = await drafted(analyst, 'metric', REQUEST);
     expect(yaml.startsWith('# 模型根据需求生成，请核对\n')).toBe(true);
     expect(parse(yaml)).toEqual(MODEL_REVENUE.spec);
     // 返回逐项说明（#1162）：等于模型给的三项；purpose 仍是 metric_draft（reasoning 档）
@@ -141,7 +149,7 @@ describe('用模型生成指标定义草稿', () => {
     };
     fakeLlm(setLlmFetch, () => json(REPLY, USAGE));
 
-    const { yaml, explanation } = await modelDraftForDefinition(analyst, 'metric', '奶粉消费金额 近 90 天');
+    const { yaml, explanation } = await drafted(analyst, 'metric', '奶粉消费金额 近 90 天');
     expect(yaml).toContain('order_item.product_id -> product.category');
     expect(yaml).toContain('order_item.order_id -> order.created_at');
     // 路径原样保留：过指标校验（order_item / product / order 都是标准实体、关系是内置的，空上下文即可）
@@ -251,7 +259,7 @@ describe('用模型生成指标定义草稿', () => {
     platformDefault();
     fakeLlm(setLlmFetch, () => json({ ...MODEL_REVENUE, unsupported: ['还想要按小时的峰值，做不到'] }, USAGE));
 
-    const { yaml, explanation } = await modelDraftForDefinition(analyst, 'metric', REQUEST);
+    const { yaml, explanation } = await drafted(analyst, 'metric', REQUEST);
     expect(parse(yaml)).toEqual(MODEL_REVENUE.spec);
     expect(explanation).toMatchObject({ unsupported: ['还想要按小时的峰值，做不到'] });
     expect(await failures(acme)).toHaveLength(0);
@@ -340,7 +348,7 @@ describe('用模型生成标签定义草稿', () => {
     platformDefault();
     const { received } = fakeLlm(setLlmFetch, () => json(MODEL_TIER, USAGE));
 
-    const { yaml, explanation } = await modelDraftForDefinition(analyst, 'tag', TAG_REQUEST);
+    const { yaml, explanation } = await drafted(analyst, 'tag', TAG_REQUEST);
     expect(yaml.startsWith('# 模型根据需求生成，请核对\n')).toBe(true);
     expect(parse(yaml)).toEqual(MODEL_TIER);
     // 标签不走一句话解析的输出形状（#1162）：没有逐项说明
@@ -420,7 +428,7 @@ describe('用模型生成标签定义草稿', () => {
     };
     const { received } = fakeLlm(setLlmFetch, () => json(multi, USAGE));
 
-    const { yaml } = await modelDraftForDefinition(analyst, 'tag', '近 30 天下单 3 次以上但消费为 0 的人');
+    const { yaml } = await drafted(analyst, 'tag', '近 30 天下单 3 次以上但消费为 0 的人');
     expect(parse(yaml)).toEqual(multi);
     expect((await calls(acme))[0]).toMatchObject({ purpose: 'tag_draft', schemaValid: true });
     // 提示词写出单指标、多指标、做不到三种骨架
@@ -513,5 +521,127 @@ describe('大目录下的起草上下文（#855：第一层分组 + 相关分组
     expect(content).toContain('## field:e_7.id ');
     // 总量不超过分层上下文与检索段各自的预算加需求本身
     expect(estimateTokens(content)).toBeLessThanOrEqual(OVERVIEW_TOKENS + 6000 + estimateTokens(REQUEST) + 40);
+  });
+});
+
+describe('一词多义先点选（#1636：先停下、选择由服务端核对）', () => {
+  /** 种两个窗口字段不同的已发布指标、别名都是同一个词（检索判成歧义）；每个用例换一个词，避免互相影响、单独跑也能过 */
+  const seedAmbiguity = async (anEmail: string, deEmail: string, alias: string, keys: [string, string][]) => {
+    const { acme } = await publishedIdentitySources({ orders: true });
+    const me = await memberOf(acme, anEmail, 'analyst');
+    const reviewer = await memberOf(acme, deEmail, 'data_engineer');
+    const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+    for (const [key, field] of keys) {
+      await createDefinition(me, 'metric', key, windowed(field));
+      await publishDefinition(reviewer, 'metric', key, 1);
+      await addAlias(me, { targetId: `metric:${key}`, alias });
+    }
+    return acme;
+  };
+
+  it('没传 chosen 先停下返回待选组；伪造、词不在组里、同词选两次都按 stale 返回：不调模型、不写审计（照工作台 #1627 的核对）', async () => {
+    const acme = await seedAmbiguity('an-amb@acme.com', 'de-amb@acme.com', '营收', [['revenue_paid', 'created_at'], ['revenue_created', 'paid_at']]);
+    const analyst = await memberOf(acme, 'an-amb@acme.com', 'analyst');
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(MODEL_REVENUE, USAGE));
+    const before = (await failures(acme)).length;
+
+    const stopped = await modelDraftForDefinition(analyst, 'metric', '营收');
+    if ('yaml' in stopped) throw new Error('应当先停下');
+    const amb = stopped.ambiguity;
+    expect(amb.groups.map(g => g.term)).toEqual(['营收']);
+    expect(amb.groups[0]!.candidates.map(c => c.id).sort()).toEqual(['metric:revenue_created', 'metric:revenue_paid']);
+
+    expect(await modelDraftForDefinition(analyst, 'metric', '营收', [{ term: '营收', entryId: 'metric:nope' }])).toEqual({ ambiguity: amb, stale: true });
+    expect(await modelDraftForDefinition(analyst, 'metric', '营收', [{ term: '别的话', entryId: 'metric:revenue_paid' }])).toEqual({ ambiguity: amb, stale: true });
+    expect(await modelDraftForDefinition(analyst, 'metric', '营收', [
+      { term: '营收', entryId: 'metric:revenue_paid' }, { term: '营收', entryId: 'metric:revenue_created' },
+    ])).toEqual({ ambiguity: amb, stale: true });
+    // 重新检索后核对：都不调模型、不写审计
+    expect(received).toEqual([]);
+    expect((await failures(acme)).length).toBe(before);
+  });
+
+  it('核对通过后按所选口径起草（照 :901）：提示带「成员已选」行、没被选的候选条目不进条目，返回值走成功分支', async () => {
+    const acme = await seedAmbiguity('an-picked@acme.com', 'de-picked@acme.com', '流水', [['revenue_flow', 'created_at'], ['gmv_flow', 'paid_at']]);
+    const analyst = await memberOf(acme, 'an-picked@acme.com', 'analyst');
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(MODEL_REVENUE, USAGE));
+
+    const ok = await modelDraftForDefinition(analyst, 'metric', '流水', [{ term: '流水', entryId: 'metric:revenue_flow' }]);
+    if (!('yaml' in ok)) throw new Error('核对通过应当起草');
+    expect(ok.ambiguity).toBe(null);
+    expect(ok.yaml).toContain('# 模型根据需求生成，请核对');
+    expect(received).toHaveLength(1);
+    const prompt = received[0]!.body.messages[1]!.content;
+    expect(prompt).toContain('成员已选：按 revenue_flow（metric:revenue_flow）理解『流水』');
+    const entries = prompt.split('# 与需求相关的条目')[1]!.split('# 需求')[0]!;
+    expect(entries).not.toContain('gmv_flow');
+    expect(entries).toContain('metric:revenue_flow');
+  });
+
+  it('检索回退（排序抛错、得分全 0）时不打断：不带选择也照常起草（#1636，照工作台 #1626 的回退用例）', async () => {
+    const acme = await seedAmbiguity('an-fb@acme.com', 'de-fb@acme.com', '营业额', [['revenue_fb', 'created_at'], ['gmv_fb', 'paid_at']]);
+    const analyst = await memberOf(acme, 'an-fb@acme.com', 'analyst');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(rankModule, 'rank').mockImplementation(() => { throw new Error('boom'); });
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(MODEL_REVENUE, USAGE));
+
+    const ok = await modelDraftForDefinition(analyst, 'metric', '营业额');
+    if (!('yaml' in ok)) throw new Error('回退时不应当停下');
+    expect(ok.yaml).toContain('# 模型根据需求生成，请核对');
+    expect(received).toHaveLength(1);
+  });
+
+  it('重新检索后已经没有歧义时忽略所选口径照常起草（#1636，AC2 最后一句）：提示不带「成员已选」，旧选项外的候选不被去掉', async () => {
+    const acme = await seedAmbiguity('an-gone@acme.com', 'de-gone@acme.com', '营业款', [['revenue_gone', 'created_at'], ['gmv_gone', 'paid_at']]);
+    const analyst = await memberOf(acme, 'an-gone@acme.com', 'analyst');
+    // 排序抛错走回退，检索结果不判歧义（ambiguity 为 null），模拟歧义消失前就选好的口径
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(rankModule, 'rank').mockImplementation(() => { throw new Error('boom'); });
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(MODEL_REVENUE, USAGE));
+
+    const ok = await modelDraftForDefinition(analyst, 'metric', '营业款', [{ term: '营业款', entryId: 'metric:revenue_gone' }]);
+    if (!('yaml' in ok)) throw new Error('已无歧义时不应当停下');
+    expect(ok.ambiguity).toBe(null);
+    expect(ok.yaml).toContain('# 模型根据需求生成，请核对');
+    expect(received).toHaveLength(1);
+    const prompt = received[0]!.body.messages[1]!.content;
+    expect(prompt).not.toContain('成员已选');
+    expect(prompt.split('# 与需求相关的条目')[1]!.split('# 需求')[0]!).toContain('metric:gmv_gone');
+  });
+});
+
+describe('起草提示带成员点选的口径（#1636：definitionDraftMessages(…, picks)）', () => {
+  /** 两个指标的小目录：都命中需求，成员选了其中一个（照上面 #855 用例的造法，不连库） */
+  const catalogOf = () => buildCatalog({
+    definitions: [
+      { kind: 'metric', key: 'revenue_paid', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 已支付订单的金额合计\n', spaceId: SPACE },
+      { kind: 'metric', key: 'revenue_created', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 下单口径的金额合计\n', spaceId: SPACE },
+    ],
+  });
+  const rankedOf = (c: ReturnType<typeof buildCatalog>) => ['metric:revenue_paid', 'metric:revenue_created'].map(id => c.entries.find(e => e.id === id)!);
+  const REQ = '营收';
+  const PICKS = [{ term: '营收', entryId: 'metric:revenue_paid', name: 'revenue_paid' }];
+  const userOf = (messages: LlmMessage[] | { unavailable: string }) => (messages as LlmMessage[])[1]!.content;
+
+  it('带 picks 时「成员已选」行在「与需求相关的条目」一节的开头（标题下、条目 Markdown 之前）', () => {
+    const c = catalogOf();
+    const content = userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c), new Map(), PICKS));
+    expect(content).toContain(`# 与需求相关的条目\n\n成员已选：按 revenue_paid（metric:revenue_paid）理解『营收』\n\n## metric:revenue_paid`);
+    // 两个 picks 时每组一行
+    const both = userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c), new Map(), [
+      ...PICKS, { term: '成交', entryId: 'metric:revenue_created', name: 'revenue_created' },
+    ]));
+    expect(both).toContain('成员已选：按 revenue_paid（metric:revenue_paid）理解『营收』\n成员已选：按 revenue_created（metric:revenue_created）理解『成交』');
+  });
+
+  it('不传 picks、传空数组：输出与五参调用逐字相同（toEqual）', () => {
+    const c = catalogOf();
+    const five = userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c)));
+    expect(userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c), new Map()))).toBe(five);
+    expect(userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c), new Map(), []))).toBe(five);
   });
 });
