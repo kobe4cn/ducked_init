@@ -51,7 +51,7 @@ export function visibleCatalog(c: Catalog, cls: ProjectionClass): Catalog {
     if (RESTRICTED_HIDDEN_KINDS.has(e.kind)) return [];
     // 概念的关联条目按裁剪后剩下的条目再过滤一遍（防御：关联目前只可能是实体、字段、指标、标签，两类角色都看得到，
     // 但以后 restricted 若再隐藏种类，也不泄露不可见条目的标识与名称）；概念本身两类角色都看得到（ADR-0005）
-    if (e.kind === 'concept') return [{ ...e, related: e.related.filter(r => kept.has(r.id)) } as CatalogEntry];
+    if (e.kind === 'concept') return [{ ...e, related: e.related.filter(r => kept.has(r.id)) }];
     const cleared = RESTRICTED_CLEARED_KEYS[e.kind];
     return [cleared ? { ...e, ...Object.fromEntries([...cleared].map(k => [k, []])) } as CatalogEntry : e];
   });

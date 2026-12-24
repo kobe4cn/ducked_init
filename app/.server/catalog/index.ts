@@ -470,7 +470,7 @@ export function buildCatalog(input: CatalogInput): Catalog {
     entries.push({
       kind: 'concept', id: conceptEntryId(k.conceptId), name: k.name, description: k.definition ?? '',
       conceptId: k.conceptId, definition: k.definition,
-      related: k.relatedIds.flatMap(id => (entryName.has(id) ? [{ id, name: entryName.get(id)! }] : [])),
+      related: k.relatedIds.flatMap(id => { const name = entryName.get(id); return name === undefined ? [] : [{ id, name }]; }),
       needsReview: k.needsReview,
     });
   }
