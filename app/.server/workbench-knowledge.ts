@@ -60,15 +60,18 @@ const entityIdsOf = (e: KnowledgeEntry): string[] =>
 
 /**
  * 一个检索命中条目的行（没有可写的知识时返回空串、不占行）：「- 类型 名称 | 表 | 说明 | 口径 | 别名」，缺的段省略；
- * 指标与标签行尾再接所属实体的说明（`实体 <名> 的说明: …`），seen 记下已经带过的实体，同一实体的说明整节只出现一次
+ * 指标与标签行尾再接所属实体的说明（`实体 <名> 的说明: …`）。同一实体的说明整节只出现一次（notes 里实体的说明就是实体条目的
+ * knowledge.note，是同一段文字），seen 记下说明已经写过的实体：实体排在前面时，实体行写自己的说明并记进 seen，后面的指标 / 标签行不再带；
+ * 指标 / 标签排在前面时，说明跟着第一个带它的行走，后面的实体行见 seen 里已有自己就省掉说明段（别的段照写）
  */
 function entryLine(e: CatalogEntry, tables: KnowledgeTables, notes: ReadonlyMap<string, string>, seen: Set<string>): string {
   if (e.kind !== 'entity' && e.kind !== 'field' && e.kind !== 'metric' && e.kind !== 'tag') return '';
   const segments: string[] = [];
   const ref = tableOf(e, tables);
   if (ref) segments.push(`表 ${ref}`);
-  const note = noteOf(e);
+  const note = e.kind === 'entity' && seen.has(e.id) ? '' : noteOf(e);
   if (note) segments.push(`说明: ${note}`);
+  if (e.kind === 'entity' && note) seen.add(e.id);
   const claims = claimSummary(e);
   if (claims) segments.push(`口径: ${claims}`);
   const aliases = e.knowledge?.aliases?.join('、');
