@@ -25,7 +25,7 @@ export interface CaseResult {
 
 export interface Total { passRate: number; hitRate: number }
 
-/** 提示词哈希：起草 SQL 的 system 消息（不含目录）加输出 Schema */
+/** 提示词哈希：起草 SQL 的 system 消息（不含目录）加输出 Schema；不含业务知识段（#1602，draftMessages 不传第三个参数时逐字不变） */
 export const PROMPT_HASH = hashPrompt(draftMessages('', '')[0]!.content, WORKBENCH_DRAFT_SCHEMA);
 
 const CATALOG_TEXT = catalogText(WORKBENCH_CATALOG, []).text;
@@ -44,6 +44,7 @@ export async function runCase(c: WorkbenchDraftCase, provider: LlmProvider, con:
   const items = c.expect.unsupported ? 0 : tables.length + contains.length;
   let out: { sql?: string; unsupported?: string };
   try {
+    // 这里不读库、不传业务知识段（#1602）；知识段要用 --entry=workbench（走 draftWorkbenchSql）来评
     out = await callModel<{ sql?: string; unsupported?: string }>(provider, draftMessages(c.request, CATALOG_TEXT), WORKBENCH_DRAFT_SCHEMA);
   } catch (e) {
     if (e instanceof LlmError) return { name: c.name, pass: false, hits: 0, items, stage: 'model' };
