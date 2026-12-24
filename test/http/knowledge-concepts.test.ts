@@ -2,12 +2,15 @@
 // 列表卡片带名称、定义、关联条目名称与「需复核」徽章，分析师能新建、修改、停用、确认仍然有效，查看者只读、提交 403；
 // 关联指标被删后「确认仍然有效」400、错误与提示在该卡片；?edit= 在卡片位置展开预填表单，编辑表单校验失败也保留已填内容；
 // 校验失败 400 保留已填内容、错误在对应字段下方；搜索资源路由只回 entity/field/metric/tag；
+// 待审的业务概念提案（kind: 'concept'）显示在列表上方：分析师能接受（提案消失、概念卡片出现）、修改后接受（改后的定义写入）、
+// 拒绝（理由必填），同名冲突与「依据已变化」等错误只在该提案卡片，查看者能看提案、没有按钮、三个 intent 都 403；
 // /knowledge 页头的「业务概念」入口对能看的成员都在，中英文界面都有文案
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { knowledgeConcepts } from '../../app/.server/db/schema';
 import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { saveConcept } from '../../app/.server/knowledge/concepts';
+import { proposeKnowledge } from '../../app/.server/knowledge/proposals';
 import { memberOf } from '../pipeline/fixtures';
 import { publishedIdentitySources } from '../pipeline/identity-fixtures';
 import { loginAs, resetDb, startApp, type TestApp } from './harness';
@@ -29,6 +32,19 @@ const pageOf = async (browser: Awaited<ReturnType<typeof loginAs>>, path = PAGE)
 const cardOf = (html: string, conceptId: string) => html.match(new RegExp(`<li[^>]*data-concept="${conceptId}"[\\s\\S]*?</li>`))?.[0] ?? '';
 /** 一段 HTML 里的错误（role="alert"） */
 const alertOf = (html: string) => html.match(/role="alert"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? '';
+
+/** 待审提案区里的一条提案卡（data-proposal 的 li）：截到下一个 data-proposal= 或区块结束（RelatedPicker 里有嵌套 li，不能照 cardOf 截到第一个 </li>） */
+const proposalOf = (html: string, proposalId: string) =>
+  html.match(new RegExp(`<li[^>]*data-proposal="${proposalId}"[\\s\\S]*?(?=<li[^>]*data-proposal="|</section>)`))?.[0] ?? '';
+
+const GEN = 'test-gen-1';
+const EVIDENCE = [{ ref: 'metric:paid_revenue', version: 1 }];
+const CONTENT = { name: 'GMV 客户', definition: '下单金额高的客户', relatedIds: [TARGET] };
+/** 种一条待审的概念提案（照 test/pipeline/knowledge-concept-proposals.test.ts 的 propose）：目标 concept-new:<小写名> 后缀与内容 name 一致 */
+const seedProposal = (tenantId: string, content: typeof CONTENT, targetId = `concept-new:${content.name.trim().toLowerCase()}`) =>
+  getDb().transaction(tx => proposeKnowledge(tx, tenantId, { targetId, kind: 'concept', content, evidence: EVIDENCE, generatorVersion: GEN }));
+const conceptIdByName = async (tenantId: string, name: string) =>
+  (await getDb().select().from(knowledgeConcepts)).find(c => c.tenantId === tenantId && c.name === name)!.conceptId;
 
 /** 身份打通数据源与订单映射，加一位分析师、一位查看者，发布指标 paid_revenue（sum(amount)） */
 async function setup() {
@@ -201,5 +217,97 @@ describe('业务概念页', () => {
     expect(en).toContain('<h1');
     expect(en).toMatch(/<h1[^>]*>[^<]*Business concepts/);
     expect(en).not.toMatch(/<h1[^>]*>[^<]*业务概念/);
+  }, 180_000);
+
+  it('待审的概念提案显示在列表上方：分析师接受后提案消失、概念卡片出现；修改后接受把改后的定义写进概念', async () => {
+    const { acme } = await setup();
+    const an = await loginAs(app, 'an@acme.com');
+    const seeded = await seedProposal(acme, CONTENT);
+    expect(seeded).not.toBeNull();
+    const proposalId = seeded!.id;
+
+    const html = await pageOf(an);
+    expect(html).toContain('data-proposals');
+    const card = proposalOf(html, proposalId);
+    expect(card).toContain('GMV 客户');
+    expect(card).toContain('下单金额高的客户');
+    expect(card).toContain('paid_revenue');
+    expect(card).toContain('name="intent" value="proposal.accept"');
+    expect(card).toContain('name="intent" value="proposal.acceptEdited"');
+    expect(card).toContain('name="intent" value="proposal.reject"');
+    expect(card).toContain('name="reason"');
+
+    // 接受：302 后提案卡片消失、概念卡片出现（内容是提案里的名称与定义）
+    const res = await an.post(PAGE, { intent: 'proposal.accept', proposalId });
+    expect(res.status).toBe(302);
+    const after = await pageOf(an);
+    expect(proposalOf(after, proposalId)).toBe('');
+    const conceptId = await conceptIdByName(acme, 'GMV 客户');
+    const ccard = cardOf(after, conceptId);
+    expect(ccard).toContain('GMV 客户');
+    expect(ccard).toContain('下单金额高的客户');
+    expect(ccard).toContain('paid_revenue');
+
+    // 修改后接受：改定义提交 → 概念卡片是改后的定义（关联不变）
+    const second = await seedProposal(acme, { name: '回头客', definition: '下单两次的客户', relatedIds: [TARGET] });
+    expect(second).not.toBeNull();
+    const res2 = await an.post(PAGE, {
+      intent: 'proposal.acceptEdited', proposalId: second!.id,
+      name: '回头客', definition: '下过两次单的客户', relatedIds: TARGET,
+    });
+    expect(res2.status).toBe(302);
+    const after2 = await pageOf(an);
+    expect(proposalOf(after2, second!.id)).toBe('');
+    const ccard2 = cardOf(after2, await conceptIdByName(acme, '回头客'));
+    expect(ccard2).toContain('下过两次单的客户');
+    expect(ccard2).not.toContain('下单两次的客户');
+    expect(ccard2).toContain('paid_revenue');
+  }, 180_000);
+
+  it('已有同名概念时接受 400、「已有同名」错误只在该提案卡片、提案仍在；拒绝不填理由 400，填了理由后提案消失', async () => {
+    const { acme, analyst } = await setup();
+    const an = await loginAs(app, 'an@acme.com');
+    await saveConcept(analyst, { name: CONTENT.name, definition: '先手工建的概念', relatedIds: [TARGET] });
+    const seeded = await seedProposal(acme, CONTENT);
+    expect(seeded).not.toBeNull();
+    const proposalId = seeded!.id;
+
+    // 同名冲突是 KnowledgeError（400）：错误只显示在这张提案卡里，提案仍是待审
+    const res = await an.post(PAGE, { intent: 'proposal.accept', proposalId });
+    expect(res.status).toBe(400);
+    const html = decode(await res.text());
+    const card = proposalOf(html, proposalId);
+    expect(card).toContain('已有同名');
+    expect(card).toContain('role="alert"');
+    expect(html.replace(card, '')).not.toContain('role="alert"');
+    expect(proposalOf(await pageOf(an), proposalId)).not.toBe('');
+
+    // 拒绝不填理由：400、提示在该卡片、提案仍在
+    const bad = await an.post(PAGE, { intent: 'proposal.reject', proposalId, reason: '   ' });
+    expect(bad.status).toBe(400);
+    expect(proposalOf(decode(await bad.text()), proposalId)).toContain('请填写拒绝理由');
+    expect(proposalOf(await pageOf(an), proposalId)).not.toBe('');
+
+    // 填了理由：302、提案消失
+    const ok = await an.post(PAGE, { intent: 'proposal.reject', proposalId, reason: '口径不对' });
+    expect(ok.status).toBe(302);
+    expect(proposalOf(await pageOf(an), proposalId)).toBe('');
+  }, 180_000);
+
+  it('查看者能看到待审提案卡片，没有任何按钮与表单，接受 / 修改后接受 / 拒绝都 403', async () => {
+    const { acme } = await setup();
+    const seeded = await seedProposal(acme, CONTENT);
+    expect(seeded).not.toBeNull();
+    const proposalId = seeded!.id;
+    const viewer = await loginAs(app, 'view@acme.com');
+
+    const card = proposalOf(await pageOf(viewer), proposalId);
+    expect(card).toContain('GMV 客户');
+    expect(card).not.toContain('name="intent" value="proposal.accept"');
+    expect(card).not.toContain('name="intent" value="proposal.acceptEdited"');
+    expect(card).not.toContain('name="intent" value="proposal.reject"');
+    expect((await viewer.post(PAGE, { intent: 'proposal.accept', proposalId })).status).toBe(403);
+    expect((await viewer.post(PAGE, { intent: 'proposal.acceptEdited', proposalId, name: 'x', definition: 'y', relatedIds: '' })).status).toBe(403);
+    expect((await viewer.post(PAGE, { intent: 'proposal.reject', proposalId, reason: '不想要' })).status).toBe(403);
   }, 180_000);
 });

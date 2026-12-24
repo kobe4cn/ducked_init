@@ -4,18 +4,24 @@
 // （saveConcept / retireConcept / listConcepts）：租户隔离、审计与目录版本都在服务里，路由不直接碰 knowledge_concepts。
 // 校验失败 400 时带回已填内容（关联条目带名称回填），错误按 ConceptError 的 field 显示在对应输入下方，没有 field 的显示在表单顶部，
 // 「确认仍然有效」的报错（关联的指标或标签已不在目录）显示在该卡片上。成功一律 302 回列表（PRG）。
-// 关联条目用 /knowledge/concepts/search 搜索点选（不手写标识），名称与定义是成员录入的内容，不翻译（ADR-0060）
-import { useEffect, useRef, useState } from 'react';
+// 关联条目用 /knowledge/concepts/search 搜索点选（不手写标识），名称与定义是成员录入的内容，不翻译（ADR-0060）。
+// 列表上方是待审的业务概念提案（kind: 'concept'，ADR-0046 / ADR-0063）：能接受、修改后接受（edits 拼成概念内容交给 acceptProposal）、
+// 拒绝（理由必填，路由自己 trim 判空——rejectProposal 放过空串）；证据的 ref 不进客户端（#524），panel.ts 的 evidenceOf 在服务端换成展示文字
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { data, Form, Link, redirect, useFetcher, useNavigation } from 'react-router';
-import { CircleAlert, Plus, Search, X } from 'lucide-react';
+import { AlertTriangle, CircleAlert, Plus, Search, X } from 'lucide-react';
 import type { Route } from './+types/knowledge.concepts';
 import { assertCan, can, requirePermission } from '~/.server/access';
 import { catalogFor } from '~/.server/assistant/tools';
+import type { CurrentMember } from '~/.server/auth';
 import { getDb } from '~/.server/db/client';
+import type { ProposalContentOf } from '~/.server/db/schema';
 import { errorTextFor, formatServer } from '~/.server/i18n';
 import { getLocale } from '~/.server/locale';
 import { KnowledgeError } from '~/.server/knowledge/basis';
 import { ConceptError, listConcepts, retireConcept, saveConcept } from '~/.server/knowledge/concepts';
+import { evidenceOf, type PanelEvidence } from '~/.server/knowledge/panel';
+import { acceptProposal, listProposals, ProposalError, rejectProposal } from '~/.server/knowledge/proposals';
 import { navFor } from '~/.server/nav';
 import { AppShell } from '~/components/app-shell';
 import { PageHeader } from '~/components/page-header';
@@ -35,8 +41,13 @@ interface RelatedView { id: string; name: string | null }
 /** 提交失败带回的已填值（原样回显成员输入，relatedIds 带名称用于回填已选条目） */
 interface ConceptValues { name: string; definition: string; related: RelatedView[] }
 
-/** action 的失败返回：error 是按界面语言出的文字，field 是错误归属的表单字段，hint 是「确认仍然有效」被拒时的提示 */
-interface FailureData { error: string; field?: 'name' | 'definition' | 'relatedIds'; hint?: boolean; values?: ConceptValues; intent?: string; conceptId?: string }
+/** action 的失败返回：error 是按界面语言出的文字，field 是错误归属的表单字段，hint 是「确认仍然有效」被拒时的提示，
+ *  proposalId 是提案 intent（proposal.*）的错误归属的提案卡 */
+interface FailureData { error: string; field?: 'name' | 'definition' | 'relatedIds'; hint?: boolean; values?: ConceptValues; intent?: string; conceptId?: string; proposalId?: string }
+
+/** 待审提案区里的一张提案卡：内容翻成展示视图（关联标识回填名称），证据只带展示文字与链接（#524，ref 不进客户端）。
+ *  editingName 是 concept: 目标对应的现有概念名（卡片标「修改 {name}」），concept-new: 没有 */
+interface ProposalView { id: string; name: string; definition: string | null; related: RelatedView[]; evidence: PanelEvidence[]; editingName?: string }
 
 export function meta({ matches }: Route.MetaArgs) {
   // RR8 的 MetaMatch 把 loader 数据放在 loaderData 字段；root 出错时为空，回退中文
@@ -54,11 +65,22 @@ export async function loader({ request }: Route.LoaderArgs) {
   // ?edit=<conceptId> 在该卡片位置展开编辑表单（同一个表单组件）：概念已停用或不存在时退回新建
   const editId = new URL(request.url).searchParams.get('edit');
   const editing = concepts.find(c => c.conceptId === editId);
+  // 待审的概念提案（新的在前）：证据在服务端换成展示文字与链接（#524）；concept: 目标从列表里取现有名称标「修改」，
+  // 概念已停用或不在列表时按新概念显示提案内容里的名称
+  const rows = await listProposals(getDb(), member.tenant.id, { kind: 'concept', status: 'proposed' });
+  const evidence = await evidenceOf(member, rows);
   return {
     email: member.email, nav: navFor(member),
     canEdit: can(member.role, 'definitions:draft'),
     concepts: concepts.map(c => ({ conceptId: c.conceptId, name: c.name, definition: c.definition, related: relatedView(c.relatedIds), needsReview: c.needsReview })),
     editing: editing ? { conceptId: editing.conceptId, name: editing.name, definition: editing.definition ?? '', related: relatedView(editing.relatedIds) } : null,
+    proposals: rows.map((p, i) => {
+      const content = p.content as ProposalContentOf['concept'];
+      const existing = p.targetId.startsWith('concept:')
+        ? concepts.find(c => c.conceptId === p.targetId.slice('concept:'.length))
+        : undefined;
+      return { id: p.id, name: content.name, definition: content.definition, related: relatedView(content.relatedIds), evidence: evidence[i], editingName: existing?.name };
+    }),
   };
 }
 
@@ -67,6 +89,10 @@ export async function action({ request }: Route.ActionArgs) {
   const form = await request.formData();
   const intent = String(form.get('intent') ?? '');
   const conceptId = form.has('conceptId') ? String(form.get('conceptId')) : undefined;
+  // 提案 intent 的错误在 concept.* 的 catch 之前单独处理（见 proposalAction），不然会被归到 relatedIds、带回新建表单的值
+  if (intent === 'proposal.accept' || intent === 'proposal.acceptEdited' || intent === 'proposal.reject') {
+    return await proposalAction(request, member, form, intent);
+  }
   try {
     if (intent === 'concept.save') {
       // 权限由 saveConcept 里的 assertCan 抛 403；definition 是空串时服务里按没填处理
@@ -109,14 +135,57 @@ export async function action({ request }: Route.ActionArgs) {
   }
 }
 
+/** 处理提案 intent（接受 / 修改后接受 / 拒绝）：成功 302 回列表（PRG）。错误单独成段：ProposalError（404 没有这个提案、
+ *  409 已处理过或依据已变化）与 KnowledgeError（400，同名冲突等——proposals.ts 把 ConceptError 统一成了它）都不带 field，
+ *  走上面 concept.* 的 catch 会错归到 relatedIds；返回 { error, intent, proposalId }，错误显示在该提案卡片里（role="alert"），
+ *  acceptEdited 再带回已填的名称、定义与关联（名称回填）。403（没有起草权限）由服务函数照抛，不吞 */
+async function proposalAction(request: Request, member: CurrentMember, form: FormData, intent: string) {
+  const proposalId = String(form.get('proposalId') ?? '');
+  try {
+    if (intent === 'proposal.accept') {
+      await acceptProposal(member, proposalId);
+    } else if (intent === 'proposal.acceptEdited') {
+      // 修改后接受：edits 拼成概念内容交给 acceptProposal（生成知识用改后的值，提案行的内容与指纹保持原样）
+      await acceptProposal(member, proposalId, {
+        name: String(form.get('name') ?? ''), definition: String(form.get('definition') ?? ''),
+        relatedIds: form.getAll('relatedIds').map(String),
+      });
+    } else {
+      // rejectProposal 放过空理由，页面上理由必填：路由自己 trim 判空返回 400（照 panel.ts 的 proposal.reject）
+      const reason = String(form.get('reason') ?? '').trim();
+      if (!reason) {
+        const body: FailureData = { error: formatServer(await getLocale(request), msg('请填写拒绝理由')), intent, proposalId };
+        return data(body, { status: 400 });
+      }
+      await rejectProposal(member, proposalId, reason);
+    }
+    throw redirect('/knowledge/concepts');
+  } catch (e) {
+    if (e instanceof KnowledgeError || e instanceof ProposalError) {
+      const body: FailureData = { error: await errorTextFor(request, e), intent, proposalId };
+      if (intent === 'proposal.acceptEdited') {
+        const namesById = new Map((await catalogFor(member)).entries.map(x => [x.id, x.name]));
+        body.values = {
+          name: String(form.get('name') ?? ''), definition: String(form.get('definition') ?? ''),
+          related: form.getAll('relatedIds').map(String).map(id => ({ id, name: namesById.get(id) ?? null })),
+        };
+      }
+      return data(body, { status: e.status });
+    }
+    throw e;
+  }
+}
+
 export default function KnowledgeConcepts({ loaderData, actionData }: Route.ComponentProps) {
-  const { email, nav, canEdit, concepts, editing } = loaderData;
+  const { email, nav, canEdit, concepts, editing, proposals } = loaderData;
   const t = useT();
   const navigation = useNavigation();
   const submitting = navigation.state === 'submitting';
-  // 表单里的错误（带 field）在对应输入下方，卡片上的错误（确认仍然有效）在该卡片，其余的（停用、概念已不存在）在页顶
+  // 表单里的错误（带 field）在对应输入下方，卡片上的错误（确认仍然有效）在该卡片，提案的错误（proposal.* intent）在该提案卡，
+  // 其余的（停用、概念已不存在）在页顶
+  const proposalError = actionData?.error && actionData.intent?.startsWith('proposal.') ? actionData : null;
   const cardError = actionData?.error && actionData.intent === 'concept.confirm' && actionData.conceptId ? actionData : null;
-  const topError = actionData?.error && !actionData.field && !cardError ? actionData : null;
+  const topError = actionData?.error && !actionData.field && !cardError && !proposalError ? actionData : null;
   // 新建表单的错误只回显到新建表单：values 带回已填内容（关联条目带名称）
   const newFormError = actionData?.intent === 'concept.save' && !actionData.conceptId ? actionData : undefined;
   return (
@@ -143,6 +212,20 @@ export default function KnowledgeConcepts({ loaderData, actionData }: Route.Comp
             error={newFormError}
           />
         </div>
+      )}
+      {proposals.length > 0 && (
+        <section data-proposals className="mb-6 max-w-2xl">
+          <h2 className="mb-3 flex items-center gap-2 text-lg font-semibold">
+            {t('待审提案')}
+            <span className="inline-flex items-center gap-1 text-xs text-amber-600"><AlertTriangle className="size-3" />{t('待确认')}</span>
+          </h2>
+          <ul className="space-y-3">
+            {proposals.map(p => (
+              <ProposalCard key={p.id} t={t} proposal={p} canEdit={canEdit} submitting={submitting}
+                error={proposalError?.proposalId === p.id ? proposalError : undefined} />
+            ))}
+          </ul>
+        </section>
       )}
       {concepts.length === 0 && (
         <div className="max-w-2xl rounded-2xl border bg-white p-6 shadow-sm">
@@ -221,6 +304,102 @@ function ConceptCard({ t, concept, canEdit, submitting, editing, saveError, conf
         </>
       )}
     </li>
+  );
+}
+
+/** 待审的业务概念提案卡（照 knowledge-panel.tsx 的 Proposals）：名称（concept: 目标标「修改 {name}」）、定义、关联名称、证据，
+ *  有起草权限时能接受、修改后接受、拒绝；查看者只读。这条提案的错误（同名冲突、依据已变化、拒绝理由没填）只显示在这张卡里 */
+function ProposalCard({ t, proposal, canEdit, submitting, error }: {
+  t: T; proposal: ProposalView; canEdit: boolean; submitting: boolean; error?: FailureData;
+}) {
+  const p = proposal;
+  return (
+    <li data-proposal={p.id} className="rounded-2xl border border-amber-200 bg-amber-50/50 p-5 shadow-sm">
+      <h3 className="font-semibold">{p.editingName ? t('修改 {name}', { name: p.editingName }) : p.name}</h3>
+      <p className="mt-2 text-sm text-slate-500">{p.definition ?? t('未填写定义')}</p>
+      {p.related.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {p.related.map(r => (
+            <div key={r.id} data-related={r.id} className="rounded-full bg-slate-100 px-2 py-0.5 text-xs">
+              {r.name ?? r.id}
+            </div>
+          ))}
+        </div>
+      )}
+      {p.evidence.length > 0 && (
+        <div className="mt-3 text-xs text-slate-500">
+          {t('证据：')}
+          {p.evidence.map((e, i) => (
+            // 证据的 ref 不进客户端（#524）：loader 在服务端换成展示文字，source_comment / source 证据带链接
+            <Fragment key={`${e.text}:${i}`}>
+              {i > 0 && t('、')}
+              {e.href ? <Link to={e.href} className="hover:underline">{e.text}</Link> : e.text}
+            </Fragment>
+          ))}
+        </div>
+      )}
+      {error?.error && (
+        <Alert variant="destructive" role="alert" className="mt-3">
+          <CircleAlert />
+          <AlertTitle>{error.error}</AlertTitle>
+        </Alert>
+      )}
+      {canEdit && (
+        <div className="mt-4 flex flex-wrap items-start gap-3">
+          <Form method="post" data-proposal-action="accept">
+            <input type="hidden" name="intent" value="proposal.accept" />
+            <input type="hidden" name="proposalId" value={p.id} />
+            <Button type="submit" variant="outline" size="sm" disabled={submitting}>{t('接受')}</Button>
+          </Form>
+          <details className="text-xs">
+            <summary className="cursor-pointer py-1 text-slate-500 hover:text-slate-900">{t('修改后接受')}</summary>
+            <ProposalForm t={t} submitting={submitting} proposal={p} values={error?.values} />
+          </details>
+          <details className="text-xs">
+            <summary className="cursor-pointer py-1 text-slate-500 hover:text-slate-900">{t('拒绝')}</summary>
+            <Form method="post" data-proposal-action="reject" className="mt-2 flex gap-2">
+              <input type="hidden" name="intent" value="proposal.reject" />
+              <input type="hidden" name="proposalId" value={p.id} />
+              <Input name="reason" required maxLength={500} placeholder={t('拒绝理由，最多 500 字')} aria-label={t('拒绝理由')} className="w-64" />
+              <Button type="submit" variant="outline" size="sm" disabled={submitting}>{t('拒绝')}</Button>
+            </Form>
+          </details>
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** 提案「修改后接受」的小表单：结构照 ConceptForm 另写（它的 intent 写死是 concept.save），预填提案内容，
+ *  提交 proposal.acceptEdited 由服务端拼成概念内容；校验失败（同名冲突等）带回的值优先显示 */
+function ProposalForm({ t, submitting, proposal, values }: {
+  t: T; submitting: boolean; proposal: ProposalView; values?: ConceptValues;
+}) {
+  const p = proposal;
+  const related = values?.related ?? p.related;
+  return (
+    <Form method="post" data-proposal-form={p.id} className="mt-2">
+      <input type="hidden" name="intent" value="proposal.acceptEdited" />
+      <input type="hidden" name="proposalId" value={p.id} />
+      <FieldGroup>
+        <Field>
+          <FieldLabel htmlFor={`concept-name-${p.id}`}>{t('名称')}</FieldLabel>
+          <Input id={`concept-name-${p.id}`} name="name" maxLength={CONCEPT_NAME_MAX_LENGTH}
+            defaultValue={values?.name ?? p.name} placeholder={t('如：高价值客户')} />
+        </Field>
+        <RelatedPicker key={related.map(r => r.id).join('\n')} t={t} initial={related} idPrefix={p.id} />
+        <Field>
+          <FieldLabel htmlFor={`concept-definition-${p.id}`}>{t('定义')}</FieldLabel>
+          <textarea id={`concept-definition-${p.id}`} name="definition" rows={3} maxLength={CONCEPT_DEFINITION_MAX_LENGTH}
+            defaultValue={values?.definition ?? p.definition ?? ''}
+            placeholder={t('什么时候用这个说法？没有关联指标或标签时必填')}
+            className="w-full rounded-lg border border-input bg-transparent px-2.5 py-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50" />
+        </Field>
+        <div className="flex items-center gap-3">
+          <Button type="submit" disabled={submitting}>{t('接受修改')}</Button>
+        </div>
+      </FieldGroup>
+    </Form>
   );
 }
 
