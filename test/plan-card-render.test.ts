@@ -217,3 +217,27 @@ describe('未确认的假设在卡片顶部', () => {
     expect(en).not.toMatch(/[一-鿿]/);
   });
 });
+
+describe('所选条目里的业务概念（#1639）', () => {
+  it('概念显示「（业务概念）」种类名与定义、没有「数据截至」；需复核时不显示定义、改显示 amber 的「定义待复核」（颜色配图标与文字）', () => {
+    const defined = render(card({ selected: [{ id: 'concept:vip', name: '高价值客户', kind: 'concept', description: '近一年消费最多的客户' }] }));
+    expect(defined).toContain('<span class="font-medium text-slate-700">高价值客户</span><span class="text-slate-400">（业务概念）</span>');
+    expect(defined).toContain('：近一年消费最多的客户');
+    expect(defined).not.toContain('数据截至');
+    expect(defined).not.toContain('定义待复核');
+
+    const review = render(card({ selected: [{ id: 'concept:zombie', name: '僵尸单', kind: 'concept', needsReview: true }] }));
+    expect(review).toContain('（业务概念）');
+    // 需复核的定义不显示，改显示「定义待复核」：amber 配警告三角（颜色不是唯一信号）
+    expect(review).not.toContain('<span class="text-slate-500">：');
+    expect(review).toContain('text-amber-600');
+    expect(review).toContain('定义待复核');
+    expect(review).not.toContain('数据截至');
+
+    // 其他种类不变：名称后是「：说明」与「（数据截至 …）」，没有种类名
+    const metric = render(card({ selected: [{ id: 'metric:revenue', name: 'revenue', description: '消费金额', asOf: '2026-12-01T00:00:00.000Z' }] }));
+    expect(metric).toContain('：消费金额');
+    expect(metric).toContain('（数据截至 2026-12-01T00:00:00.000Z）');
+    expect(metric).not.toContain('（业务概念）');
+  });
+});

@@ -1,6 +1,7 @@
 // app/.server/assistant/plan-card.ts —— 助手答复下计划卡的视图（#452，分析计划 P4⑯a，ADR-0050 / 0043 / 0005）：带 plan 的
 // assistant 消息在读时（POST 返回与 ?id= 读回）按读者自己的目录组装一张卡片：不存状态、用当前元数据重新 validatePlan 一次
-// （selected 都当作检索过，拦下来的只有依赖变了与看不到所选条目），列出校验结果、所选条目（名称、说明、数据截至）、为何选
+// （selected 都当作检索过，拦下来的只有依赖变了与看不到所选条目），列出校验结果、所选条目（名称、说明、数据截至；业务概念另带
+// 种类名与定义，需复核的不给定义，#1639）、为何选
 // （rationale，#538，计划里没有就不带这个键）、依据、排除了哪些口径（excluded，#539，读者看不到的条目只有原因，id 与名称
 // 都不给——id 自带数据源名）、窗口 / 粒度 / 维度 / 人群与模式。读者看不到的条目（expand 返回 null，目录按角色过滤，ADR-0005）只留 id、不带名称与说明，
 // 状态按重新校验的结果给出（不是 valid）、不报错。卡片只进响应：不写库（sealed 里存的是 plan 本身），也不拼进发给模型的
@@ -16,7 +17,13 @@ import { planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan, type P
 export interface PlanCardView {
   status: PlanStatus;
   mode: PlanMode;
-  selected: { id: string; name?: string; description?: string; asOf?: string }[];
+  /** 所选条目；业务概念（#1639）带 kind 与 needsReview：种类名与「定义待复核」提示由客户端按它们渲染 */
+  selected: {
+    id: string; name?: string; description?: string; asOf?: string;
+    kind?: 'concept';
+    /** 概念的定义需复核：description 不给（旧定义不当有效口径），客户端改显示「定义待复核」 */
+    needsReview?: true;
+  }[];
   assumptions: { text: string; confirmed: boolean }[];
   request: { windowDays?: number; grain?: string; dimensions: string[]; population?: string };
   issues: { message: string; next?: string }[];
@@ -81,7 +88,17 @@ export function planCardView(catalog: Catalog, plan: AnalysisPlan, other?: Catal
     selected: plan.selected.map(s => {
       const e = expand(catalog, s.id);
       // 看不到的条目只留 id（重新校验已给出不是 valid 的状态与问题，这里不报错）
-      return e === null ? { id: s.id } : { id: s.id, name: e.name, description: e.description, asOf: asOfOf(e) };
+      if (e === null) return { id: s.id };
+      // 业务概念（#1639）：种类名给客户端标「（业务概念）」，定义取 definition（不能用 description：需复核时会带出旧定义）、
+      // 需复核的不给定义改标 needsReview，概念没有快照也没有数据截至；其它种类照旧（名称、说明、数据截至）
+      if (e.kind === 'concept') {
+        return {
+          id: s.id, name: e.name, kind: 'concept' as const,
+          description: e.needsReview ? undefined : e.definition ?? undefined,
+          ...(e.needsReview ? { needsReview: true as const } : {}),
+        };
+      }
+      return { id: s.id, name: e.name, description: e.description, asOf: asOfOf(e) };
     }),
     assumptions: plan.assumptions.map(a => ({ text: a.text, confirmed: a.confirmed })),
     request: {

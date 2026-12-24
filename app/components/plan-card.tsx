@@ -70,8 +70,13 @@ export function PlanCard({ card, workbenchSql, onFollowUp }: { card: PlanCardVie
             {card.selected.map(s => (
               <li key={s.id}>
                 <span className="font-medium text-slate-700">{s.name ?? s.id}</span>
+                {/* 业务概念（#1639）：名称后标种类名；定义需复核时不给定义（服务端已裁掉），改显示「定义待复核」（amber 配图标，颜色不是唯一信号） */}
+                {s.kind === 'concept' && <span className="text-slate-400">{t('（业务概念）')}</span>}
                 {s.description && <span className="text-slate-500">{t('：{description}', { description: s.description })}</span>}
                 {s.asOf && <span className="text-slate-400">{t('（数据截至 {asOf}）', { asOf: s.asOf })}</span>}
+                {s.kind === 'concept' && s.needsReview && (
+                  <span className="ml-1 inline-flex items-center gap-1 text-amber-600"><AlertTriangle className="size-3" />{t('定义待复核')}</span>
+                )}
               </li>
             ))}
           </ul>
