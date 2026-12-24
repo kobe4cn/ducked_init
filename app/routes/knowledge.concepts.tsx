@@ -15,10 +15,7 @@ import { getDb } from '~/.server/db/client';
 import { errorTextFor, formatServer } from '~/.server/i18n';
 import { getLocale } from '~/.server/locale';
 import { KnowledgeError } from '~/.server/knowledge/basis';
-import {
-  CONCEPT_DEFINITION_MAX_LENGTH, CONCEPT_NAME_MAX_LENGTH, CONCEPT_RELATED_MAX,
-  ConceptError, listConcepts, retireConcept, saveConcept,
-} from '~/.server/knowledge/concepts';
+import { ConceptError, listConcepts, retireConcept, saveConcept } from '~/.server/knowledge/concepts';
 import { navFor } from '~/.server/nav';
 import { AppShell } from '~/components/app-shell';
 import { PageHeader } from '~/components/page-header';
@@ -26,6 +23,7 @@ import { Alert, AlertDescription, AlertTitle } from '~/components/ui/alert';
 import { Button } from '~/components/ui/button';
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '~/components/ui/field';
 import { Input } from '~/components/ui/input';
+import { CONCEPT_DEFINITION_MAX_LENGTH, CONCEPT_RELATED_MAX, CONCEPT_NAME_MAX_LENGTH } from '~/lib/concept-limits';
 import { makeT, msg, useT, type T } from '~/lib/i18n';
 
 /** 列表里的一张概念卡：关联标识已翻成名称，不在目录里的（如已删的指标）name 为 null、显示原标识并标「已不在目录」 */
@@ -136,7 +134,10 @@ export default function KnowledgeConcepts({ loaderData, actionData }: Route.Comp
       {canEdit && !editing && (
         <div className="mb-6 max-w-2xl rounded-2xl border bg-white p-6 shadow-sm" data-concept-form="new">
           <h2 className="mb-4 font-semibold">{t('新建业务概念')}</h2>
+          {/* 以现有概念标识作 key：保存成功 302 回来后 loader 多出（或少了）一行，表单重挂载、清空已填内容——
+              不然输入框和选择器的状态留在原地，下一次新建会带着上一次的名称、定义与关联（校验失败不改列表，状态照常保留） */}
           <ConceptForm
+            key={concepts.map(c => c.conceptId).join('\n')}
             t={t} submitting={submitting}
             values={newFormError?.values}
             error={newFormError}
