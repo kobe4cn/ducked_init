@@ -318,8 +318,8 @@ export async function setTenantHybridSearch(operator: OperatorActor, tenantId: s
 
 /** 设置租户的知识多跳最大跳数（ADR-0063）：0–5 的整数，0 表示关闭，只有运营者能改；对之后该租户的知识检索生效 */
 export async function setTenantKnowledgeMaxHops(operator: OperatorActor, tenantId: string, raw: unknown) {
-  // 表单提交的是字符串；空串不能当成 0
-  const v = typeof raw === 'string' && !raw.trim() ? NaN : Number(raw);
+  // 只接受表单字符串：空串、缺字段（null）都不能被 Number() 当成 0 悄悄关掉多跳
+  const v = typeof raw === 'string' && raw.trim() ? Number(raw) : NaN;
   if (!Number.isInteger(v) || v < 0 || v > 5) throw new TenantError('最大跳数必须是 0 到 5 之间的整数');
   await getDb().transaction(async tx => {
     const tenant = await lockTenant(tx, tenantId);
