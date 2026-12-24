@@ -22,8 +22,9 @@ export interface PanelEvidence {
   href?: string;
 }
 
-/** 面板里的一条待确认提案：只带展示与处理要的列（不带时间列与指纹），content 按 kind 收窄 */
-export type PanelProposal = { [K in keyof ProposalContentOf]: { id: string; kind: K; content: ProposalContentOf[K]; evidence: PanelEvidence[] } }[keyof ProposalContentOf];
+/** 面板里的一条待确认提案：只带展示与处理要的列（不带时间列与指纹），content 按 kind 收窄。
+ *  概念提案排除：它的目标不是目录条目（concept-new: / concept:），永远不会出现在某个条目的知识面板里 */
+export type PanelProposal = { [K in Exclude<keyof ProposalContentOf, 'concept'>]: { id: string; kind: K; content: ProposalContentOf[K]; evidence: PanelEvidence[] } }[Exclude<keyof ProposalContentOf, 'concept'>];
 
 /** source:<id>#p<段号> 的证据（#527）：链到来源原文页的对应段落，带上证据记下的版本；不是这种 ref 时返回 null */
 function sourceDocHref(ref: string, version?: number): string | null {
@@ -36,7 +37,7 @@ function sourceDocHref(ref: string, version?: number): string | null {
  * sources:read 且源没有被软删时显示源名并链到数据源页「源端注释」的锚点，否则只给「源端注释 vN」——没有权限的成员
  * 不能从 HTML 里看到源、表与列名，所以必须在服务端替换，不能只在组件里隐藏。涉及的源一次查出，不逐条查
  */
-async function evidenceOf(member: CurrentMember, proposals: { evidence: ProposalEvidence[] }[]): Promise<PanelEvidence[][]> {
+export async function evidenceOf(member: CurrentMember, proposals: { evidence: ProposalEvidence[] }[]): Promise<PanelEvidence[][]> {
   // 源 ID 在第一个 / 之前；key 是 <schema>.<表>.<列>，不再按 . 切
   const ids = [...new Set(proposals.flatMap(p => p.evidence)
     .map(e => /^source_comment:([^/]+)/.exec(e.ref)?.[1]).filter((id): id is string => !!id))];

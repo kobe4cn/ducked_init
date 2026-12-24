@@ -37,8 +37,9 @@ export type Concept = typeof knowledgeConcepts.$inferSelect;
 
 export interface ConceptInput { conceptId?: string; name: string; definition?: string | null; relatedIds: string[] }
 
-/** 校验并规范化输入：名称去空白后 1–30 字，定义最多 500 字，关联最多 10 个；没有关联指标或标签时定义必填（没有它们，概念只剩说法没有可依据的内容） */
-function validated({ name, definition, relatedIds }: ConceptInput): { name: string; definition: string | null; relatedIds: string[] } {
+/** 校验并规范化输入：名称去空白后 1–30 字，定义最多 500 字，关联最多 10 个；没有关联指标或标签时定义必填（没有它们，概念只剩说法没有可依据的内容）。
+ *  概念提案（proposals.ts 的 kind: 'concept'）的内容也用它校验，与手工新建同一条 */
+export function validated({ name, definition, relatedIds }: ConceptInput): { name: string; definition: string | null; relatedIds: string[] } {
   const trimmedName = name.trim();
   const nameLength = [...trimmedName].length;
   if (nameLength < 1 || nameLength > CONCEPT_NAME_MAX_LENGTH) throw new ConceptError(msg('概念名称去掉首尾空白后要 1–{max} 字', { max: CONCEPT_NAME_MAX_LENGTH }), 'name');
@@ -50,8 +51,9 @@ function validated({ name, definition, relatedIds }: ConceptInput): { name: stri
   return { name: trimmedName, definition: trimmedDefinition || null, relatedIds };
 }
 
-/** 锁住本租户一个概念当前未停用的行（FOR UPDATE，并发互斥）；conceptId 不是 UUID、不存在或别的租户的返回 undefined */
-async function lockActiveConcept(tx: Tx, tenantId: string, conceptId: string): Promise<Concept | undefined> {
+/** 锁住本租户一个概念当前未停用的行（FOR UPDATE，并发互斥）；conceptId 不是 UUID、不存在或别的租户的返回 undefined。
+ *  概念提案（proposals.ts）的 concept: 目标也用它：提出与接受时都要有未停用的行 */
+export async function lockActiveConcept(tx: Tx, tenantId: string, conceptId: string): Promise<Concept | undefined> {
   if (!UUID.test(conceptId)) return undefined;
   const [row] = await tx.select().from(knowledgeConcepts).where(and(
     eq(knowledgeConcepts.tenantId, tenantId), eq(knowledgeConcepts.conceptId, conceptId), isNull(knowledgeConcepts.retiredAt),
@@ -59,14 +61,17 @@ async function lockActiveConcept(tx: Tx, tenantId: string, conceptId: string): P
   return row;
 }
 
-/** 概念的依据摘要：每个关联条目的依据合在一起（实体与字段没有依据，basisOf 返回空数组） */
-async function basedOnOf(tx: Tx, tenantId: string, relatedIds: string[]): Promise<Basis[]> {
+/** 概念的依据摘要：每个关联条目的依据合在一起（实体与字段没有依据，basisOf 返回空数组）。
+ *  概念提案（proposals.ts）的依据也是它现算，接受时再比 */
+export async function basedOnOf(tx: Tx, tenantId: string, relatedIds: string[]): Promise<Basis[]> {
   const out: Basis[] = [];
   for (const id of relatedIds) out.push(...await basisOf(tx, tenantId, id));
   return out;
 }
 
-async function saveConceptRow(tx: Tx, actor: CurrentMember, input: ConceptInput): Promise<{ conceptId: string }> {
+/** 在已开的事务里保存一个概念（校验、停用旧行、插入新行、审计 concept.saved 都在这条事务里）。
+ *  接受概念提案（proposals.ts 的 acceptProposal）也走它：提案那边已开着 catalogTx，不能再调自己开事务的 saveConcept */
+export async function saveConceptInTx(tx: Tx, actor: CurrentMember, input: ConceptInput): Promise<{ conceptId: string }> {
   const tenantId = actor.tenant.id;
   const { name, definition, relatedIds } = validated(input);
   let previous: Concept | undefined;
@@ -108,7 +113,7 @@ async function saveConceptRow(tx: Tx, actor: CurrentMember, input: ConceptInput)
 export async function saveConcept(actor: CurrentMember, input: ConceptInput): Promise<{ conceptId: string }> {
   assertCan(actor, 'definitions:draft');
   try {
-    return await catalogTx(actor.tenant.id, tx => saveConceptRow(tx, actor, input));
+    return await catalogTx(actor.tenant.id, tx => saveConceptInTx(tx, actor, input));
   } catch (e) {
     rethrowDuplicateConcept(e);
   }
