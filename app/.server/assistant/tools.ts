@@ -27,6 +27,7 @@ import { assertCan, can, type Permission } from '../access';
 import type { CurrentMember } from '../auth';
 import { expand, groupItems, groupOverview, toMarkdown, type Catalog, type CatalogEntry } from '../catalog';
 import { judgeAmbiguity, type Ambiguity, type AmbiguityGroup } from '../catalog/ambiguity';
+import { knowledgeContext, type KnowledgeContext } from '../catalog/knowledge-context';
 import { tenantCatalog } from '../catalog/load';
 import { PLAN_SCHEMA, planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan, type PlanCheck, type PlanIssue, type PlanStatus } from '../catalog/plan';
 import { rankedSearch, visibilityClass, visibleCatalog } from '../catalog/projection';
@@ -93,9 +94,9 @@ export const catalogPairFor = async (member: CurrentMember): Promise<{ catalog: 
  * planIssues 是本轮最后一次 validate_plan 的问题清单（#1466）：结构不合法（plan 为 null）时也记，随答复带给评测；不进日志（ADR-0043）
  * shown 是本轮目录工具展示过的条目 id → 展示时的语义哈希（#1510）：模型抄 64 位哈希容易抄错，本轮刚展示过的条目哈希只可能是抄错，
  * validate_plan 用它把计划里写错 / 漏写的 semanticHash（和漏写的 version）补成展示的值再校验；助手循环预载的上一份计划条目只进 retrieved，不进 shown
- * memberRanked 是按成员原话检索的结果缓存（ADR-0062）：助手循环开局做一次平台候选检索、memberAmbiguityFor 复用同一次（一轮只算一次），
- * 条目由助手循环（不是这里）记进 retrieved / shown */
-export interface ToolCtx { retrieved: Set<string>; shown?: Map<string, string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity; memberRanked?: { ranked: Ranked[]; fallback: boolean }; answered?: string[] }
+ * memberRanked 是按成员原话检索的知识上下文缓存（ADR-0062、0063）：助手循环开局做一次平台候选检索、memberAmbiguityFor 复用同一次（一轮只算一次），
+ * 整份 knowledgeContext（目录、检索结果、回退标记、歧义判定、实体说明）都在里面；条目由助手循环（不是这里）记进 retrieved / shown */
+export interface ToolCtx { retrieved: Set<string>; shown?: Map<string, string>; plan?: AnalysisPlan; priorPlan?: AnalysisPlan; workbenchSql?: string; choices?: ChoiceGroup[]; ambiguity?: Ambiguity; clarifyNeeded?: boolean; planStatus?: PlanStatus; planIssues?: PlanIssue[]; memberText?: string; memberAmbiguity?: Ambiguity; memberRanked?: KnowledgeContext; answered?: string[] }
 
 /** 存草稿、填工作台重新校验时用的成员原话（#1476）：计划是本轮 validate_plan 校验过的（ctx.plan）才配本轮原话；
  * 沿用对话里旧计划（priorPlan）时原话属于更早的一轮，不传，按 request 字段判点名 */
@@ -116,26 +117,23 @@ const TEXT = { type: 'string' };
 const NO_AMBIGUITY: Ambiguity = { ambiguous: false, groups: [], defaults: [] };
 
 /** 按成员原话检索当前目录（ADR-0062，#1484）：助手循环每轮开局用成员原话（ctx.memberText）做一次平台候选检索，
- * memberAmbiguityFor 复用同一次——照 catalog_search 的做法（空间点名 → spaceIds、catalogFor 的按角色裁剪目录、
- * 混合检索跟随租户的 hybrid_search，#1534；limit 不传默认 20，正是候选条数）。结果缓存在 ctx.memberRanked，一轮只算一次
- * （兜底重试属于同一轮，不会重复检索）；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
-export const memberSearch = async (actor: CurrentMember, ctx?: ToolCtx): Promise<{ ranked: Ranked[]; fallback: boolean } | undefined> => {
+ * memberAmbiguityFor 复用同一次——知识上下文来自公共模块 knowledgeContext（ADR-0063，#1601：检索 + 歧义判定 + 实体说明一次给出），
+ * 照 catalog_search 的做法把原话里点名的空间传成 spaceIds；混合检索跟随租户的 hybrid_search（#1534）；limit 不传默认 20，正是候选条数。
+ * 结果（整份上下文）缓存在 ctx.memberRanked，一轮只算一次（兜底重试属于同一轮，不会重复检索）；
+ * 没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
+export const memberSearch = async (actor: CurrentMember, ctx?: ToolCtx): Promise<KnowledgeContext | undefined> => {
   const memberText = ctx?.memberText;
   if (!memberText) return undefined;
   if (!ctx.memberRanked) {
     const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
       .filter(s => memberText.includes(s.name)).map(s => s.id);
-    const c = await catalogFor(actor);
-    const [tenant] = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(eq(tenants.id, actor.tenant.id));
-    const { ranked, fallback } = await rankedSearch(actor.tenant.id, visibilityClass(actor.role), c, memberText,
-      { spaceIds, memberSpaceId: actor.space.id }, undefined, { hybrid: tenant?.hybridSearch ?? false });
-    ctx.memberRanked = { ranked, fallback };
+    ctx.memberRanked = await knowledgeContext(actor, memberText, { spaceIds });
   }
   return ctx.memberRanked;
 };
 
 /** 按成员原话对当前目录做一次歧义判定（#1484）：validate_plan 判「必须追问」不依赖模型有没有调 catalog_search、用什么检索词——
- * 检索与平台候选共用 memberSearch 的同一次结果，判定用同一个 judgeAmbiguity（ADR-0047）；
+ * 检索与平台候选共用 memberSearch 的同一次结果，判定就是知识上下文里的那一份（同一个 judgeAmbiguity，ADR-0047）；
  * 排到的条目由助手循环作为平台候选记进 retrieved（ADR-0062），这里不记；投影不可用（回退）时按「没有歧义」（照 draft-search 的 ambiguous && !fallback）。
  * 结果缓存在 ctx.memberAmbiguity，一轮只算一次；没有原话（外部 MCP 不带 ctx）时返回 undefined，行为不变 */
 const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<Ambiguity | undefined> => {
@@ -143,8 +141,7 @@ const memberAmbiguityFor = async (actor: CurrentMember, ctx?: ToolCtx): Promise<
   if (!ctx.memberAmbiguity) {
     const search = await memberSearch(actor, ctx);
     if (!search) return undefined;
-    const { ambiguous, groups, defaults, narrowed, named } = search.fallback ? NO_AMBIGUITY : judgeAmbiguity(search.ranked, await catalogFor(actor), ctx.memberText);
-    ctx.memberAmbiguity = { ambiguous, groups, defaults, narrowed, named };
+    ctx.memberAmbiguity = search.fallback ? NO_AMBIGUITY : search.ambiguity;
   }
   return ctx.memberAmbiguity;
 };

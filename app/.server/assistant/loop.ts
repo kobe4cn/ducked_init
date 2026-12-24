@@ -32,7 +32,7 @@ import { toolSupport } from '../model-provider';
 import { candidateBlock } from './candidates';
 import type { ChoiceGroup } from './conversations';
 import { missedPlan } from './no-plan';
-import { catalogFor, invokeTool, memberSearch, PLAN_MODE_RULE, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
+import { invokeTool, memberSearch, PLAN_MODE_RULE, planPromptVersion, toolsFor, type ToolCtx, type ToolResult } from './tools';
 import { msg } from '~/lib/i18n';
 
 /** 每轮最多调用工具次数的默认值（ASSISTANT_MAX_TOOL_CALLS 没填或非法时用），用完时不带工具再请求一次、让模型总结进展与下一步（#1180）；
@@ -352,9 +352,9 @@ export async function assistantTurn(
     // id → semanticHash 记进 shown：模型直接引用候选时哈希 / version 抄错漏写由 validate_plan 用展示值补齐（#1510）
     const search = await memberSearch(actor, ctx);
     // 实体的业务说明跟着候选块进上下文（#1569）：块里展示的 entity / field 条目所属实体，说明以 entity_notes: 一节拼在条目列表后，
-    // 起草 SQL 的口径（如订单状态过滤）从这里来，不硬编码进系统提示；说明按成员自己的目录查（restricted 也看得见实体说明）
-    const notes = search && new Map((await catalogFor(actor)).entries.flatMap(e => (e.kind === 'entity' && e.knowledge?.note ? [[e.id, e.knowledge.note] as const] : [])));
-    const candidates = search && notes && candidateBlock(search.ranked, { entityNote: entity => notes.get(entity) });
+    // 起草 SQL 的口径（如订单状态过滤）从这里来，不硬编码进系统提示；说明是知识上下文（knowledge-context，ADR-0063）随检索一次给出的那份
+    // （按成员自己的目录查，restricted 也看得见实体说明）
+    const candidates = search && candidateBlock(search.ranked, { entityNote: entity => search.notes.get(entity) });
     if (search && candidates?.text) {
       const shownIds = new Set(candidates.ids);
       for (const r of search.ranked) {
