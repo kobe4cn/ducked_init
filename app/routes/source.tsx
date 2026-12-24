@@ -17,7 +17,7 @@ import { getLocale } from '~/.server/locale';
 import { navFor } from '~/.server/nav';
 import { sourceDrift } from '~/.server/source-drift';
 import { getKeyChecks } from '~/.server/source-key-check';
-import { getSyncStatus, syncSource } from '~/.server/source-sync';
+import { getSyncStatus, reuploadTable, syncSource } from '~/.server/source-sync';
 import { getVerifyStatus, notInLakeReason, verifySource } from '~/.server/source-verify';
 import { listSourceViews, type SourceViewSummary } from '~/.server/source-views';
 import {
@@ -27,6 +27,9 @@ import {
 import { TASK_STATUS_LABELS } from '~/.server/tasks';
 import type { DataCheck, FailedCheck, FileCheck, StructureCheck, VerifyRecord } from '~/.server/pipeline/verify-engine';
 import type { SchemaDiff } from '~/.server/pipeline/schema-diff';
+import { storageOverQuota } from '~/.server/storage-quota';
+import { uploadLimitOf } from '~/.server/tenants';
+import { readLimitedForm } from '~/.server/uploads';
 import { formValues, LAKE_COVERAGE, SOURCE_KIND_LABELS, SYNC_MODES, targetOf, type LakeCoverage } from '~/lib/sources';
 import { builtinName, ENUM_LABELS } from '~/lib/builtin-names';
 import { formatDateTime, formatNumber } from '~/lib/format';
@@ -159,7 +162,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 
 export async function action({ request, params }: Route.ActionArgs) {
   const member = await requirePermission(request, 'sources:write');
-  const form = await request.formData();
+  // 再次上传带着文件走 multipart（ADR-0037）：与登记一样受租户上传上限约束，超了不读请求体
+  const mb = await uploadLimitOf(member.tenant.id);
+  const form = await readLimitedForm(request, mb * 1024 * 1024);
+  if (!form) return data({ ok: null, error: formatServer(await getLocale(request), msg('文件超过本租户上传上限 {mb} MiB', { mb })), values: null }, { status: 413 });
   const field = (name: string) => String(form.get(name) ?? '');
   try {
     switch (field('intent')) {
@@ -205,6 +211,13 @@ export async function action({ request, params }: Route.ActionArgs) {
       case 'confirm-soft-delete':
         await confirmSoftDelete(member, params.sourceId, field('table'), field('column'));
         break;
+      case 'reupload': {
+        // 再次上传把文件写进租户桶，存储超额时直接拒（ADR-0008），文件与库都不动
+        const over = await storageOverQuota(member.tenant.id);
+        if (over) return data({ ok: null, error: over, values: null }, { status: 413 });
+        await reuploadTable(member, params.sourceId, field('table'), field('mode') === 'upsert' ? 'upsert' : 'replace', form.get('file'));
+        break;
+      }
       case 'delete':
         // deleteSource 另外要求发布权限
         await deleteSource(member, params.sourceId);
@@ -590,6 +603,37 @@ function Key({ table, canWrite, submitting }: { table: TableView; canWrite: bool
         </details>
       )}
     </div>
+  );
+}
+
+/**
+ * 再次上传（ADR-0037，只在上传数据源的表行出现）：改过的文件整表替换（走全量比对、发现删除）或按业务主键增量
+ * （只新增与更新；upsert_only 沿用直到下次上传换方式）。增量要求这张表有主键，没有时提示先确认，服务端仍校验
+ */
+function Reupload({ table, submitting }: { table: TableView; submitting: boolean }) {
+  const t = useT();
+  return (
+    <details className="text-xs" data-reupload={table.name}>
+      <summary className="cursor-pointer text-muted-foreground select-none">{t('再次上传')}</summary>
+      <Form method="post" encType="multipart/form-data" preventScrollReset className="mt-1 space-y-1">
+        <input type="hidden" name="intent" value="reupload" />
+        <input type="hidden" name="table" value={table.name} />
+        <Input type="file" name="file" accept=".csv" required className="h-7 max-w-full text-xs" />
+        <label className="flex items-center gap-1" data-mode="replace">
+          <input type="radio" name="mode" value="replace" defaultChecked />
+          <span>{t('整表替换')}</span>
+        </label>
+        <label className="flex items-center gap-1" data-mode="upsert">
+          <input type="radio" name="mode" value="upsert" />
+          <span>{t('按业务主键增量')}</span>
+        </label>
+        <div className="text-muted-foreground">
+          {t('增量模式下源文件删掉的行不会在原始层删除')}
+          {table.primaryKey.length === 0 && !table.key && <div data-no-key-for-upsert>{t('这张表还没有主键，确认业务主键后才能按增量上传')}</div>}
+        </div>
+        <Button type="submit" variant="outline" size="sm" disabled={submitting}>{t('上传')}</Button>
+      </Form>
+    </details>
   );
 }
 
@@ -1144,6 +1188,7 @@ export default function Source({ loaderData, actionData }: Route.ComponentProps)
                           <TableMappingDrift drift={table.drift} />
                           <Watermark table={table} canWrite={canWrite} submitting={submitting} />
                           <Key table={table} canWrite={canWrite} submitting={submitting} />
+                          {source.kind === 'upload' && canWrite && <Reupload table={table} submitting={submitting} />}
                           <SoftDelete table={table} canWrite={canWrite} submitting={submitting} />
                         </TableCell>
                       </TableRow>

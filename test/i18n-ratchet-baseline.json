@@ -119,7 +119,7 @@
     "app/.server/snapshots.ts": 13,
     "app/.server/source-config.ts": 62,
     "app/.server/source-key-check.ts": 1,
-    "app/.server/source-sync.ts": 5,
+    "app/.server/source-sync.ts": 8,
     "app/.server/source-verify.ts": 1,
     "app/.server/source-views.ts": 12,
     "app/.server/sources.ts": 38,
@@ -128,7 +128,7 @@
     "app/.server/templates.ts": 24,
     "app/.server/tenants.ts": 26,
     "app/.server/totp.ts": 2,
-    "app/.server/uploads.ts": 5,
+    "app/.server/uploads.ts": 9,
     "app/.server/workbench-ai.ts": 26,
     "app/.server/workbench-knowledge.ts": 9,
     "app/.server/workbench.ts": 17,
@@ -189,7 +189,6 @@
     "app/routes/ops.totp.tsx": 9,
     "app/routes/quality.tsx": 49,
     "app/routes/source.tsx": 4,
-    "app/routes/sources.tsx": 4,
     "app/routes/tasks.tsx": 1,
     "app/routes/workbench.tsx": 62
   }

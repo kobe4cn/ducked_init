@@ -334,6 +334,69 @@ function preview(browser: Client, fields: Record<string, string>, file: File) {
 /** 租户数据湖里的上传根目录 */
 const uploadsOf = async (tenantId: string) => `${(await lakeRow(tenantId))!.dataPath}_uploads/`;
 
+/** multipart 提交再次上传表单（intent=reupload），带上文件 */
+function reupload(browser: Client, id: string, fields: Record<string, string>, file: File) {
+  const body = new FormData();
+  for (const [k, v] of Object.entries({ intent: 'reupload', ...fields })) body.set(k, v);
+  body.set('file', file);
+  return browser.request(`/sources/${id}`, { method: 'POST', body });
+}
+
+describe('再次上传', () => {
+  /** 登记一个上传数据源（2 行、没有主键）并把表选入同步范围、采集完成 */
+  async function uploadSource() {
+    const { tenantId, browser } = await engineerOf('acme');
+    const res = await upload(browser, { name: '活动报名', table: 'signups' }, new File(['no,name\n1,张三\n2,李四\n'], 'signups.csv'));
+    const id = sourceIdOf(res);
+    expect((await browser.post(`/sources/${id}`, { intent: 'scope', listed: ['signups'], table: ['signups'] })).status).toBe(302);
+    await createDispatcher({ maxWorkers: 2 }).runUntilIdle();
+    return { tenantId, browser, id };
+  }
+
+  it('详情页表行出现再次上传表单；没确认业务主键时选增量 400「先确认业务主键」，文件不动、无审计', async () => {
+    const { tenantId, browser, id } = await uploadSource();
+    const [source] = await getDb().select().from(sources).where(eq(sources.id, id));
+    const stored = async () => readFile(`${await uploadsOf(tenantId)}${source.config.dir}/signups.csv`, 'utf8');
+    const before = await stored();
+
+    const detail = await (await browser.get(`/sources/${id}`)).text();
+    expect(detail).toContain('name="intent" value="reupload"');
+    expect(detail).toContain('name="mode"');
+
+    const res = await reupload(browser, id, { table: 'signups', mode: 'upsert' }, new File(['no,name\n1,张三丰\n'], 'x.csv'));
+    expect(res.status).toBe(400);
+    const text = await res.text();
+    expect(text).toContain('操作未完成');
+    expect(text).toContain('先确认业务主键');
+    expect(await stored()).toBe(before);
+    // 只有登记那一次上传的审计，再次上传没有记
+    expect(await getDb().select().from(auditLogs).where(and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, 'source.file_uploaded')))).toHaveLength(1);
+  });
+
+  it('整表替换 302：覆盖文件、审计 source.file_uploaded 带 mode、入队一次同步；超过租户上传上限 413 且文件不动', async () => {
+    const { tenantId, browser, id } = await uploadSource();
+    const [source] = await getDb().select().from(sources).where(eq(sources.id, id));
+    const stored = async () => readFile(`${await uploadsOf(tenantId)}${source.config.dir}/signups.csv`, 'utf8');
+
+    // 请求体超过租户上传上限：413，文件与审计都不动
+    await setTenantQuota(null, tenantId, { memoryLimitMb: 2048, threads: 2, maxConcurrentTasks: 1, maxUploadMb: 1, storageQuotaMb: 10240 });
+    const big = new File(['no,name\n' + '1,zhang\n'.repeat(1024 * 1024)], 'big.csv');
+    expect((await reupload(browser, id, { table: 'signups', mode: 'replace' }, big)).status).toBe(413);
+    expect(await stored()).toBe('no,name\n1,张三\n2,李四\n');
+
+    await setTenantQuota(null, tenantId, { memoryLimitMb: 2048, threads: 2, maxConcurrentTasks: 1, maxUploadMb: 100, storageQuotaMb: 10240 });
+    const changed = 'no,name\n1,张三丰\n';
+    expect((await reupload(browser, id, { table: 'signups', mode: 'replace' }, new File([changed], 'x.csv'))).status).toBe(302);
+    expect(await stored()).toBe(changed);
+    const audits = await getDb().select().from(auditLogs).where(and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, 'source.file_uploaded'))).orderBy(auditLogs.id);
+    expect(audits).toHaveLength(2);
+    expect(audits[1].detail).toEqual({ table: 'signups', file: 'x.csv', bytes: new TextEncoder().encode(changed).length, encoding: 'utf-8', mode: 'replace' });
+    // 提交后入队一次同步（任务留在排队里，http 测试不派发）
+    const [syncTask] = await getDb().select().from(tasks).where(and(eq(tasks.tenantId, tenantId), eq(tasks.kind, 'source.sync'), sql`${tasks.params}->>'sourceId' = ${id}`));
+    expect(syncTask).toMatchObject({ status: 'queued' });
+  });
+});
+
 describe('测试连接与轮换凭据', () => {
   it('测试连接列出表数；源端改密码后测试失败，填入新密码保存即恢复，审计记下轮换', async () => {
     const { tenantId, browser } = await engineerOf('acme');
