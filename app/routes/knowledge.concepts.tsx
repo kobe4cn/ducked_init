@@ -314,11 +314,9 @@ function RelatedPicker({ t, initial, invalid, error, idPrefix }: {
       </div>
       {q.trim() !== '' && (
         <ul data-search-results className="divide-y rounded-lg border">
-          {busy ? (
-            <li className="px-3 py-2 text-sm text-slate-400">{t('搜索中…')}</li>
-          ) : results.length === 0 ? (
-            <li className="px-3 py-2 text-sm text-slate-400">{t('没有匹配的条目')}</li>
-          ) : results.map(r => (
+          {busy && <li className="px-3 py-2 text-sm text-slate-400">{t('搜索中…')}</li>}
+          {!busy && results.length === 0 && <li className="px-3 py-2 text-sm text-slate-400">{t('没有匹配的条目')}</li>}
+          {!busy && results.map(r => (
             <li key={r.id}>
               <button type="button" data-add={r.id} onClick={() => add(r)}
                 className="flex w-full items-center justify-between gap-2 px-3 py-2 text-sm hover:bg-slate-50">
