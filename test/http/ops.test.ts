@@ -538,6 +538,11 @@ describe('运营者设置租户知识多跳最大跳数', () => {
       expect(await bad.text()).toContain('最大跳数必须是 0 到 5 之间的整数');
     }
 
+    // 漏了 maxHops 字段：form.get 得 null，不能被 Number(null) 当成 0 悄悄关掉多跳
+    const missing = await ops.post(`/ops/tenants/${acme}`, { intent: 'set-knowledge-max-hops' });
+    expect(missing.status).toBe(400);
+    expect(await missing.text()).toContain('最大跳数必须是 0 到 5 之间的整数');
+
     const [row] = await getDb().select({ knowledgeMaxHops: tenants.knowledgeMaxHops }).from(tenants).where(eq(tenants.id, acme));
     expect(row.knowledgeMaxHops).toBe(3); // 默认值没有被改掉
     const admin = await loginAs(app, 'admin@acme.com');
