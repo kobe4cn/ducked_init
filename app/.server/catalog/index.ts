@@ -1,5 +1,5 @@
 // app/.server/catalog/index.ts —— 语义目录（ADR-0041）：按本租户的元数据（数据源、同步范围内的源表与已发布源视图、已发布映射、
-// 自定义实体与合并组、已发布的指标与标签、已发布的模板及其快照、业务说明）与平台能力说明（capabilities.ts）确定性地生成条目，
+// 自定义实体与合并组、已发布的指标与标签、已发布的模板及其快照、业务说明、有效业务概念）与平台能力说明（capabilities.ts）确定性地生成条目，
 // 给出总览、按稳定标识展开与关键词搜索，结果可渲染成 Markdown 与 JSON。
 // 纯函数，不连库（加载见 load.ts）。敏感字段、哈希列与系统列不进目录（ADR-0005）；同步范围外的源表不收（ADR-0013）。
 // 源表、实体与字段展开时带统计与截至时间（行数、空值率、日期 / 时间列的范围与 ADR-0016 的常见取值），统计不进总览。
@@ -29,6 +29,7 @@ import type { ColumnProfile } from '../pipeline/source-engine';
 import { PLATFORM_COLUMNS } from '../pipeline/sync-engine';
 import { claimPhrase, knowledgeKey, knowledgeMarkdown, knowledgeText, presentKnowledge, type Knowledge, type KnowledgeInput } from '../knowledge/catalog';
 import { metricClaims, metricText, tagClaims, tagText, type SystemFacts } from '../knowledge/derive';
+import type { Concept } from '../knowledge/concepts';
 import { CAPABILITIES, TEMPLATE_OUTPUTS } from './capabilities';
 
 /** 生成目录的元数据；各部分都可以不给 */
@@ -57,6 +58,8 @@ export interface CatalogInput {
   notes?: ReadonlyMap<string, string>;
   /** 业务知识（loadKnowledge）：按 knowledgeKey 挂到条目或映射血缘上，挂不上的（目标已不在目录里）丢掉 */
   knowledge?: KnowledgeInput;
+  /** 当前有效的业务概念（listConcepts，ADR-0063）：不带时目录里没有概念条目 */
+  concepts?: (Concept & { needsReview: boolean })[];
 }
 
 /** 模板最近一次没过期的快照：表名、行数与登记时间 */
@@ -160,6 +163,18 @@ export interface TagEntry extends Base {
   knowledge?: Knowledge;
 }
 
+/** 业务概念条目（ADR-0063）：定义与关联条目；不带行 id、创建时间与操作者邮箱（每次修改都是新行，带了会让目录差异冒出无意义的改动键） */
+export interface ConceptEntry extends Base {
+  kind: 'concept';
+  /** 概念的稳定标识（改名不变），条目 id 是 concept:<conceptId> */
+  conceptId: string;
+  definition: string | null;
+  /** 关联的条目（relatedIds 解析成标识与名称）；目标不在目录里（已删除的指标等）的关联在这里就已丢掉 */
+  related: { id: string; name: string }[];
+  /** 依据的摘要与当前不同（含依据已不在）时需复核（ADR-0045 同别名口径） */
+  needsReview: boolean;
+}
+
 export interface TemplateEntry extends Base {
   kind: 'template'; template: string; version: number; params: Record<string, unknown>; entities: string[];
   /** 定义所属空间，只作记录，不按它过滤（ADR-0048） */
@@ -181,7 +196,8 @@ export interface CapabilityEntry extends Base {
 }
 
 export type CatalogEntry =
-  | SourceEntry | TableEntry | EntityEntry | FieldEntry | RelationEntry | MetricEntry | TagEntry | TemplateEntry | CapabilityEntry;
+  | SourceEntry | TableEntry | EntityEntry | FieldEntry | RelationEntry | MetricEntry | TagEntry | ConceptEntry | TemplateEntry
+  | CapabilityEntry;
 
 /** 按标识排好序的全部条目；version 是当前目录版本号（tenantCatalog 读出，不进快照、不参与比较），还没有版本时为 null */
 export interface Catalog { entries: CatalogEntry[]; version?: number | null }
@@ -249,6 +265,7 @@ const fieldId = (entity: string, field: string) => `field:${entity}.${field}`;
 const relationId = (entity: string, field: string) => `relation:${entity}.${field}`;
 const metricId = (key: string) => `metric:${key}`;
 const tagId = (key: string) => `tag:${key}`;
+const conceptEntryId = (id: string) => `concept:${id}`;
 const templateEntryId = (id: string) => `template:${id}`;
 
 const byId = <T extends { id: string }>(a: T, b: T) => cmp(a.id, b.id);
@@ -447,6 +464,17 @@ export function buildCatalog(input: CatalogInput): Catalog {
     });
   }
 
+  // 业务概念（ADR-0063）：关联条目解析成标识与名称；关联的目标不在目录里（已删除的指标、后来标成敏感的字段等）直接丢掉，不输出标识和名称
+  const entryName = new Map(entries.map(e => [e.id, e.name]));
+  for (const k of input.concepts ?? []) {
+    entries.push({
+      kind: 'concept', id: conceptEntryId(k.conceptId), name: k.name, description: k.definition ?? '',
+      conceptId: k.conceptId, definition: k.definition,
+      related: k.relatedIds.flatMap(id => (entryName.has(id) ? [{ id, name: entryName.get(id)! }] : [])),
+      needsReview: k.needsReview,
+    });
+  }
+
   entries.push(...CAPABILITIES);
   return { entries: entries.sort(byId) };
 }
@@ -480,10 +508,12 @@ interface Groups {
   sources: CatalogEntry[];
   relations: CatalogEntry[];
   templates: CatalogEntry[];
+  /** 业务概念 */
+  concepts: CatalogEntry[];
 }
 
 function groupsOf(c: Catalog): Groups {
-  const g: Groups = { entity: new Map(), subject: new Map(), other: [], sources: [], relations: [], templates: [] };
+  const g: Groups = { entity: new Map(), subject: new Map(), other: [], sources: [], relations: [], templates: [], concepts: [] };
   const entryById = new Map(c.entries.map(e => [e.id, e]));
   for (const e of c.entries) {
     let group: CatalogEntry[] | undefined;
@@ -514,6 +544,9 @@ function groupsOf(c: Catalog): Groups {
         break;
       case 'template':
         g.templates.push(e);
+        break;
+      case 'concept':
+        g.concepts.push(e);
         break;
       case 'capability':
         break;
@@ -581,6 +614,8 @@ function firstLevel(c: Catalog): { g: Groups; subjects: GroupLine[]; entityLines
     ...(sourceCount ? [summary('group:sources', '数据源', `数据源 ${sourceCount} 个、源表 ${c.entries.filter(e => e.kind === 'table').length} 张`)] : []),
     ...(g.relations.length ? [summary('group:relationships', '关系', `关系 ${g.relations.length} 条`)] : []),
     ...(g.templates.length ? [summary('group:templates', '模板', `模板 ${g.templates.length} 个`)] : []),
+    // 没有概念时不输出这一行：没有概念的租户分层输出与改前完全一样
+    ...(g.concepts.length ? [summary('group:concepts', '业务概念', `业务概念 ${g.concepts.length} 个`)] : []),
   ];
   const of = (entityLines: GroupLine[]): GroupOverview => ({ kind: 'groups', groups: [...subjects, ...entityLines, ...summaries], version: c.version ?? null });
   const fits = (o: GroupOverview) => estimateTokens(toMarkdown(o)) <= OVERVIEW_TOKENS;
@@ -636,6 +671,7 @@ export function groupItems(c: Catalog, groupId: string, hash?: (e: CatalogEntry)
     if (id === 'group:sources') return g.sources.length ? { entries: g.sources } : null;
     if (id === 'group:relationships') return g.relations.length ? { entries: g.relations } : null;
     if (id === 'group:templates') return g.templates.length ? { entries: g.templates } : null;
+    if (id === 'group:concepts') return g.concepts.length ? { entries: g.concepts } : null;
     if (id === 'group:other') return g.other.length ? { entries: g.other } : null;
     if (id.startsWith('group:entity:')) {
       const entries = g.entity.get(`entity:${id.slice('group:entity:'.length)}`);
@@ -704,6 +740,7 @@ function entryGroups(g: Groups): Map<string, string[]> {
   add('group:sources', g.sources);
   add('group:relationships', g.relations);
   add('group:templates', g.templates);
+  add('group:concepts', g.concepts);
   return out;
 }
 
@@ -726,6 +763,7 @@ export function layeredContext(c: Catalog, ranked: CatalogEntry[], budget: numbe
     ...(c.entries.some(e => e.kind === 'source') ? ['group:sources'] : []),
     ...(g.relations.length ? ['group:relationships'] : []),
     ...(g.templates.length ? ['group:templates'] : []),
+    ...(g.concepts.length ? ['group:concepts'] : []),
   ];
   const relevant: string[] = [];
   const push = (id: string) => { if (!relevant.includes(id)) relevant.push(id); };
@@ -772,13 +810,14 @@ export function terms(query: string): string[] {
   return [...out];
 }
 
-/** 条目参与搜索的文字：标识、名称、说明、枚举与标签取值、业务知识、指标与标签的口径文字与取值不是未知的系统口径声明（「币种：未知」之类不带信息，进检索会让「退款」等词命中所有指标），字段再加业务说明与各映射字段的说明与知识，能力说明再加各项说明 */
+/** 条目参与搜索的文字：标识、名称、说明、枚举与标签取值、业务知识、指标与标签的口径文字与取值不是未知的系统口径声明（「币种：未知」之类不带信息，进检索会让「退款」等词命中所有指标），字段再加业务说明与各映射字段的说明与知识，概念再加定义（关联条目的标识与名称不进，否则一个概念会和一批条目同时命中），能力说明再加各项说明 */
 export const haystack = (e: CatalogEntry) => [
   e.id, e.name, e.description,
   ...('knowledge' in e ? [knowledgeText(e.knowledge)] : []),
   ...(e.kind === 'metric' || e.kind === 'tag' ? [e.system.text, ...e.system.claims.filter(c => c.value !== 'unknown').map(claimPhrase)] : []),
   ...(e.kind === 'field' ? [...(e.enum ?? []), ...Object.values(e.enumLabels ?? {}), e.note ?? '', ...e.lineage.flatMap(l => [l.note ?? '', knowledgeText(l.knowledge)])] : []),
   ...(e.kind === 'tag' ? e.values.map(String) : []),
+  ...(e.kind === 'concept' ? [e.definition ?? ''] : []),
   ...(e.kind === 'capability' ? e.sections.flatMap(s => [s.title, ...s.items.flatMap(i => [i.name, i.description])]) : []),
 ].join('\n').toLowerCase();
 
@@ -869,6 +908,10 @@ function entryMarkdown(e: CatalogEntry, opts: RenderOptions = {}): string {
       return [...head, `- 模板 ${code(e.template)}（定义第 ${e.version} 版），读 ${e.entities.join(', ')}`, `- 参数：${code(JSON.stringify(e.params))}`,
         snapshotLine(e.snapshot ?? undefined),
         '', '| 产出列 | 类型 | 说明 |', '|---|---|---|', ...e.columns.map(c => `| ${code(c.name)} | ${c.type} | ${c.description} |`)].join('\n');
+    case 'concept':
+      return [...head, `- 业务概念 ${code(e.conceptId)}${e.needsReview ? '（需复核）' : ''}`,
+        ...(e.definition ? [`- 定义：${e.definition}`] : []),
+        ...(e.related.length ? ['- 关联条目：', ...e.related.map(r => `  - ${code(r.id)} ${r.name}`)] : [])].join('\n');
     case 'capability':
       return [...head,
         ...e.sections.flatMap(s => [`### ${s.title}`, '', ...s.items.map(i => `- ${code(i.name)}${i.type ? ` ${i.type}` : ''}：${i.description}`), '']),

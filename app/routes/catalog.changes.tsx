@@ -42,7 +42,7 @@ const REASON_LABELS: Partial<Record<CatalogVersionReason, string>> = {
 
 const KIND_LABELS: Record<CatalogEntry['kind'], string> = {
   source: '数据源', table: '源表', entity: '实体', field: '字段', relation: '关系',
-  metric: '指标', tag: '标签', template: '模板', capability: '平台能力',
+  metric: '指标', tag: '标签', concept: '业务概念', template: '模板', capability: '平台能力',
 };
 
 const CHANGES = {

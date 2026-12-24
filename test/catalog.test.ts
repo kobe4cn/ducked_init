@@ -8,7 +8,9 @@ import {
 } from '../app/.server/catalog';
 import { groupedText } from './catalog-groups';
 import { knowledgeKey } from '../app/.server/knowledge/catalog';
+import type { Concept } from '../app/.server/knowledge/concepts';
 import { semanticHash } from '../app/.server/catalog/plan';
+import { visibleCatalog } from '../app/.server/catalog/projection';
 import { stripStats } from '../app/.server/catalog/versions';
 import type { MergeMappingParam } from '../app/.server/pipeline/merge-engine';
 
@@ -411,6 +413,64 @@ describe('语义目录', () => {
     expect(toMarkdown(groupItems(c, 'group:templates')!)).toContain('- template:rfm ');
     expect(search(c, '消费金额')[0]?.id).toBe('metric:revenue');
     expect(groupedText(buildCatalog(withDefinitions(5)))).toBe(groupedText(c));
+  });
+
+  it('业务概念进目录：进 group:concepts 分组，按名称与定义搜到，展开列定义与关联条目并标「需复核」；目录里没有的关联不出现，关联不进检索文字；没有概念时分层输出与 concepts: [] 逐字节相同', () => {
+    const VIP = '00000000-0000-4000-8000-000000000001';
+    const ZOMBIE = '00000000-0000-4000-8000-000000000002';
+    /** 一行概念（目录只用 conceptId、名称、定义、关联与需复核；行 id、时间与邮箱不进条目） */
+    const concept = (over: Partial<Concept & { needsReview: boolean }>): Concept & { needsReview: boolean } => ({
+      id: '00000000-0000-4000-8000-00000000000f', tenantId: 'acme', conceptId: VIP, name: '概念', definition: null,
+      relatedIds: [], basedOn: [], createdByEmail: 'an@acme.com', createdAt: new Date(0), retiredAt: null, retiredByEmail: null,
+      needsReview: false, ...over,
+    });
+    const withConcepts = (concepts: CatalogInput['concepts']): CatalogInput => ({
+      ...input(),
+      definitions: [{ kind: 'metric', key: 'revenue', version: 2, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\ndescription: 已支付订单的消费金额\n', spaceId: SPACE }],
+      concepts,
+    });
+    const c = buildCatalog(withConcepts([
+      concept({ conceptId: VIP, name: '高价值客户', definition: '近一年消费最多的客户', relatedIds: ['entity:order', 'metric:revenue'], needsReview: true }),
+      concept({ conceptId: ZOMBIE, name: '僵尸单', definition: '长期未支付的单', relatedIds: ['metric:gone'] }),
+    ]));
+    // 条目只有这七个键：不带行 id、创建时间与操作者邮箱（每次修改都是新行，带了差异会冒出无意义的改动键）
+    expect(expand(c, `concept:${VIP}`)).toEqual({
+      kind: 'concept', id: `concept:${VIP}`, name: '高价值客户', description: '近一年消费最多的客户',
+      conceptId: VIP, definition: '近一年消费最多的客户',
+      related: [{ id: 'entity:order', name: '订单' }, { id: 'metric:revenue', name: 'revenue' }], needsReview: true,
+    });
+    // 进 group:concepts 分组，第一层一行汇总（没有概念时这行不出）
+    expect(toMarkdown(groupOverview(c))).toMatch(/^- group:concepts 业务概念 2 个$/m);
+    const items = toMarkdown(groupItems(c, 'group:concepts')!);
+    expect(items).toContain(`- concept:${VIP} 高价值客户`);
+    expect(items).toContain(`- concept:${ZOMBIE} 僵尸单`);
+    // 按名称与定义里的词搜到；关联条目的标识与名称不进检索文字
+    expect(search(c, '高价值客户')[0]?.id).toBe(`concept:${VIP}`);
+    expect(search(c, '消费最多')[0]?.id).toBe(`concept:${VIP}`);
+    expect(search(c, 'revenue').map(e => e.id)).not.toContain(`concept:${VIP}`);
+    // 展开 Markdown：定义、关联条目逐行（标识 + 名称），需复核标明
+    const md = toMarkdown(expand(c, `concept:${VIP}`)!);
+    expect(md).toContain(`## concept:${VIP} 高价值客户`);
+    expect(md).toContain('需复核');
+    expect(md).toContain('- 定义：近一年消费最多的客户');
+    expect(md).toContain('  - `entity:order` 订单');
+    expect(md).toContain('  - `metric:revenue` revenue');
+    // 关联的条目不在目录里（已删除的指标）直接丢掉；related 为空时不输出「关联条目」段
+    const gone = toMarkdown(expand(c, `concept:${ZOMBIE}`)!);
+    expect(gone).not.toContain('metric:gone');
+    expect(gone).not.toContain('关联条目');
+    expect(expand(c, 'concept:00000000-0000-4000-8000-000000000003')).toBeNull();
+    // 关联的条目对当前成员不可见时（restricted 目录里没有源表条目）：概念还在，但不显示那个条目的标识与名称
+    const TOUCHED = '00000000-0000-4000-8000-000000000004';
+    const touchingTable = buildCatalog(withConcepts([concept({
+      conceptId: TOUCHED, name: '看板的单', definition: '看板里数的单', relatedIds: ['table:商城/orders'],
+    })]));
+    expect(expand(touchingTable, `concept:${TOUCHED}`)).toHaveProperty('related', [{ id: 'table:商城/orders', name: 'orders' }]);
+    expect(expand(visibleCatalog(touchingTable, 'restricted'), `concept:${TOUCHED}`)).toHaveProperty('related', []);
+    // 不给 concepts 与给空数组：分层总览与各分组组内列表逐字节相同（没有概念的租户输出与改前完全一样）
+    const bare = withConcepts(undefined);
+    expect(groupedText(buildCatalog(bare))).toBe(groupedText(buildCatalog({ ...bare, concepts: [] })));
+    expect(toMarkdown(groupOverview(buildCatalog(bare)))).not.toContain('group:concepts');
   });
 
   it('指标与标签带最新快照：Markdown 写表名、行数、截至时间与结果粒度（标签每个统一消费者一行，指标按有无维度），没有快照写「还没有快照」；快照变了语义哈希、去统计结果与分层输出不变（#1182）', () => {

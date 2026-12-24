@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { CATALOG_ACTIONS } from '../../app/.server/catalog/tx';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { catalogVersions, sources, sourceTables, tasks } from '../../app/.server/db/schema';
+import { retireConcept, saveConcept } from '../../app/.server/knowledge/concepts';
 import { defaultSpaceOf, memberOf, newTenant } from '../pipeline/fixtures';
 import { publishedIdentitySources } from '../pipeline/identity-fixtures';
 import { loginAs, resetDb, startApp, type TestApp } from './harness';
@@ -54,6 +55,31 @@ describe('目录变更记录', () => {
     expect(viewerHtml).toContain('数据源结构变化');
     expect(viewerHtml).not.toContain('data-reason="source.');
     expect(viewerHtml).toContain('data-diff-id="field:event.event_type"');
+  });
+
+  it('业务概念的新增、修改与停用各记一版：管理员与查看者都看到「业务概念」与 concept:<id> 的差异行（查看者也看得到概念本身）', async () => {
+    const { acme } = await publishedIdentitySources();
+    const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
+    const { conceptId } = await saveConcept(analyst, { name: '高价值客户', definition: '近一年下单最多的客户', relatedIds: ['entity:order'] });
+    await saveConcept(analyst, { conceptId, name: '高价值客户', definition: '近两年下单最多的客户', relatedIds: ['entity:order'] });
+    await retireConcept(analyst, conceptId);
+    const id = `concept:${conceptId}`;
+    const rowsOf = (html: string) => [...html.matchAll(new RegExp(`data-diff-id="${id}"[^>]*data-diff-change="(\\w+)"`, 'g'))].map(m => m[1]);
+
+    const admin = await (await (await loginAs(app, 'admin@acme.com')).get('/catalog/changes')).text();
+    // 版本倒序：停用（删除）、修改（改动）、新建（新增）各一行
+    expect(rowsOf(admin)).toEqual(['removed', 'changed', 'added']);
+    expect(admin).toContain('保存业务概念');
+    expect(admin).toContain('停用业务概念');
+    // 差异行带种类「业务概念」与概念名；修改那行列出变了的顶层键（标识稳定，改名不换行）
+    const changedRow = new RegExp(`data-diff-id="${id}"[^>]*data-diff-change="changed".*?</li>`, 's').exec(admin)![0];
+    expect(changedRow).toContain('业务概念');
+    expect(changedRow).toContain('高价值客户');
+    expect(changedRow).toContain('变了：definition');
+
+    await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const viewer = await (await (await loginAs(app, 'viewer@acme.com')).get('/catalog/changes')).text();
+    expect(rowsOf(viewer)).toEqual(['removed', 'changed', 'added']);
   });
 
   it('最多列出最新的 50 个版本；源视图发布的版本对查看者只显示「数据源结构变化」', async () => {
