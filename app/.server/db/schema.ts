@@ -885,6 +885,28 @@ export const knowledgeTermDefaults = platform.table('knowledge_term_defaults', {
   uniqueIndex('knowledge_term_defaults_active_uq').on(t.tenantId, sql`lower(${t.term})`).where(sql`retired_at is null`),
 ]);
 
+// 业务概念（ADR-0063）：租户自己的说法（如「高价值客户」）与它的定义，及关联的目录条目（related_ids：entity:x、field:e.f、metric:k、tag:k，
+// 最多 10 个）。只加和停用、不改行：修改是停用旧行、插入同 concept_id 的新行，旧版本留在表里；目录标识以后用 concept:<concept_id>。
+// 本票只做存储与服务端函数，不进目录、没有页面。based_on 与 knowledge_aliases 同口径：关联的指标与标签存已发布版本 YAML 的摘要，
+// 实体与字段为空（knowledge/basis.ts），读时与 currentBases 比较判定需复核（依据不在了也算）。同租户内未停用的概念名（不分大小写）、
+// concept_id 都唯一（部分唯一索引，只约束未停用的行）
+export const knowledgeConcepts = platform.table('knowledge_concepts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  conceptId: uuid('concept_id').notNull(),
+  name: text('name').notNull(),
+  definition: text('definition'),
+  relatedIds: jsonb('related_ids').$type<string[]>().notNull().default([]),
+  basedOn: jsonb('based_on').$type<{ id: string; hash: string }[]>().notNull().default([]),
+  createdByEmail: text('created_by_email').notNull(),
+  createdAt: createdAt(),
+  retiredAt: timestamp('retired_at', { withTimezone: true }),
+  retiredByEmail: text('retired_by_email'),
+}, t => [
+  uniqueIndex('knowledge_concepts_active_name_uq').on(t.tenantId, sql`lower(${t.name})`).where(sql`retired_at is null`),
+  uniqueIndex('knowledge_concepts_active_concept_uq').on(t.tenantId, t.conceptId).where(sql`retired_at is null`),
+]);
+
 // 口径声明（ADR-0046）：目标与 knowledge_aliases 相同（target_id 是目录条目标识，mapping_id 非空是映射字段）。只追加不改，
 // 每个 (目标, 映射, 类型) 最新的一行生效，旧行是历史。claim_type 与 value 是 app/lib/semantic-claims.ts 登记的枚举；based_on 是依据摘要
 export const semanticClaims = platform.table('semantic_claims', {
