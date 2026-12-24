@@ -28,6 +28,7 @@ const createdAt = () => timestamp('created_at', { withTimezone: true }).notNull(
 // 配额由运营者设置：每个任务的 DuckDB 内存上限与线程数，同时运行的任务数（超出的排队），单个上传文件的大小上限（MiB，ADR-0037），
 // 以及租户存储配额（MiB）——租户桶的总用量上限，软配额，超额时应用层拦写入类任务与上传（ADR-0008）
 // hybrid_search：catalog_search 是否走混合检索（ADR-0049），只有运营者能切换，默认开（#1534）
+// knowledge_max_hops：知识多跳检索最远走几步，0 表示关闭（ADR-0063），只有运营者能改，默认 3（#1611）
 export const tenants = platform.table('tenants', {
   id: uuid('id').primaryKey().defaultRandom(),
   slug: text('slug').notNull().unique(),
@@ -40,6 +41,7 @@ export const tenants = platform.table('tenants', {
   maxUploadMb: integer('max_upload_mb').notNull().default(100),
   storageQuotaMb: integer('storage_quota_mb').notNull().default(10240),
   hybridSearch: boolean('hybrid_search').notNull().default(true),
+  knowledgeMaxHops: integer('knowledge_max_hops').notNull().default(3),
   createdAt: createdAt(),
 });
 
