@@ -118,12 +118,7 @@ export async function action({ request }: Route.ActionArgs) {
     if (e instanceof ConceptError || e instanceof KnowledgeError) {
       // assertTarget 关联的目标不存在（KnowledgeError，裸中文）归到 relatedIds；它拒绝的「确认仍然有效」提示先修改关联条目
       const field = e instanceof ConceptError ? e.field : 'relatedIds';
-      const namesById = new Map((await catalogFor(member)).entries.map(x => [x.id, x.name]));
-      const values: ConceptValues = {
-        name: String(form.get('name') ?? ''),
-        definition: String(form.get('definition') ?? ''),
-        related: form.getAll('relatedIds').map(String).map(id => ({ id, name: namesById.get(id) ?? null })),
-      };
+      const values = await submittedValues(member, form);
       const body: FailureData = {
         error: await errorTextFor(request, e), field,
         hint: e instanceof KnowledgeError && intent === 'concept.confirm' ? true : undefined,
@@ -133,6 +128,16 @@ export async function action({ request }: Route.ActionArgs) {
     }
     throw e;
   }
+}
+
+/** 提交失败时带回的已填值：名称、定义原样，关联标识按（角色裁剪后的）目录回填名称 */
+async function submittedValues(member: CurrentMember, form: FormData): Promise<ConceptValues> {
+  const namesById = new Map((await catalogFor(member)).entries.map(x => [x.id, x.name]));
+  return {
+    name: String(form.get('name') ?? ''),
+    definition: String(form.get('definition') ?? ''),
+    related: form.getAll('relatedIds').map(String).map(id => ({ id, name: namesById.get(id) ?? null })),
+  };
 }
 
 /** 处理提案 intent（接受 / 修改后接受 / 拒绝）：成功 302 回列表（PRG）。错误单独成段：ProposalError（404 没有这个提案、
@@ -163,13 +168,7 @@ async function proposalAction(request: Request, member: CurrentMember, form: For
   } catch (e) {
     if (e instanceof KnowledgeError || e instanceof ProposalError) {
       const body: FailureData = { error: await errorTextFor(request, e), intent, proposalId };
-      if (intent === 'proposal.acceptEdited') {
-        const namesById = new Map((await catalogFor(member)).entries.map(x => [x.id, x.name]));
-        body.values = {
-          name: String(form.get('name') ?? ''), definition: String(form.get('definition') ?? ''),
-          related: form.getAll('relatedIds').map(String).map(id => ({ id, name: namesById.get(id) ?? null })),
-        };
-      }
+      if (intent === 'proposal.acceptEdited') body.values = await submittedValues(member, form);
       return data(body, { status: e.status });
     }
     throw e;
