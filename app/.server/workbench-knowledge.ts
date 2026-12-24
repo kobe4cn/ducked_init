@@ -5,9 +5,8 @@
 // 每条一行、整节（含两行头部）限 MAX_KNOWLEDGE_TOKENS 个 token（estimateTokens 估算），超出从相关度最低的尾部逐条去掉（照 assistant/candidates.ts 的写法），
 // 不挤占表目录自己的 MAX_CATALOG 预算。条目的表名只能取自调用方传入的映射（listCatalog 此刻列出的 silver / gold 表，成员看不到的表不在里面），
 // 找不到对应表就不写表名段，免得模型编出表来；这一节是成员写的文本，头部带 dataOnlyNotice，且不进审计
-import type { CurrentMember } from './auth';
 import { estimateTokens, type CatalogEntry } from './catalog';
-import { knowledgeContext, type KnowledgeContext } from './catalog/knowledge-context';
+import type { KnowledgeContext } from './catalog/knowledge-context';
 import { claimPhrase } from './knowledge/catalog';
 import { dataOnlyNotice } from './llm-prompts';
 
@@ -16,8 +15,8 @@ export const MAX_KNOWLEDGE_TOKENS = 2000;
 /** 一个条目最多带几条口径声明（照 assistant/candidates.ts 的 CLAIM_LIMIT） */
 const CLAIM_LIMIT = 5;
 
-/** 检索 limit（与起草 draftSearch 同一个默认，这里显式写死：知识段自己的候选条数） */
-const RANK_LIMIT = 20;
+/** 检索 limit（与起草 draftSearch 同一个默认）：知识段自己的候选条数；workbench-ai 的检索也用它，歧义判定与知识段同一次检索（#1627） */
+export const RANK_LIMIT = 20;
 
 /** 条目 → 表引用：silver 按实体名（标准层表名就是实体名），gold 按 metric:<键> / tag:<键> 的归组键（goldSnapshots 给出） */
 export interface KnowledgeTables { silver: Map<string, string>; gold: Map<string, string> }
@@ -87,31 +86,29 @@ function entryLine(e: CatalogEntry, tables: KnowledgeTables, notes: ReadonlyMap<
 
 /**
  * 排好知识段：ctx 是 knowledgeContext 的结果（ranked 已按相关度排好），tables 是表名映射。
- * 整段（含两行头部）超过 budget 时从 ranked 尾部（相关度最低）逐条去掉，每个 n 都按前 n 条重算实体说明的 seen；
- * 连第一条都放不下、没有可写的条目或 ranked 为空时返回空字符串（draftMessages 不加这一节，提示与原来相同）
+ * chosen 是成员在工作台为歧义词点选的口径（#1627）：先把 entry.id 在任一组 others（同组没被选的候选）里的条目从 ranked 去掉，
+ * 再在头部后面给每组写一行「成员已选：按 …（标识）理解『…』」（照 ADR-0056 的写法）；这些行不参与预算裁剪（裁剪循环只减 ranked 条目，始终保留），
+ * ranked 被裁空或本来为空时返回头部加这些行（不是空串）。
+ * 不传 chosen（或传空数组）时输出与原来逐字相同：整段（含两行头部）超过 budget 时从 ranked 尾部（相关度最低）逐条去掉，
+ * 每个 n 都按前 n 条重算实体说明的 seen；连第一条都放不下、没有可写的条目或 ranked 为空时返回空字符串（draftMessages 不加这一节，提示与原来相同）
  */
 export function knowledgeBlock(
   ctx: Pick<KnowledgeContext, 'catalog' | 'ranked' | 'notes'>,
   tables: KnowledgeTables,
   budget: number = MAX_KNOWLEDGE_TOKENS,
+  chosen?: { term: string; entryId: string; name: string; others: string[] }[],
 ): string {
+  // 成员点选的口径行（#1627）：始终保留；同组没被选的候选条目整条去掉，它们的口径不该再进提示
+  const picks = chosen ?? [];
+  const pickLines = picks.map(c => `成员已选：按 ${c.name}（${c.entryId}）理解『${c.term}』`);
+  const dropped = new Set(picks.flatMap(c => c.others));
+  const ranked = picks.length ? ctx.ranked.filter(r => !dropped.has(r.entry.id)) : ctx.ranked;
   const linesOf = (n: number) => {
     const seen = new Set<string>();
-    return ctx.ranked.slice(0, n).map(r => entryLine(r.entry, tables, ctx.notes, seen)).filter(Boolean);
+    return ranked.slice(0, n).map(r => entryLine(r.entry, tables, ctx.notes, seen)).filter(Boolean);
   };
-  const blockOf = (n: number) => [...HEADER, ...linesOf(n)].join('\n');
-  let n = ctx.ranked.length;
+  const blockOf = (n: number) => [...HEADER, ...pickLines, ...linesOf(n)].join('\n');
+  let n = ranked.length;
   while (n > 0 && (estimateTokens(blockOf(n)) > budget || !linesOf(n).length)) n--;
-  return n > 0 ? blockOf(n) : '';
-}
-
-/**
- * 工作台起草的知识段：按操作者与需求取知识上下文（走 knowledgeContext，会刷新检索投影，租户开 hybrid_search 时可能调 embedding，
- * 调用方要在 withLlmContext 内、判定过模型服务可用之后调），排成段；投影不可用（fallback）或没有命中条目时返回空字符串。
- * 表名映射由调用方从 listCatalog 的结果给出，成员看不到的表天然不在里面
- */
-export async function workbenchKnowledge(actor: CurrentMember, request: string, tables: KnowledgeTables): Promise<string> {
-  const ctx = await knowledgeContext(actor, request, { limit: RANK_LIMIT, capabilities: false });
-  if (ctx.fallback || !ctx.ranked.length) return '';
-  return knowledgeBlock(ctx, tables);
+  return n > 0 || pickLines.length ? blockOf(n) : '';
 }

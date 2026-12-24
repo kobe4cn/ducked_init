@@ -82,9 +82,20 @@ export async function action({ request }: Route.ActionArgs) {
   try {
     // AI 起草（ADR-0043）：只把通过校验的 SQL 填进编辑框，不执行、不带结果；draftId 每次都不同，同样的草稿再起草一次也会重新填进编辑框
     if (intent === 'draft') {
-      const draft = await draftWorkbenchSql(member, need, request.signal);
-      // 一词多义先停下（#1626）：不调模型，带表单里原来的 sql 回去让编辑框内容不变，也不带 draftId，编辑框的 key 不换
-      if ('ambiguity' in draft) return { sql, name, intent, request: need, ambiguity: draft.ambiguity };
+      // 歧义候选的点选（#1627）：收集 choice:<词> 字段（词可能含空格或标点，按前缀截出，不用 split）传给起草核对。
+      // 每组 radio 前有组件渲染的同名隐藏空值：一个都没选时提交的是空串，服务端按「标识不在候选里」核对为过期；
+      // 选了时 radio 的值排在隐藏值之后，每个词取最后提交的一个
+      const picked = new Map<string, string>();
+      for (const [k, v] of form.entries()) if (k.startsWith('choice:')) picked.set(k.slice('choice:'.length), String(v));
+      const chosen = [...picked].map(([term, entryId]) => ({ term, entryId }));
+      const draft = await draftWorkbenchSql(member, need, request.signal, chosen);
+      // 一词多义先停下（#1626）：不调模型，带表单里原来的 sql 回去让编辑框内容不变，也不带 draftId，编辑框的 key 不换；
+      // 点选的口径伪造或过期（#1627）时 400：页面提示重新选择，候选重新列出
+      if ('ambiguity' in draft) {
+        return draft.stale
+          ? data({ sql, name, intent, request: need, ambiguity: draft.ambiguity, stale: true }, { status: 400 })
+          : { sql, name, intent, request: need, ambiguity: draft.ambiguity };
+      }
       return { ...draft, name, intent, request: need, draftId: crypto.randomUUID() };
     }
     // AI 解读（ADR-0043）：预览不请求模型；确认时服务端按 SQL 重新执行，不信客户端传来的行；两步都带上这次执行的结果，表格照常显示
@@ -253,8 +264,9 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
   const saved = actionData && 'saved' in actionData ? actionData.saved : null;
   const notice = actionData && 'notice' in actionData ? actionData.notice : null;
   const draftId = actionData && 'draftId' in actionData ? actionData.draftId : null;
-  /** 一词多义先停下（#1626）时待选的歧义词与候选，起草区下方列出 */
+  /** 一词多义先停下（#1626）时待选的歧义词与候选，起草区下方列出；stale（#1627）是点选的口径伪造或过期，400 时与候选一起回来 */
   const ambiguity = actionData && 'ambiguity' in actionData ? actionData.ambiguity : null;
+  const stale = actionData && 'stale' in actionData ? actionData.stale : null;
   const shareId = actionData && 'shareId' in actionData ? actionData.shareId : null;
   const preview = actionData && 'preview' in actionData ? actionData.preview : null;
   const interpretation = actionData && 'interpretation' in actionData ? actionData.interpretation : null;
@@ -309,7 +321,8 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
                 <Button type="submit" name="intent" value="draft" variant="outline" disabled={running}>{drafting ? '起草中…' : 'AI 起草'}</Button>
                 <span className="text-sm text-slate-400">会把需求与你能读的表名、字段名发给模型服务（不发数据）；起草的 SQL 替换编辑框里的内容，不会执行。</span>
               </div>
-              {ambiguity && <DraftAmbiguity ambiguity={ambiguity} hint={t('这些词对应多个口径不同的条目，AI 没有起草。请在需求里写明要哪一种后再试。')} />}
+              {stale && <p className="text-sm text-red-600" data-stale>{t('所选口径已失效或不在候选里，请重新选择')}</p>}
+              {ambiguity && <DraftAmbiguity ambiguity={ambiguity} select hint={t('选好每个词的口径后再点「AI 起草」')} />}
               {draftId && <p className="flex items-center gap-1 text-sm text-amber-600" data-drafted><Sparkles className="size-4" />已填入 AI 起草的 SQL，请核对后点「执行」。</p>}
             </div>
             <div className="flex flex-wrap items-center gap-3 border-t pt-3">
