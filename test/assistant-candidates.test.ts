@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { candidateBlock } from '../app/.server/assistant/candidates';
 import { buildCatalog, estimateTokens, type CatalogInput } from '../app/.server/catalog';
+import type { Concept } from '../app/.server/knowledge/concepts';
 import { semanticHash } from '../app/.server/catalog/plan';
 import { deriveProjection, visibleCatalog } from '../app/.server/catalog/projection';
 import { rank, type Ranked } from '../app/.server/catalog/rank';
@@ -127,5 +128,43 @@ describe('平台候选块 candidateBlock()', () => {
     expect(noted.ids.length).toBeLessThan(plain.ids.length);
     expect(noted.text).toContain('entity_notes:');
     expect(estimateTokens(noted.text)).toBeLessThanOrEqual(estimateTokens(plain.text));
+  });
+
+  it('展开的业务概念带 kindLabel: 业务概念、definition 与 related 行（#1639）：需复核的不写定义原文，没写定义与没有关联的行不出现', () => {
+    const VIP = '00000000-0000-4000-8000-000000000001';
+    const ZOMBIE = '00000000-0000-4000-8000-000000000002';
+    const DRAFT = '00000000-0000-4000-8000-000000000003';
+    /** 一行概念（照 test/catalog.test.ts 的同名辅助：目录只用 conceptId、名称、定义、关联与需复核） */
+    const concept = (over: Partial<Concept & { needsReview: boolean }>): Concept & { needsReview: boolean } => ({
+      id: '00000000-0000-4000-8000-00000000000f', tenantId: 'acme', conceptId: VIP, name: '概念', definition: null,
+      relatedIds: [], basedOn: [], createdByEmail: 'an@acme.com', createdAt: new Date(0), retiredAt: null, retiredByEmail: null,
+      needsReview: false, ...over,
+    });
+    const c = buildCatalog({
+      sources: [{ id: 's-shop', name: '商城库', kind: 'postgres' }],
+      tables: [{ sourceId: 's-shop', name: 'sh_trade', view: false, columns: [{ name: 'order_id', type: 'BIGINT' }] }],
+      concepts: [
+        concept({ conceptId: VIP, name: '高价值客户', definition: '近一年消费最多的客户', relatedIds: ['table:商城库/sh_trade'] }),
+        concept({ conceptId: ZOMBIE, name: '僵尸单', definition: '长期未支付的单', needsReview: true }),
+        concept({ conceptId: DRAFT, name: '未定义概念', definition: null }),
+      ],
+    });
+    const entries = [`concept:${VIP}`, `concept:${ZOMBIE}`, `concept:${DRAFT}`].map(id => {
+      const e = c.entries.find(x => x.id === id);
+      if (!e || e.kind !== 'concept') throw new Error(`${id} 不在目录里`);
+      return e;
+    });
+    const lines = candidateBlock(entries.map(entry => ({ entry, score: 1, reasons: [] }))).text.split('\n');
+    // 种类中文名在首行 kind: 之后；definition / related 行前导三个空格（照 claims:）
+    expect(lines[1]).toBe(`1. id: concept:${VIP} | name: 高价值客户 | kind: concept | kindLabel: 业务概念 | semanticHash: ${semanticHash(entries[0])}`);
+    expect(lines[2]).toBe('   definition: 近一年消费最多的客户');
+    expect(lines[3]).toBe('   related: table:商城库/sh_trade');
+    // 需复核：不把旧定义当有效定义给模型
+    expect(lines[4]).toBe(`2. id: concept:${ZOMBIE} | name: 僵尸单 | kind: concept | kindLabel: 业务概念 | semanticHash: ${semanticHash(entries[1])}`);
+    expect(lines[5]).toBe('   definition: 需复核，不作为有效定义');
+    expect(lines[5]).not.toContain('长期未支付的单');
+    // 没写定义不加 definition 行，没有关联不加 related 行
+    expect(lines[6]).toBe(`3. id: concept:${DRAFT} | name: 未定义概念 | kind: concept | kindLabel: 业务概念 | semanticHash: ${semanticHash(entries[2])}`);
+    expect(lines).toHaveLength(7);
   });
 });

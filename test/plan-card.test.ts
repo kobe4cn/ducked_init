@@ -203,4 +203,35 @@ describe('计划卡视图 planCardView', () => {
     expect(card.status).toBe('needs_clarification');
     expect(card.questions).toEqual(['营收按下单时间还是支付时间算？']);
   });
+
+  it('所选条目里的业务概念带 kind: concept、description 取定义、没有 asOf（#1639）；需复核时不给定义、带 needsReview（旧定义不当有效口径）', () => {
+    const VIP = '00000000-0000-4000-8000-000000000001';
+    const ZOMBIE = '00000000-0000-4000-8000-000000000002';
+    const catalog: Catalog = buildCatalog({
+      sources: [{ id: 's-shop', name: '商城库', kind: 'postgres' }],
+      tables: [{ sourceId: 's-shop', name: 'sh_trade', view: false, columns: [{ name: 'order_id', type: 'BIGINT' }] }],
+      concepts: [
+        { id: '00000000-0000-4000-8000-00000000000f', tenantId: 'acme', conceptId: VIP, name: '高价值客户', definition: '近一年消费最多的客户', relatedIds: ['table:商城库/sh_trade'], basedOn: [], createdByEmail: 'an@acme.com', createdAt: new Date(0), retiredAt: null, retiredByEmail: null, needsReview: false },
+        { id: '00000000-0000-4000-8000-00000000000f', tenantId: 'acme', conceptId: ZOMBIE, name: '僵尸单', definition: '长期未支付的单', relatedIds: [], basedOn: [], createdByEmail: 'an@acme.com', createdAt: new Date(0), retiredAt: null, retiredByEmail: null, needsReview: true },
+      ],
+    });
+    const ref = (id: string): SelectedRef => {
+      const e = catalog.entries.find(x => x.id === id)!;
+      return { id, semanticHash: semanticHash(e) };
+    };
+    const ids = [`concept:${VIP}`, `concept:${ZOMBIE}`];
+    const card = planCardView(catalog, {
+      schemaVersion: 1, mode: 'draft_query', selected: ids.map(ref), request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ids }], assumptions: [], questions: [],
+    });
+    // 概念项：kind 与名称之外只有定义（没有定义的概念 description 收成 undefined），没有数据截至；需复核的定义不给
+    expect(card.selected).toEqual([
+      { id: `concept:${VIP}`, name: '高价值客户', kind: 'concept', description: '近一年消费最多的客户' },
+      { id: `concept:${ZOMBIE}`, name: '僵尸单', kind: 'concept', description: undefined, needsReview: true },
+    ]);
+    expect(Object.keys(card.selected[0]).sort()).toEqual(['description', 'id', 'kind', 'name']);
+    expect(Object.keys(card.selected[1]).sort()).toEqual(['description', 'id', 'kind', 'name', 'needsReview']);
+    // 重新校验照 #1638：概念出现在 selected 里时计划校验不通过，卡片照样列出所选条目
+    expect(card.status).toBe('invalid');
+  });
 });
