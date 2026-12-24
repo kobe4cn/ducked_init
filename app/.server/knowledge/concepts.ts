@@ -13,6 +13,7 @@ import { getDb } from '../db/client';
 import { knowledgeConcepts } from '../db/schema';
 import { UUID } from '../tenants';
 import { cmpName } from '../../lib/compare';
+import { CONCEPT_DEFINITION_MAX_LENGTH, CONCEPT_RELATED_MAX, CONCEPT_NAME_MAX_LENGTH } from '../../lib/concept-limits';
 import { msg, MsgError, type Msg } from '../../lib/i18n';
 import { assertTarget, basisOf, currentBases, type Basis } from './basis';
 import { assertCanTouchKnowledge } from './guards';
@@ -28,10 +29,8 @@ export class ConceptError extends MsgError {
   constructor(detail: Msg, readonly field?: 'name' | 'definition' | 'relatedIds') { super(detail); }
 }
 
-/** 名称与定义的长度上限、关联条目的个数上限（ADR-0063） */
-export const CONCEPT_NAME_MAX_LENGTH = 30;
-export const CONCEPT_DEFINITION_MAX_LENGTH = 500;
-export const CONCEPT_RELATED_MAX = 10;
+/** 名称与定义的长度上限、关联条目的个数上限（ADR-0063）；常量本体在 ~/lib/concept-limits——页面组件也引用，不能定义在 .server 模块里 */
+export { CONCEPT_DEFINITION_MAX_LENGTH, CONCEPT_RELATED_MAX, CONCEPT_NAME_MAX_LENGTH };
 
 /** 一行业务概念（一个版本） */
 export type Concept = typeof knowledgeConcepts.$inferSelect;
