@@ -278,7 +278,34 @@ qwen4-max 每题 3 次，跑前已重导业务说明（`setup.ts --step knowledg
 
 - 日期：2026-12-24
 - 提交：本票（sandcastle/issue-1598）首跑前的记录
-- 首轮实测：待实测（实现环境没有 LLM key 与 fmcglab 租户，没跑；合并后跑 `pnpm eval:answers --suite=knowledge --models=qwen4-max`，把每题「通过 x/3」与两种题型的合计补在这里）
+- 首轮实测：见下面「知识上下文改造前基线（#1600）」。
+
+### 知识上下文改造前基线（#1600）
+
+2026-12-24，main 3fe876cd（#1597、#1598、#1599 合并后，ADR-0063 改造前），fmcglab，只跑 qwen4-max，每个入口跑一次（每题自带 3 次）。#1617 复测时与这里对照。
+
+**工作台入口**（`--entry=workbench`，4 题，用时 1.7 分）：能执行 12/12，一致 **0/12**。
+
+| 题 | 能执行 | 一致 | 不一致的原因 |
+|---|---|---|---|
+| channel-amount-2609 | 3/3 | 0/3 | 金额偏差 10.1%：只用 `paid_at` 不为空当已支付，没用租户的已支付口径 |
+| channel-aov-2609 | 3/3 | 0/3 | 客单价偏差 3.3%：同上 |
+| region-amount-2609 | 3/3 | 0/3 | 直接查源库 `station_mysql.bills`，不走湖里的标准层，结果行数或列对不上 |
+| month-amount-2604-09 | 3/3 | 0/3 | 金额偏差 8.7%：同第一题 |
+
+工作台起草现在拿不到业务说明与口径（#1602 要补），这是预期的低分。
+
+**知识题**（`--suite=knowledge`，8 题，用时 18.3 分）：通过 **17/24**。
+
+| 题型 | 题 | 通过 |
+|---|---|---|
+| 复合标签选对条目 | k-spender-churned、k-spender-nosub、k-sub-warning、k-tier-scan、k-explicit | 14/15（k-spender-nosub 有 1 次工具次数用完、没出计划） |
+| 该追问 | k-ask-loyal、k-ask-value | **0/6**（都直接出了 `draft_query`，没问「忠诚」「高价值」指什么，#1614、#1615 要补） |
+| 不该追问 | k-noask-numbers | 3/3 |
+
+**依赖链找全率**（不调模型，仅关键词、前 20 名，数值同 #1599）：整链率 2/10 = 20%，链上条目率 13/38 = 34.21%（链上 21 个字段只带出 3 个，留给多跳 #1612）。
+
+报告：`scripts/eval-requirements/out/2026-12-24T00-37-59-502Z-answers.json`（工作台）、`2026-12-24T00-37-59-500Z-answers.json`（知识题），不提交。
 
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 
