@@ -3,6 +3,8 @@
 // 提示里的结果层快照按任务归组、每个指标 / 标签 / 模板只给最新一张；目录太长时先略去结果层与沙箱，silver 与原始表最后才裁（catalogText）。
 // 表目录之后另有单独一节业务知识（workbench-knowledge，#1602）：按需求检索命中的实体、字段、指标、标签的说明、口径、别名与所属实体的说明，
 // 单独限 MAX_KNOWLEDGE_TOKENS 个 token、不占表目录的预算；它也不进审计。
+// 起草前先判一词多义（#1626，ADR-0063）：需求里的词能对上多个口径不同的条目、又没有生效的默认指向时（draftAmbiguityOf）不调模型，
+// 返回待选的歧义组；检索回退或词有默认指向时照常起草。
 // 审计 workbench.ai_drafted 记 SQL 与是否通过校验，不记需求原文；模型判断做不到时（需要的表不在目录里、要写数据）422 给出它的原因，审计只记 { unsupported: true }；不自动重试。成功时可带模型的口径假设 notes（最多 MAX_NOTES 条）给页面列出，notes 不进审计。
 // 结果解读：成员确认后服务端按 SQL 重新执行（不信客户端传来的行），租户打开「发送脱敏样本」时把前 INTERPRET_ROWS 行发给模型服务，
 // 没打开时只发 SQL、列名与类型、行数和每列统计（按全部结果行算），不发任何行；结果列无法回溯到字段，
@@ -25,7 +27,9 @@ import { dataOnlyNotice } from './llm-prompts';
 import { normalizeWorkbenchSql, type WorkbenchResult } from './pipeline/workbench-engine';
 import { ALL_SENSITIVE } from './pipeline/sql-refs';
 import { checkDraftedSql, listCatalog, runQuery, WorkbenchError, type CatalogEntry, type QueryOutcome, type WorkbenchCatalog } from './workbench';
-import { workbenchKnowledge } from './workbench-knowledge';
+import { draftAmbiguityOf, type DraftAmbiguity } from './catalog/draft-search';
+import { knowledgeContext } from './catalog/knowledge-context';
+import { knowledgeBlock } from './workbench-knowledge';
 import { SNAPSHOT_TABLE } from './pipeline/task-contracts';
 import { templateOfKind } from './pipeline/templates';
 import { samplesAllowed } from './model-provider';
@@ -166,13 +170,17 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
 
 /**
  * 按需求起草一条工作台 SQL，通过白名单校验后返回，不执行（ADR-0043）。
+ * 需求里的词能对上多个口径不同的条目、又没有生效的默认指向时（#1626），不调模型，返回 { ambiguity }（待选的歧义组），
+ * 也不写审计；检索回退（投影不可用）或词有默认指向时不打断，照常起草。
  * 需求为空或超过 MAX_REQUEST 字时 400；没配置模型服务时 409（都不发请求）；模型失败或 SQL 没通过校验时 422（没通过时审计 valid: false）；
  * 客户端中止（signal）时 422，不写任何审计（回复到手也一样，#1250）；
  * 模型判断做不到时 422，报错就是它给的原因（截到 MAX_UNSUPPORTED 字），审计 { unsupported: true }，不记原因（可能复述需求）；
  * 同租户已有查询在运行时 429。目录太长、提示里略去了表时 catalogTruncated 为真；
- * 模型给了口径假设时带 notes（去掉空白条，最多 MAX_NOTES 条、每条截到 MAX_NOTE 字，没有就不带这个键），notes 不进审计
+ * 模型给了口径假设时带 notes（去掉空白条，最多 MAX_NOTES 条、每条截到 MAX_NOTE 字，没有就不带这个键），notes 不进审计。
+ * 两个分支用 'ambiguity' in r 区分（不加 kind 字段：测试里的 toEqual 依赖现有形状）
  */
-export async function draftWorkbenchSql(actor: CurrentMember, request: string, signal?: AbortSignal): Promise<{ sql: string; catalogTruncated: boolean; notes?: string[] }> {
+export type WorkbenchDraftResult = { sql: string; catalogTruncated: boolean; notes?: string[] } | { ambiguity: DraftAmbiguity };
+export async function draftWorkbenchSql(actor: CurrentMember, request: string, signal?: AbortSignal): Promise<WorkbenchDraftResult> {
   // 整个入口包进 withLlmContext（#1257）：这次操作里的模型调用在 llm_calls 里记发起人、共用一个 turn_id（不发请求的分支不受影响）
   return withLlmContext({ actorEmail: actor.email }, async () => {
     assertCan(actor, 'sandbox');
@@ -182,11 +190,16 @@ export async function draftWorkbenchSql(actor: CurrentMember, request: string, s
     if (!(await resolveProvider(tenantId))) throw new WorkbenchAiError('未配置模型服务：请让租户管理员在「模型服务」页配置，或由平台配置默认模型服务', 409);
     try {
       const catalog = await listCatalog(actor);
+      // 只检索一次（#1626）：歧义判定与业务知识段共用这一次知识上下文（原来 workbenchKnowledge 自己查，这里接过来）。
+      // limit 20 是 workbench-knowledge.ts 的 RANK_LIMIT（没导出，写死在这里，#1627 统一）；检索可能调 embedding，
+      // 已在 withLlmContext 内、resolveProvider 之后。有歧义（没有回退、词没有生效的默认指向）就先停下：不调模型、不写审计
+      const ctx = await knowledgeContext(actor, request, { limit: 20, capabilities: false });
+      const ambiguity = draftAmbiguityOf(ctx);
+      if (ambiguity) return { ambiguity };
       const { lines, refs } = await goldSnapshots(tenantId, catalog.gold);
       const { text, truncated } = catalogText(catalog, lines);
-      // 业务知识段（#1602）：在目录之后单独一节，表名只认 listCatalog 列出的 silver / gold 表；这里会再查一次检索投影
-      //（开 hybrid_search 时可能调 embedding，已在 withLlmContext 内、resolveProvider 之后），投影不可用或没有命中时为空
-      const knowledge = await workbenchKnowledge(actor, request, {
+      // 业务知识段（#1602）：在目录之后单独一节，表名只认 listCatalog 列出的 silver / gold 表；投影不可用或没有命中时为空
+      const knowledge = ctx.fallback || !ctx.ranked.length ? '' : knowledgeBlock(ctx, {
         silver: new Map(catalog.silver.map(t => [t.name, t.ref])),
         gold: refs,
       });

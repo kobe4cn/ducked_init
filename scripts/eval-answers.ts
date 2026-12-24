@@ -3,7 +3,7 @@
 // 与湖同一轮造数）算出的期望比对，记录 选对条目 / SQL 能执行 / 结果与真值一致 三项并写 JSON 报告。
 // --entry=workbench（#1597）改走工作台 AI 起草（draftWorkbenchSql，ADR-0043）：同样的题起草 → 执行 → 与真值比对，默认跑
 // WORKBENCH_CASE_IDS 的 4 道；工作台没有对话、没选过条目，不统计「选对条目」（打印与 JSON 都不出这一项），模型判断做不到（422）
-// 记成失败原因，不中断整轮。报告写明 entry；不给 --entry 时与原来完全一样。
+// 记成失败原因，不中断整轮；需求一词多义先停下时（#1626）记 error: 'clarified'（按没有 SQL 计，不中断整轮）。报告写明 entry；不给 --entry 时与原来完全一样。
 // --suite=knowledge（#1598，ADR-0063）换跑知识题（KNOWLEDGE_CASES 的 8 道，scripts/eval-answers/knowledge-cases.ts）：在
 // fmcglab 上单轮提问、只看计划不执行 SQL——建标签题判「计划是 draft_definition 且每组条目至少选中一个」、追问题判「该问 / 不该问」
 // （判定是 scripts/eval-answers/knowledge-judge.ts 的纯函数），不查真值库、不建 DuckDB；与 --entry=workbench 互斥（工作台入口没有计划）。
@@ -64,6 +64,7 @@ function statusOf(r: RunRecord): string {
   if (r.infraError) return `基础设施错误：${r.infraError}`;
   if (r.failed) return `失败：${r.failed}`;
   if (r.error === 'no_sql') return '没有 SQL';
+  if (r.error === 'clarified') return '待选口径（没有 SQL）';
   if (!r.executed) return `不能执行（${r.error}）`;
   return r.matched ? '一致' : `不一致（${r.reason}）`;
 }
@@ -124,12 +125,14 @@ async function runOnceAssistant(c: AnswerCase, actor: CurrentMember, truthRows: 
 }
 
 /** 跑一次工作台入口（#1597）：draftWorkbenchSql 起草 → 执行 → 比对。没有对话与选条目，selected / followUp 不进记录；
+ *  需求一词多义先停下时（#1626）记 error: 'clarified'（sql 为 null、executed 为 false，按没有 SQL 计，不中断整轮）；
  *  模型判断做不到、SQL 没过校验等 422 记 failed 不中断整轮；cause 是 transient 的 LlmError（#1597 起带出）是瞬时错误，记 infraError 交驱动重跑 */
 async function runOnceWorkbench(c: AnswerCase, actor: CurrentMember, truthRows: Record<string, unknown>[]): Promise<RunRecord> {
   const base = { sql: null as string | null, executed: false, error: null as string | null, matched: false, reason: null as string | null };
   try {
-    const { sql } = await draftWorkbenchSql(actor, c.question);
-    return { ...base, sql, ...await executeAndCompare(actor, sql, c, truthRows) };
+    const r = await draftWorkbenchSql(actor, c.question);
+    if ('ambiguity' in r) return { ...base, error: 'clarified' };
+    return { ...base, sql: r.sql, ...await executeAndCompare(actor, r.sql, c, truthRows) };
   } catch (e) {
     if (e instanceof WorkbenchAiError) {
       const cause = e.cause;

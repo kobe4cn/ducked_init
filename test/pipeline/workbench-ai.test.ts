@@ -16,6 +16,8 @@ import { saveBusinessNote } from '../../app/.server/business-notes';
 import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
 import { addAlias } from '../../app/.server/knowledge/aliases';
 import { saveClaim } from '../../app/.server/knowledge/claims';
+import { acceptProposal, proposeKnowledge } from '../../app/.server/knowledge/proposals';
+import * as rankModule from '../../app/.server/catalog/rank';
 import { MAX_KNOWLEDGE_TOKENS } from '../../app/.server/workbench-knowledge';
 import { resetDb } from '../http/harness';
 import { listCatalog } from '../../app/.server/workbench';
@@ -840,4 +842,60 @@ describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
     expect(withKnowledge[0]!.content).toBe(`${plain[0]!.content}\n- 实体 customer | 说明: 客户主表`);
     expect(withKnowledge[1]).toEqual(plain[1]);
   });
+});
+
+// 一词多义先停下（#1626，ADR-0063）：需求里的词能对上多个口径不同的条目、又没有生效的默认指向时，draftWorkbenchSql 不调模型，
+// 返回待选的歧义组；检索回退（投影不可用）或词有生效的默认指向时不打断，照常起草。
+// 库在 describe 之间共用：这里种的别名（「营收」）只在本 describe 的断言里认，前面用例的需求文本不带它
+describe('一词多义先停下（#1626）', () => {
+  beforeAll(async () => {
+    const me = await analyst();
+    const reviewer = await memberOf(acme, 'de-amb@acme.com');
+    // 两个已发布指标的窗口字段不同（口径不同，照 draft-search.test.ts 的种法），别名都是「营收」——检索判为歧义
+    const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+    for (const [key, field] of [['revenue_created', 'created_at'], ['revenue_paid', 'paid_at']] as const) {
+      await createDefinition(me, 'metric', key, windowed(field));
+      await publishDefinition(reviewer, 'metric', key, 1);
+      await addAlias(me, { targetId: `metric:${key}`, alias: '营收' });
+    }
+  });
+
+  it('需求带「营收」时返回待选的歧义组（词与两个候选的标识、名称），不调模型、不写 ai_drafted 审计', async () => {
+    const { received } = modelWrites('SELECT 1 AS one_amb');
+    const before = (await audits('workbench.ai_drafted')).length;
+
+    const r = await draftWorkbenchSql(await analyst(), '按月看营收');
+
+    expect(r).toEqual({
+      ambiguity: { groups: [{ term: '营收', candidates: [
+        { id: 'metric:revenue_created', name: 'revenue_created' }, { id: 'metric:revenue_paid', name: 'revenue_paid' },
+      ] }] },
+    });
+    expect(received).toEqual([]); // 没有调模型
+    expect((await audits('workbench.ai_drafted')).length).toBe(before); // 没有起草，不写审计
+  });
+
+  it('检索回退（排序抛错、得分全 0）时不打断，照常起草', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(rankModule, 'rank').mockImplementation(() => { throw new Error('boom'); });
+    const sql = 'SELECT 1 AS fallback_amb';
+    const { received } = modelWrites(sql);
+    expect(await draftWorkbenchSql(await analyst(), '按月看营收')).toEqual({ sql, catalogTruncated: false });
+    expect(received).not.toHaveLength(0);
+  });
+
+  it('接受「营收 → revenue_created」的默认指向后不再待选，照常起草', async () => {
+    const proposal = (await getDb().transaction(tx => proposeKnowledge(tx, acme, {
+      targetId: 'metric:revenue_created', kind: 'term_default', content: { term: '营收' },
+      evidence: [{ ref: 'metric:revenue_created', version: 1 }], generatorVersion: 'test-gen-1',
+    })))!;
+    await acceptProposal(await analyst(), proposal.id);
+
+    const sql = 'SELECT 1 AS settled_amb';
+    const { received } = modelWrites(sql);
+    expect(await draftWorkbenchSql(await analyst(), '按月看营收')).toEqual({ sql, catalogTruncated: false });
+    expect(received).not.toHaveLength(0);
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); });
 });
