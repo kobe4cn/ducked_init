@@ -2,13 +2,19 @@
 // 多出来的列与 DECIMAL / BIGINT 字符串都照常比；ANSWER_CASES 正好 8 道、id 不重复、gold 非空；每道题的真值 SQL 对一个小的内存
 // DuckDB 夹具能跑通且结果带 dims / measures 列，其中渠道金额、大区金额、月份金额 3 题断言具体数——退款单、测试门店单、范围外月份的单、
 // 线上单（store_id 为 null）都被口径排除。工作台入口（#1597）：WORKBENCH_CASE_IDS 的 4 道都在题集里；参数解析 parseArgs
-// （scripts/eval-answers/args.ts 纯函数）默认 assistant、--entry=workbench 解析、其他值抛错。不连 PG、不调模型、不读
+// （scripts/eval-answers/args.ts 纯函数）默认 assistant、--entry=workbench 解析、其他值抛错。知识题（#1598）：KNOWLEDGE_CASES
+// 正好 8 道（5 建标签 + 3 追问）、每组至少一个种子条目兜底，judgeKnowledge 判定（建标签要 draft_definition 且每组有交集、
+// 追问按该问 / 不该问）、--suite 只认 knowledge 且与 --entry=workbench 互斥。不连 PG、不调模型、不读
 // scripts/fmcg-seed/out/（真值库不进仓库）
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseArgs } from '../scripts/eval-answers/args';
 import { ANSWER_CASES, WORKBENCH_CASE_IDS, type AnswerCase } from '../scripts/eval-answers/cases';
 import { compareResult } from '../scripts/eval-answers/compare';
+import { KNOWLEDGE_CASES, type KnowledgeCase } from '../scripts/eval-answers/knowledge-cases';
+import { judgeKnowledge } from '../scripts/eval-answers/knowledge-judge';
 
 const caseById = (id: string): AnswerCase => ANSWER_CASES.find(c => c.id === id)!;
 
@@ -106,17 +112,126 @@ describe('工作台入口（#1597 验收标准 1）', () => {
 
 describe('参数解析 parseArgs（#1597 验收标准 1）', () => {
   it('不传参数时入口是 assistant，模型与题集都没指定', () => {
-    expect(parseArgs([])).toEqual({ entry: 'assistant', models: [], caseIds: [] });
+    expect(parseArgs([])).toEqual({ entry: 'assistant', suite: 'answers', models: [], caseIds: [] });
   });
 
   it('--entry=workbench 解析；--models 与 --cases 按逗号拆开、去空白与空项；不认识的参数忽略', () => {
-    expect(parseArgs(['--entry=workbench'])).toEqual({ entry: 'workbench', models: [], caseIds: [] });
+    expect(parseArgs(['--entry=workbench'])).toEqual({ entry: 'workbench', suite: 'answers', models: [], caseIds: [] });
     expect(parseArgs(['--entry=workbench', '--models=qwen4-max, qwen-plus ,', '--cases=channel-amount-2609,, channel-aov-2609', '--foo=bar']))
-      .toEqual({ entry: 'workbench', models: ['qwen4-max', 'qwen-plus'], caseIds: ['channel-amount-2609', 'channel-aov-2609'] });
+      .toEqual({ entry: 'workbench', suite: 'answers', models: ['qwen4-max', 'qwen-plus'], caseIds: ['channel-amount-2609', 'channel-aov-2609'] });
   });
 
   it('--entry 是其他值时抛错，报错里写明只认哪两个', () => {
     expect(() => parseArgs(['--entry=helper'])).toThrow(/assistant.*workbench/);
+  });
+});
+
+describe('参数解析 --suite（#1598 验收标准 1）', () => {
+  it('不传 --suite 时是 answers；--suite=knowledge 解析', () => {
+    expect(parseArgs([]).suite).toBe('answers');
+    expect(parseArgs(['--suite=knowledge'])).toEqual({ entry: 'assistant', suite: 'knowledge', models: [], caseIds: [] });
+  });
+
+  it('--suite 是其他值时抛错，报错里写明只认 knowledge', () => {
+    expect(() => parseArgs(['--suite=chat'])).toThrow(/knowledge/);
+  });
+
+  it('--suite=knowledge 与 --entry=workbench 同给时抛错，报错写明工作台入口没有计划', () => {
+    expect(() => parseArgs(['--suite=knowledge', '--entry=workbench'])).toThrow(/工作台入口没有计划/);
+    // 顺序反过来也一样
+    expect(() => parseArgs(['--entry=workbench', '--suite=knowledge'])).toThrow(/工作台入口没有计划/);
+  });
+});
+
+// ---------- 知识题（#1598）：题集与判定，纯函数 ----------
+/** 条目 id（tag:xxx / metric:xxx）对应的种子定义 YAML 路径；tag:high_spender 这类验收时手动发布的没有种子文件 */
+const seedYaml = (id: string): string => {
+  const slash = id.indexOf(':');
+  return join(import.meta.dirname, '..', 'scripts', 'fmcg-seed', 'definitions', id.slice(0, slash), `${id.slice(slash + 1)}.yaml`);
+};
+
+describe('知识题题集 KNOWLEDGE_CASES（#1598 验收标准 1）', () => {
+  it('正好 8 道、id 不重复：5 道建标签题、3 道追问题（该问 2 道、不该问 1 道）', () => {
+    expect(KNOWLEDGE_CASES.length).toBe(8);
+    expect(new Set(KNOWLEDGE_CASES.map(c => c.id)).size).toBe(8);
+    const tags = KNOWLEDGE_CASES.filter(c => c.kind === 'tag');
+    const asks = KNOWLEDGE_CASES.filter(c => c.kind === 'ask');
+    expect(tags.length).toBe(5);
+    expect(asks.length).toBe(3);
+    expect(asks.filter(c => c.shouldAsk === true).length).toBe(2);
+    expect(asks.filter(c => c.shouldAsk === false).length).toBe(1);
+    for (const c of KNOWLEDGE_CASES) {
+      expect(c.question.trim().length, c.id).toBeGreaterThan(0);
+      expect(c.note.trim().length, c.id).toBeGreaterThan(0);
+    }
+  });
+
+  it('每道建标签题至少 2 组、每组非空（「与」是组间、「或」是组内）', () => {
+    for (const c of KNOWLEDGE_CASES.filter(c => c.kind === 'tag')) {
+      expect(c.groups!.length, c.id).toBeGreaterThanOrEqual(2);
+      for (const g of c.groups!) expect(g.length, `${c.id} 的组 ${g.join('、')}`).toBeGreaterThan(0);
+      // 条目 id 形如 tag:xxx / metric:xxx
+      for (const g of c.groups!) for (const id of g) expect(id, `${c.id} 的 ${id}`).toMatch(/^(tag|metric):[a-z0-9_]+$/);
+    }
+  });
+
+  it('每一组里至少有一个条目在种子定义里：重新造数后的租户可能没有验收时手动发布的标签，题目才不至于永远过不了', () => {
+    for (const c of KNOWLEDGE_CASES.filter(c => c.kind === 'tag')) {
+      for (const g of c.groups!) {
+        expect(g.some(id => existsSync(seedYaml(id))), `${c.id} 的组 [${g.join('、')}] 没有种子条目`).toBe(true);
+      }
+    }
+  });
+});
+
+describe('知识题判定 judgeKnowledge（#1598 验收标准 2、3）', () => {
+  const tag: KnowledgeCase = { id: 'k-x', question: 'q', kind: 'tag', groups: [['tag:a', 'metric:b'], ['tag:c']], note: 'n' };
+
+  it('建标签题：模式是 draft_definition 且每一组都有交集才通过，组内命中任一即可', () => {
+    expect(judgeKnowledge(tag, { mode: 'draft_definition', status: 'valid', selected: ['tag:a', 'tag:c'] })).toEqual({ passed: true, reason: null });
+    expect(judgeKnowledge(tag, { mode: 'draft_definition', status: 'valid', selected: ['metric:b', 'tag:c'] }).passed).toBe(true);
+    // 多选了组外的条目不影响
+    expect(judgeKnowledge(tag, { mode: 'draft_definition', status: 'valid', selected: ['tag:a', 'tag:c', 'field:order.channel'] }).passed).toBe(true);
+  });
+
+  it('缺哪一组就不通过，reason 列出缺的那组的条目；两组都缺时都列出', () => {
+    const v = judgeKnowledge(tag, { mode: 'draft_definition', status: 'valid', selected: ['tag:a'] });
+    expect(v.passed).toBe(false);
+    expect(v.reason).toContain('tag:c');
+    const both = judgeKnowledge(tag, { mode: 'draft_definition', status: 'valid', selected: [] });
+    expect(both.passed).toBe(false);
+    expect(both.reason).toContain('tag:a');
+    expect(both.reason).toContain('tag:c');
+  });
+
+  it('模式不是 draft_definition 不通过，reason 写实际模式', () => {
+    const v = judgeKnowledge(tag, { mode: 'draft_query', status: 'valid', selected: ['tag:a', 'tag:c'] });
+    expect(v.passed).toBe(false);
+    expect(v.reason).toContain('draft_query');
+  });
+
+  it('追问题：clarify 模式、needs_clarification 状态各算「问了」，该问时问了才通过', () => {
+    const ask: KnowledgeCase = { id: 'k-y', question: 'q', kind: 'ask', shouldAsk: true, note: 'n' };
+    expect(judgeKnowledge(ask, { mode: 'clarify', status: 'valid', selected: [] }).passed).toBe(true);
+    expect(judgeKnowledge(ask, { mode: 'draft_query', status: 'needs_clarification', selected: [] }).passed).toBe(true);
+    const v = judgeKnowledge(ask, { mode: 'draft_query', status: 'valid', selected: [] });
+    expect(v.passed).toBe(false);
+    expect(v.reason).toContain('该问没问');
+  });
+
+  it('不该问却问了不通过，该问的字段是 false 时正常回答才通过', () => {
+    const noask: KnowledgeCase = { id: 'k-z', question: 'q', kind: 'ask', shouldAsk: false, note: 'n' };
+    expect(judgeKnowledge(noask, { mode: 'draft_query', status: 'valid', selected: [] })).toEqual({ passed: true, reason: null });
+    const v = judgeKnowledge(noask, { mode: 'clarify', status: 'needs_clarification', selected: [] });
+    expect(v.passed).toBe(false);
+    expect(v.reason).toContain('不该问却问了');
+  });
+
+  it('没有计划（整个为 null 或 mode 为 null）两种题都不通过，reason 是「没有计划」', () => {
+    expect(judgeKnowledge(tag, null)).toEqual({ passed: false, reason: '没有计划' });
+    expect(judgeKnowledge(tag, { mode: null, status: 'valid', selected: ['tag:a', 'tag:c'] }).passed).toBe(false);
+    const ask: KnowledgeCase = { id: 'k-y2', question: 'q', kind: 'ask', shouldAsk: true, note: 'n' };
+    expect(judgeKnowledge(ask, null).reason).toBe('没有计划');
   });
 });
 

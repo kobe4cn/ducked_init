@@ -208,6 +208,7 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 ```sh
 pnpm eval:answers --models=qwen4-max            # 助手入口（默认）：全部 8 题、每题 3 次；不传 --models 用 LLM_REASONING_MODEL 或 LLM_MODEL
 pnpm eval:answers --entry=workbench --models=qwen4-max   # 工作台 AI 入口（#1597）：默认 WORKBENCH_CASE_IDS 里的 4 题
+pnpm eval:answers --suite=knowledge --models=qwen4-max   # 知识题（#1598）：8 道只看计划不执行 SQL；与 --entry=workbench 互斥
 pnpm eval:answers --models=qwen4-max --cases=channel-amount-2609   # 只跑这几题（验证单个修复时控制费用）
 ```
 
@@ -264,6 +265,20 @@ qwen4-max 每题 3 次，跑前已重导业务说明（`setup.ts --step knowledg
 - 原始字段拼「营收 / 销售额」绕过追问 → #1566（PR #1571）：对话评测 revenue-yoy 2/3 → 9/9、ac-sales-top50-180d 0/3 → 9/9。
 
 选对未满的 9 次都不影响结果：region 两题 6 次用原始字段连 `custom_station` / `custom_region` 算，没复用 `metric:revenue_by_region`，结果一致；month-orders 3 次选了 `entity:order` + `created_at` + `status`，旧金标 `field:order.amount` 对单数题偏严，本次改为 `field:order.status`（下次跑起生效）。
+
+### 知识题（#1598）
+
+结果评测的第三种量法（ADR-0063 知识上下文）：在 fmcglab 上单轮提问、**只看计划不执行 SQL**，量「一句话里有两个业务条件时该选哪些目录条目」与「口径不明时该不该先问」。题集 `scripts/eval-answers/knowledge-cases.ts`（`KNOWLEDGE_CASES`，8 道：5 道建标签题 + 3 道追问题），判定是纯函数 `judgeKnowledge`（`scripts/eval-answers/knowledge-judge.ts`，`test/eval-answers.test.ts` 有单元测试，不连库、不调模型）：
+
+- 建标签题（5 道）：计划模式必须是 `draft_definition`，且每一组期望条目里至少选中一个——组间「与」、组内「或」（组内命中任一即算，判法与 `goldHit` 一致），缺的组写进失败原因。期望组里每组都留了种子条目兜底（`tag:high_spender` 是验收时手动发布的、不在种子 YAML 里，重新造数后可能没有）。
+- 追问题（3 道）：「问了」= 计划模式是 `clarify` 或状态是 `needs_clarification`，与「该问 / 不该问」的期望相等才通过；k-ask-loyal、k-ask-value 该问，k-noask-numbers 不该问（数字都给了）。
+- 没有计划（`mode` 为 null）两种题都不通过；瞬时错误照结果评测重跑（最多再 2 次），仍失败记 `infraError` 不进分母。
+- `--suite` 只认 `knowledge`（不给时是结果评测，行为不变），与 `--entry=workbench` 互斥（工作台入口没有计划，无从判定）；不需要 `truth.duckdb`。
+- 期望由人在票里定（见 #1598 的表），基线分低是正常的，不要为了通过改期望或改提示词；建标签那轮助手可能真的调 `save_definition_draft`，跑完可能在 fmcglab 给 `an@fmcglab.test` 留下定义草稿，需要时手动删掉。
+
+- 日期：2026-12-24
+- 提交：本票（sandcastle/issue-1598）首跑前的记录
+- 首轮实测：待实测（实现环境没有 LLM key 与 fmcglab 租户，没跑；合并后跑 `pnpm eval:answers --suite=knowledge --models=qwen4-max`，把每题「通过 x/3」与两种题型的合计补在这里）
 
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 

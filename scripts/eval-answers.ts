@@ -4,11 +4,14 @@
 // --entry=workbench（#1597）改走工作台 AI 起草（draftWorkbenchSql，ADR-0043）：同样的题起草 → 执行 → 与真值比对，默认跑
 // WORKBENCH_CASE_IDS 的 4 道；工作台没有对话、没选过条目，不统计「选对条目」（打印与 JSON 都不出这一项），模型判断做不到（422）
 // 记成失败原因，不中断整轮。报告写明 entry；不给 --entry 时与原来完全一样。
-// 用法：pnpm eval:answers [--entry=assistant|workbench] --models=qwen4-max [--cases=id1,id2]。缺模型环境变量、真值库或租户时
-// 打一句提示后退出（退出码 0）。
+// --suite=knowledge（#1598，ADR-0063）换跑知识题（KNOWLEDGE_CASES 的 8 道，scripts/eval-answers/knowledge-cases.ts）：在
+// fmcglab 上单轮提问、只看计划不执行 SQL——建标签题判「计划是 draft_definition 且每组条目至少选中一个」、追问题判「该问 / 不该问」
+// （判定是 scripts/eval-answers/knowledge-judge.ts 的纯函数），不查真值库、不建 DuckDB；与 --entry=workbench 互斥（工作台入口没有计划）。
+// 用法：pnpm eval:answers [--entry=assistant|workbench] [--suite=knowledge] --models=qwen4-max [--cases=id1,id2]。
+// 缺模型环境变量、真值库或租户时打一句提示后退出（退出码 0）。
 // 每题每次的步骤（助手入口）：assistantTurn 提问 → 本轮出了 valid 的 draft_query 计划但没调 prefill_workbench 时，像成员那样追一句
 // 「填入工作台」（priorPlan 带上，最多 1 次，报告记 followUp）→ runQuery 在湖上执行 → compareResult 与真值比 → goldHit 判选对条目；
-// 工作台入口没有追问这一步：draftWorkbenchSql 起草 → 执行与比对同一段共用。
+// 工作台入口没有追问这一步：draftWorkbenchSql 起草 → 执行与比对同一段共用；知识题只有第一步的提问（不追问，只看这一轮的计划）。
 // 模型服务瞬时错误（#1508）原样重跑，最多再跑 2 次，仍失败记 infraError 不进分母。
 // 不能 import scripts/eval-requirements/conversation.ts：它的第一个 import 是 conversation-env，会把库切到测试库、湖切到临时目录
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -16,6 +19,7 @@ import { join } from 'node:path';
 import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import { assistantTurn, AssistantError } from '../app/.server/assistant/loop';
 import type { CurrentMember } from '../app/.server/auth';
+import type { PlanMode, PlanStatus } from '../app/.server/catalog/plan';
 import { closeDb } from '../app/.server/db/client';
 import { LlmError } from '../app/.server/llm';
 import { tenantIdBySlug } from '../app/.server/tenants';
@@ -25,6 +29,8 @@ import { memberOf } from '../test/pipeline/fixtures';
 import { parseArgs } from './eval-answers/args';
 import { ANSWER_CASES, WORKBENCH_CASE_IDS, type AnswerCase } from './eval-answers/cases';
 import { compareResult } from './eval-answers/compare';
+import { KNOWLEDGE_CASES, type KnowledgeCase } from './eval-answers/knowledge-cases';
+import { judgeKnowledge } from './eval-answers/knowledge-judge';
 import { goldHit } from './eval-requirements/gold';
 
 const ARGS = process.argv.slice(2);
@@ -134,32 +140,125 @@ async function runOnceWorkbench(c: AnswerCase, actor: CurrentMember, truthRows: 
   }
 }
 
+/** 知识题的一次运行记录（#1598）：只看计划不执行 SQL，没有 sql / executed / matched 这些比对项（另起的 interface，
+ *  不往 RunRecord 里加字段——answers 报告一字不变） */
+interface KnowledgeRunRecord {
+  mode: PlanMode | null;
+  status: PlanStatus | null;
+  selected: string[];
+  passed: boolean;
+  reason: string | null;
+  infraError?: string;
+  failed?: string;
+}
+
+/** 跑一次知识题（#1598）：单轮 assistantTurn 提问（不像结果评测那样追问「填入工作台」——知识题只看这一轮的计划），
+ *  judgeKnowledge 纯函数判定；瞬时错误与 AssistantError 的处理照 runOnceAssistant */
+async function runOnceKnowledge(c: KnowledgeCase, actor: CurrentMember): Promise<KnowledgeRunRecord> {
+  const base = { mode: null as PlanMode | null, status: null as PlanStatus | null, selected: [] as string[], passed: false, reason: null as string | null };
+  try {
+    const turn = await assistantTurn(actor, [{ role: 'user', content: c.question }], PAGE);
+    const r: KnowledgeRunRecord = {
+      ...base,
+      mode: turn.plan?.mode ?? null,
+      status: turn.planStatus ?? null,
+      selected: turn.plan?.selected.map(s => s.id) ?? [],
+    };
+    // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：交给驱动重跑，不按半截结果判
+    if (turn.modelError?.transient) return { ...r, infraError: turn.modelError.message };
+    const verdict = judgeKnowledge(c, turn.plan ? { mode: turn.plan.mode, status: turn.planStatus ?? null, selected: r.selected } : null);
+    return { ...r, ...verdict };
+  } catch (e) {
+    if (e instanceof AssistantError) {
+      // 422 的 cause 是 transient 的 LlmError 时同样是瞬时错误（#1508）：记 infraError 交给驱动重跑；其余记 failed
+      const cause = e.cause;
+      if (cause instanceof LlmError && cause.transient) return { ...base, infraError: cause.message };
+      return { ...base, failed: e.message };
+    }
+    throw e;
+  }
+}
+
+/** 知识题打印用状态（每题每次运行打一行）：模式 · 状态 · 选中 [ids] · 通过/不通过（reason） */
+function statusOfKnowledge(r: KnowledgeRunRecord): string {
+  if (r.infraError) return `基础设施错误：${r.infraError}`;
+  if (r.failed) return `失败：${r.failed}`;
+  return `${r.mode ?? '—'} · ${r.status ?? '—'} · 选中 [${r.selected.join(', ')}] · ${r.passed ? '通过' : `不通过（${r.reason}）`}`;
+}
+
+/** 知识题整轮（#1598）：每模型每题 RUNS 次单轮提问、judgeKnowledge 判定，写 JSON 报告——同一目录同一文件名规则（多一个
+ *  suite: 'knowledge' 字段）；不查真值库、不建 DuckDB、不执行 SQL。建标签那轮助手可能真的存下定义草稿，驱动不清理 */
+async function knowledgeMain(opts: { startedAt: Date; started: number; models: string[]; caseIds: string[]; actor: CurrentMember }): Promise<void> {
+  const { startedAt, started, models, caseIds, actor } = opts;
+  const cases = (caseIds.length ? caseIds : KNOWLEDGE_CASES.map(c => c.id)).map(id => KNOWLEDGE_CASES.find(c => c.id === id)!);
+  const report = { startedAt: startedAt.toISOString(), entry: 'assistant', suite: 'knowledge', tenant: TENANT, models: [] as { model: string; cases: { id: string; question: string; runs: KnowledgeRunRecord[] }[] }[] };
+  for (const model of models) {
+    // 知识题只有 assistant 一个用途，照驱动现有写法按模型轮流设置 LLM_REASONING_MODEL（ADR-0055 reasoning 档）
+    process.env.LLM_REASONING_MODEL = model;
+    console.log(`\n知识题评测（#1598）：模型 ${model}，${cases.length} 题 × 每题 ${RUNS} 次`);
+    const byCase: { id: string; question: string; runs: KnowledgeRunRecord[] }[] = [];
+    let totPassed = 0, totValid = 0;
+    for (const c of cases) {
+      const runs: KnowledgeRunRecord[] = [];
+      for (let i = 1; i <= RUNS; i++) {
+        let r = await runOnceKnowledge(c, actor);
+        for (let redo = 1; r.infraError && redo <= INFRA_RETRIES; redo++) {
+          console.log(`[${model}] ${c.id} 第 ${i} 次（基础设施错误重跑 ${redo}）：${r.infraError}`);
+          r = await runOnceKnowledge(c, actor);
+        }
+        runs.push(r);
+        console.log(`[${model}] ${c.id} 第 ${i} 次：${statusOfKnowledge(r)}`);
+      }
+      const valid = runs.filter(r => !r.infraError);
+      const passed = valid.filter(r => r.passed).length;
+      const infra = runs.length - valid.length;
+      console.log(`[${model}] ${c.id}：通过 ${passed} / ${valid.length}${infra ? `（基础设施错误 ${infra} 次，未判定）` : ''}`);
+      byCase.push({ id: c.id, question: c.question, runs });
+      totPassed += passed; totValid += valid.length;
+    }
+    console.log(`[${model}] 合计：通过 ${totPassed} / ${totValid}`);
+    report.models.push({ model, cases: byCase });
+  }
+  const outDir = join(import.meta.dirname, 'eval-requirements', 'out');
+  mkdirSync(outDir, { recursive: true });
+  const file = join(outDir, `${startedAt.toISOString().replace(/[:.]/g, '-')}-answers.json`);
+  writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
+  console.log(`\n结果已写入 ${file}（用时 ${((Date.now() - started) / 60000).toFixed(1)} 分）`);
+}
+
 async function main(): Promise<void> {
   const startedAt = new Date();
   const started = Date.now();
-  // 参数先解析（纯函数，#1597）：--entry 不认的值直接报错，不等到连了库才失败
-  const { entry, models: wantedModels, caseIds } = parseArgs(ARGS);
-  const unknown = caseIds.filter(id => !ANSWER_CASES.some(c => c.id === id));
-  if (unknown.length) throw new Error(`没有这些结果评测题：${unknown.join('、')}`);
-  // 前置检查：缺哪样都打一句提示后退出，不报错（退出码保持 0）
+  // 参数先解析（纯函数，#1597）：--entry / --suite 不认的值直接报错，不等到连了库才失败
+  const { entry, suite, models: wantedModels, caseIds } = parseArgs(ARGS);
+  const known = suite === 'knowledge' ? KNOWLEDGE_CASES : ANSWER_CASES;
+  const unknown = caseIds.filter(id => !known.some(c => c.id === id));
+  if (unknown.length) throw new Error(`没有这些${suite === 'knowledge' ? '知识题' : '结果评测题'}：${unknown.join('、')}`);
+  const label = suite === 'knowledge' ? '知识题评测' : '结果评测';
+  // 前置检查：缺哪样都打一句提示后退出，不报错（退出码保持 0）；知识题不执行 SQL，不看真值库（#1598）
   const missing = ['LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY'].filter(k => !process.env[k]);
   if (missing.length) {
-    console.log(`结果评测：跳过（缺少环境变量 ${missing.join('、')}）`);
+    console.log(`${label}：跳过（缺少环境变量 ${missing.join('、')}）`);
     return;
   }
-  if (!existsSync(TRUTH)) {
+  if (suite !== 'knowledge' && !existsSync(TRUTH)) {
     console.log(`结果评测：跳过（找不到真值库 ${TRUTH}，先跑 scripts/fmcg-seed/seed.ts 生成）`);
     return;
   }
   const tenantId = await tenantIdBySlug(TENANT).catch(() => null);
   if (!tenantId) {
-    console.log(`结果评测：跳过（库里没有租户 ${TENANT}，先跑 scripts/fmcg-seed/setup.ts）`);
+    console.log(`${label}：跳过（库里没有租户 ${TENANT}，先跑 scripts/fmcg-seed/setup.ts）`);
     return;
   }
   const actor = await memberOf(tenantId, `an@${TENANT}.test`, 'analyst');
   const models = wantedModels.length
     ? wantedModels
     : [process.env.LLM_REASONING_MODEL || process.env.LLM_MODEL || ''].filter(Boolean);
+  // 知识题（#1598）走独立分支：不查真值、不建 DuckDB，跑完写报告就结束
+  if (suite === 'knowledge') {
+    await knowledgeMain({ startedAt, started, models, caseIds, actor });
+    return;
+  }
   // 工作台入口默认只跑 WORKBENCH_CASE_IDS 的 4 道（#1597），助手入口照旧全部
   const pool = entry === 'workbench' ? WORKBENCH_CASE_IDS : ANSWER_CASES.map(c => c.id);
   const cases = (caseIds.length ? caseIds : [...pool]).map(id => ANSWER_CASES.find(c => c.id === id)!);
