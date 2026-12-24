@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { knowledgeConcepts } from '../../app/.server/db/schema';
-import { createDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
+import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
 import { saveConcept } from '../../app/.server/knowledge/concepts';
 import { memberOf } from '../pipeline/fixtures';
 import { publishedIdentitySources } from '../pipeline/identity-fixtures';
@@ -95,6 +95,26 @@ describe('业务概念页', () => {
     expect((await viewer.post(PAGE, { intent: 'concept.retire', conceptId })).status).toBe(403);
     expect((await viewer.post(PAGE, { intent: 'concept.confirm', conceptId })).status).toBe(403);
     expect((await an.post(PAGE, { intent: 'concept.nope' })).status).toBe(400);
+  }, 180_000);
+
+  it('关联指标被删后：卡片需复核、关联条目标「已不在目录」；「确认仍然有效」400，错误与「请先修改关联条目再保存」在该卡片、页顶没有', async () => {
+    const { reviewer, analyst } = await setup();
+    const an = await loginAs(app, 'an@acme.com');
+    const { conceptId } = await saveConcept(analyst, { name: '高价值客户', definition: '实付金额高的客户', relatedIds: [TARGET] });
+    await deleteDefinition(reviewer, 'metric', 'paid_revenue');
+
+    const card = cardOf(await pageOf(an), conceptId);
+    expect(card).toContain('data-needs-review');
+    expect(card.match(new RegExp(`<div[^>]*data-related="${TARGET}"[\\s\\S]*?</div>`))?.[0]).toContain('已不在目录');
+
+    const res = await an.post(PAGE, { intent: 'concept.confirm', conceptId });
+    expect(res.status).toBe(400);
+    const html = decode(await res.text());
+    const errCard = cardOf(html, conceptId);
+    expect(errCard).toContain('role="alert"');
+    expect(errCard).toContain('请先修改关联条目再保存');
+    // 错误只在卡片上：去掉这张卡后页面里没有 role="alert"
+    expect(html.replace(errCard, '')).not.toContain('role="alert"');
   }, 180_000);
 
   it('校验失败 400：保留已填内容、错误在对应字段下方；关联不存在的条目错误在关联条目区；搜索只回 entity/field/metric/tag，查看者也能搜', async () => {
