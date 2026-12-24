@@ -1,0 +1,1 @@
+ALTER TABLE "platform"."tenants" ADD COLUMN "knowledge_max_hops" integer DEFAULT 3 NOT NULL;

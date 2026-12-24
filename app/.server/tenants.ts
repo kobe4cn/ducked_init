@@ -1,4 +1,4 @@
-// app/.server/tenants.ts —— 运营者管理租户元数据：开通（租户 + 默认空间 + 首个管理员 + 数据湖）、改名、指定管理员、停用与恢复、配额、混合检索开关。
+// app/.server/tenants.ts —— 运营者管理租户元数据：开通（租户 + 默认空间 + 首个管理员 + 数据湖）、改名、指定管理员、停用与恢复、配额、混合检索开关、知识多跳最大跳数。
 // 运营命令与运营后台调用同一套函数；每次操作都在同一事务里写入该租户的审计日志
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { recordAudit, type OperatorActor, type Tx } from './audit';
@@ -146,6 +146,7 @@ const tenantSummaries = () =>
       maxUploadMb: tenants.maxUploadMb,
       storageQuotaMb: tenants.storageQuotaMb,
       hybridSearch: tenants.hybridSearch,
+      knowledgeMaxHops: tenants.knowledgeMaxHops,
       memberCount: sql<number>`count(${members.id})::int`,
       adminEmails: sql<string[]>`coalesce(array_agg(${members.email} order by ${members.email}) filter (where ${members.role} = 'admin'), '{}')`,
     })
@@ -311,6 +312,26 @@ export async function setTenantHybridSearch(operator: OperatorActor, tenantId: s
       targetType: 'tenant',
       targetId: tenant.id,
       detail: { from: tenant.hybridSearch, to: enabled },
+    });
+  });
+}
+
+/** 设置租户的知识多跳最大跳数（ADR-0063）：0–5 的整数，0 表示关闭，只有运营者能改；对之后该租户的知识检索生效 */
+export async function setTenantKnowledgeMaxHops(operator: OperatorActor, tenantId: string, raw: unknown) {
+  // 表单提交的是字符串；空串不能当成 0
+  const v = typeof raw === 'string' && !raw.trim() ? NaN : Number(raw);
+  if (!Number.isInteger(v) || v < 0 || v > 5) throw new TenantError('最大跳数必须是 0 到 5 之间的整数');
+  await getDb().transaction(async tx => {
+    const tenant = await lockTenant(tx, tenantId);
+    if (tenant.knowledgeMaxHops === v) return;
+    await tx.update(tenants).set({ knowledgeMaxHops: v }).where(eq(tenants.id, tenant.id));
+    await recordAudit(tx, {
+      tenantId: tenant.id,
+      operator,
+      action: 'tenant.knowledge_max_hops_changed',
+      targetType: 'tenant',
+      targetId: tenant.id,
+      detail: { from: tenant.knowledgeMaxHops, to: v },
     });
   });
 }

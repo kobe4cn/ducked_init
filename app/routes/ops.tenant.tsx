@@ -1,4 +1,4 @@
-// app/routes/ops.tenant.tsx —— 运营后台的单个租户：改名、指定管理员（用于管理员邮箱失效时的恢复）、停用与恢复、配额与数据湖、混合检索开关
+// app/routes/ops.tenant.tsx —— 运营后台的单个租户：改名、指定管理员（用于管理员邮箱失效时的恢复）、停用与恢复、配额与数据湖、混合检索开关、知识多跳最大跳数
 import { data, Form, Link, redirect, useNavigation } from 'react-router';
 import { CircleAlert } from 'lucide-react';
 import type { Route } from './+types/ops.tenant';
@@ -7,7 +7,7 @@ import { requireOperator } from '~/.server/ops-auth';
 import { getTenantLake } from '~/.server/lake';
 import { QUOTA_FIELDS, QUOTA_KEYS, type QuotaKey } from '~/.server/quota';
 import {
-  assignTenantAdmin, getTenant, initTenantLake, renameTenant, resumeTenant, setTenantHybridSearch, setTenantQuota, suspendTenant, TenantError,
+  assignTenantAdmin, getTenant, initTenantLake, renameTenant, resumeTenant, setTenantHybridSearch, setTenantKnowledgeMaxHops, setTenantQuota, suspendTenant, TenantError,
 } from '~/.server/tenants';
 import { OpsShell } from '~/components/ops-shell';
 import { PageHeader } from '~/components/page-header';
@@ -76,6 +76,9 @@ export async function action({ request, params }: Route.ActionArgs) {
           await prefetchEmbeddings(params.tenantId)
             .catch(e => console.warn('打开混合检索后提前补算向量失败', params.tenantId, e instanceof Error ? e.message : e));
         }
+        break;
+      case 'set-knowledge-max-hops':
+        await setTenantKnowledgeMaxHops(operator, params.tenantId, form.get('maxHops'));
         break;
       case 'init-lake':
         await initTenantLake(operator, params.tenantId);
@@ -238,6 +241,22 @@ export default function OpsTenant({ loaderData, actionData }: Route.ComponentPro
           <input type="hidden" name="intent" value="set-hybrid-search" />
           <input type="hidden" name="enabled" value={tenant.hybridSearch ? 'false' : 'true'} />
           <Button type="submit" variant="outline" disabled={submitting}>{tenant.hybridSearch ? '关闭' : '开启'}</Button>
+        </Form>
+      </div>
+
+      <div className="space-y-4 rounded-2xl border bg-white p-6 shadow-sm" data-knowledge-max-hops={tenant.knowledgeMaxHops}>
+        <SectionHeader title="知识多跳">
+          知识多跳检索最远走几步，0 表示关闭。修改对之后该租户的知识检索生效，并记入租户审计日志。
+        </SectionHeader>
+        <Form method="post" className="max-w-2xl">
+          <input type="hidden" name="intent" value="set-knowledge-max-hops" />
+          <FieldGroup className="flex-row items-end">
+            <Field>
+              <FieldLabel htmlFor="knowledge-max-hops">最大跳数</FieldLabel>
+              <Input id="knowledge-max-hops" type="number" name="maxHops" required min={0} max={5} step={1} defaultValue={tenant.knowledgeMaxHops} key={tenant.knowledgeMaxHops} />
+            </Field>
+            <Button type="submit" disabled={submitting}>保存</Button>
+          </FieldGroup>
         </Form>
       </div>
 

@@ -500,6 +500,61 @@ describe('运营者切换租户混合检索', () => {
   });
 });
 
+describe('运营者设置租户知识多跳最大跳数', () => {
+  it('新租户默认 3；改成 0 写一条审计带改前与改后，同值再提交不写审计', async () => {
+    const acme = await newTenant('acme');
+    await createOperator('ops@platform.com');
+    const { browser: ops } = await loginAsOperator(app, 'ops@platform.com');
+
+    const before = await (await ops.get(`/ops/tenants/${acme}`)).text();
+    expect(before).toContain('data-knowledge-max-hops="3"');
+    expect(before).toContain('知识多跳检索最远走几步，0 表示关闭');
+    expect(before).toMatch(/name="maxHops"[^>]*value="3"|value="3"[^>]*name="maxHops"/);
+
+    const off = await ops.post(`/ops/tenants/${acme}`, { intent: 'set-knowledge-max-hops', maxHops: '0' });
+    expect(off.status).toBe(302);
+    const after = await (await ops.get(`/ops/tenants/${acme}`)).text();
+    expect(after).toContain('data-knowledge-max-hops="0"');
+    expect(after).toMatch(/name="maxHops"[^>]*value="0"|value="0"[^>]*name="maxHops"/);
+
+    // 同值提交：不报错、不写审计
+    expect((await ops.post(`/ops/tenants/${acme}`, { intent: 'set-knowledge-max-hops', maxHops: '0' })).status).toBe(302);
+
+    const admin = await loginAs(app, 'admin@acme.com');
+    const audit = await (await admin.get('/audit')).text();
+    expect(auditActions(audit)).toEqual(['修改知识多跳最大跳数', '开通租户']);
+    expect(audit).toContain('3 → 0');
+    expect(audit).toContain(`运营者 ${OPS}`);
+  });
+
+  it('越界与非整数被拒绝：400、值不变、不写审计', async () => {
+    const acme = await newTenant('acme');
+    await createOperator('ops@platform.com');
+    const { browser: ops } = await loginAsOperator(app, 'ops@platform.com');
+
+    for (const maxHops of ['6', '-1', '2.5', 'abc', '']) {
+      const bad = await ops.post(`/ops/tenants/${acme}`, { intent: 'set-knowledge-max-hops', maxHops });
+      expect(`${maxHops || '(空串)'}: ${bad.status}`).toBe(`${maxHops || '(空串)'}: 400`);
+      expect(await bad.text()).toContain('最大跳数必须是 0 到 5 之间的整数');
+    }
+
+    const [row] = await getDb().select({ knowledgeMaxHops: tenants.knowledgeMaxHops }).from(tenants).where(eq(tenants.id, acme));
+    expect(row.knowledgeMaxHops).toBe(3); // 默认值没有被改掉
+    const admin = await loginAs(app, 'admin@acme.com');
+    expect(auditActions(await (await admin.get('/audit')).text())).toEqual(['开通租户']);
+  });
+
+  it('租户管理员（成员会话）直接 POST 被重定向到运营登录页，跳数不变', async () => {
+    const acme = await newTenant('acme');
+    const admin = await loginAs(app, 'admin@acme.com');
+    const res = await admin.post(`/ops/tenants/${acme}`, { intent: 'set-knowledge-max-hops', maxHops: '0' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('Location')).toBe('/ops/login');
+    const [row] = await getDb().select({ knowledgeMaxHops: tenants.knowledgeMaxHops }).from(tenants).where(eq(tenants.id, acme));
+    expect(row.knowledgeMaxHops).toBe(3); // 默认 3，成员 POST 不改变跳数
+  });
+});
+
 describe('审计', () => {
   it('平台级事件不会出现在任何租户的审计日志中，只在运营后台可见', async () => {
     await createTenant('acme', '示例商贸', 'admin@acme.com');
