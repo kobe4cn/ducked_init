@@ -9,6 +9,7 @@ import { getDb } from '../db/client';
 import { snapshots, sources, sourceTables, sourceViews, sourceViewVersions, tasks, templateDefinitions, templateVersions } from '../db/schema';
 import { publishedDependents } from '../dsl-dependencies';
 import { loadKnowledge } from '../knowledge/catalog';
+import { listConcepts } from '../knowledge/concepts';
 import { publishedPlans } from '../mappings';
 import { lastMergeByMapping } from '../merges';
 import { publishedMergeGroups } from '../merge-groups';
@@ -91,6 +92,7 @@ export async function loadCatalogInput(db: Tx | ReturnType<typeof getDb>, tenant
     templates,
     notes: await currentNotes(db, tenantId),
     knowledge: await loadKnowledge(db, tenantId),
+    concepts: await listConcepts(db, tenantId),
   };
 }
 

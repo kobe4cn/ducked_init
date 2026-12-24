@@ -1,7 +1,7 @@
 // test/pipeline/knowledge-concepts.test.ts —— 业务概念的存储与增改停用（ADR-0063，#1605）的接缝：saveConcept 新建、带 conceptId 修改
 // （停用旧行、插入同 concept_id 的新行，旧版本留着）、retireConcept 停用，每次都记审计（detail 只有概念 ID、名称与关联，
-// 不记定义全文）；两个动作都在 CATALOG_ACTIONS 里，但概念还不进目录（#1606 才进），目录快照没有差异、不记目录版本
-// （与分析主题没有归属时同口径）；listConcepts 给出每个概念是否需复核（关联的指标或标签改过定义、或已经不在了）
+// 不记定义全文）；概念进目录（#1606）：新建、修改、停用各记一版目录版本，差异里分别是新增 / 改动 / 删除 concept:<conceptId>（改名不变）；
+// listConcepts 给出每个概念是否需复核（关联的指标或标签改过定义、或已经不在了）
 import { randomUUID } from 'node:crypto';
 import { and, desc, eq } from 'drizzle-orm';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
@@ -39,7 +39,7 @@ async function setup() {
 }
 
 describe('业务概念的增改停用', () => {
-  it('新建、修改、停用各记审计；修改停用旧行、插入同 concept_id 的新行；没有 definitions:draft 的成员 403；概念不进目录，不记目录版本', async () => {
+  it('新建、修改、停用各记审计；修改停用旧行、插入同 concept_id 的新行；没有 definitions:draft 的成员 403；各记一版目录版本（新增 / 改动 / 删除）', async () => {
     const { acme, analyst, viewer } = await setup();
     const input = { name: '高价值客户', definition: '近一年下单最多的客户', relatedIds: ['entity:order', 'metric:revenue_365d'] };
 
@@ -67,12 +67,14 @@ describe('业务概念的增改停用', () => {
       detail: { conceptId, name: '高价值客户', relatedIds: ['entity:order', 'metric:revenue_365d'] },
     });
     expect(Object.keys(created!.detail as object).sort()).toEqual(['conceptId', 'name', 'relatedIds']);
-    // 概念还不进目录（#1606）：目录快照没有差异，不记目录版本（同没有归属的分析主题）
-    expect((await latestVersion(acme))!.version).toBe(before);
+    // 概念进目录（#1606）：新建记一版目录版本，差异里是新增 concept:<conceptId>
+    const v1 = (await latestVersion(acme))!;
+    expect(v1.version).toBe(before + 1);
+    expect(v1.diff.added).toContainEqual({ id: `concept:${conceptId}`, kind: 'concept', name: '高价值客户' });
 
-    // 修改：停用旧行、插入同 concept_id 的新行（旧版本留在表里）
+    // 修改：停用旧行、插入同 concept_id 的新行（旧版本留在表里）；顺便改名，条目标识不变
     await saveConcept(analyst, {
-      conceptId, name: '高价值客户', definition: '近两年下单最多的客户', relatedIds: ['entity:order', 'metric:revenue_365d'],
+      conceptId, name: '超级 VIP', definition: '近两年下单最多的客户', relatedIds: ['entity:order', 'metric:revenue_365d'],
     });
     const afterSave = await rowsOf(acme);
     expect(afterSave).toHaveLength(2);
@@ -82,7 +84,10 @@ describe('业务概念的增改停用', () => {
     expect(current).toMatchObject({ conceptId, definition: '近两年下单最多的客户', retiredAt: null });
     expect((await listConcepts(getDb(), acme)).map(c => c.definition)).toEqual(['近两年下单最多的客户']);
     expect((await auditOf(acme, 'concept.saved'))).toHaveLength(2);
-    expect((await latestVersion(acme))!.version).toBe(before);
+    // 修改记一版，差异里是改动同一个 concept:<conceptId>（改名与改定义不换标识）
+    const v2 = (await latestVersion(acme))!;
+    expect(v2.version).toBe(before + 2);
+    expect(v2.diff.changed).toContainEqual({ id: `concept:${conceptId}`, kind: 'concept', name: '超级 VIP', keys: expect.arrayContaining(['definition', 'name']) });
 
     // 停用：唯一未停用的行带 retired_at 与 retired_by_email，审计 detail 不记定义全文
     await retireConcept(analyst, conceptId);
@@ -91,10 +96,13 @@ describe('业务概念的增改停用', () => {
     const [retiredAudit] = await auditOf(acme, 'concept.retired');
     expect(retiredAudit).toMatchObject({
       targetType: 'knowledge', targetId: current!.id,
-      detail: { conceptId, name: '高价值客户', relatedIds: ['entity:order', 'metric:revenue_365d'] },
+      detail: { conceptId, name: '超级 VIP', relatedIds: ['entity:order', 'metric:revenue_365d'] },
     });
     expect(Object.keys(retiredAudit!.detail as object).sort()).toEqual(['conceptId', 'name', 'relatedIds']);
-    expect((await latestVersion(acme))!.version).toBe(before);
+    // 停用记一版，差异里是删除（概念不再进目录）
+    const v3 = (await latestVersion(acme))!;
+    expect(v3.version).toBe(before + 3);
+    expect(v3.diff.removed).toContainEqual({ id: `concept:${conceptId}`, kind: 'concept', name: '超级 VIP' });
   });
 
   it('名称必填且最多 30 字、未停用的不能重名（不分大小写）；定义最多 500 字、没有关联指标或标签时必填；关联最多 10 个且必须存在；不合法都 400 且不留行、审计', async () => {
@@ -163,6 +171,10 @@ describe('业务概念的增改停用', () => {
     await saveDslDraft(analyst, 'metric', 'revenue_365d', GMV);
     await publishDefinition(reviewer, 'metric', 'revenue_365d', 2);
     expect(await needsReview(conceptId)).toBe(true);
+    // 指标发布 v2 那一版：概念条目以「改动」出现（needsReview 翻转，预期行为），不另记一版
+    const published = (await latestVersion(acme))!;
+    expect(published.reason).toBe('definition.published');
+    expect(published.diff.changed).toContainEqual({ id: `concept:${conceptId}`, kind: 'concept', name: '高价值客户', keys: ['needsReview'] });
 
     // 重新保存概念（取新的依据摘要）→ 不再需复核
     await saveConcept(analyst, { conceptId, name: '高价值客户', relatedIds: ['metric:revenue_365d'] });

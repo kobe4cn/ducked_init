@@ -8,6 +8,7 @@ import { deniedReason } from '../../app/.server/access';
 import { sha256 } from '../../app/.server/auth';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { auditLogs, dslVersions, memberTokens } from '../../app/.server/db/schema';
+import { saveConcept } from '../../app/.server/knowledge/concepts';
 import { requireMemberToken } from '../../app/.server/member-tokens';
 import { changeMemberRole, removeMember } from '../../app/.server/members';
 import { suspendTenant } from '../../app/.server/tenants';
@@ -321,6 +322,27 @@ describe('/mcp 工具', () => {
     const [audit] = await getDb().select().from(auditLogs)
       .where(and(eq(auditLogs.tenantId, acme), eq(auditLogs.action, 'definition.drafted')));
     expect(audit).toMatchObject({ actorEmail: 'analyst@acme.com', detail: { kind: 'metric', key: 'member_count', version: 1, via: 'mcp' } });
+  });
+
+  it('业务概念进目录：catalog_overview 有业务概念分组一行，catalog_search 按定义里的词搜到，catalog_expand 列出定义与关联条目', async () => {
+    const { acme } = await publishedIdentitySources();
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    const { conceptId } = await saveConcept(analyst, { name: '高价值客户', definition: '近一年下单最多的客户', relatedIds: ['entity:order'] });
+    const { token } = await issue(await loginAs(app, 'analyst@acme.com'), 'Agent');
+
+    const overview = await callTool(token, 'catalog_overview', {});
+    expect(overview.isError).toBe(false);
+    expect(overview.content[0].text).toContain('group:concepts 业务概念 1 个');
+
+    const found = await callTool(token, 'catalog_search', { query: '下单最多' });
+    expect(found.isError).toBe(false);
+    expect(found.content[0].text).toContain(`concept:${conceptId}`);
+
+    const expanded = await callTool(token, 'catalog_expand', { id: `concept:${conceptId}` });
+    expect(expanded.isError).toBe(false);
+    expect(expanded.content[0].text).toContain('高价值客户');
+    expect(expanded.content[0].text).toContain('- 定义：近一年下单最多的客户');
+    expect(expanded.content[0].text).toContain('`entity:order`');
   });
 
   it('无权限或输入不对的工具调用是 isError 结果（403 的说明原样给出），不是 500', async () => {

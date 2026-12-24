@@ -364,7 +364,7 @@ const withShownValues = (plan: unknown, ctx: ToolCtx | undefined, catalog: Catal
 export const TOOLS: AssistantTool[] = [
   {
     name: 'catalog_overview',
-    description: '语义目录总览（第一层分组）：分析主题、实体各一组一行（带指标 / 标签 / 字段数量），数据源、关系、模板各一行汇总。'
+    description: '语义目录总览（第一层分组）：分析主题、实体各一组一行（带指标 / 标签 / 字段数量），数据源、关系、模板、业务概念各一行汇总。'
       + '先看分组，再用 catalog_expand 按分组展开（group:… 标识）或用 catalog_search 搜索',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     outputSchema: TEXT,
@@ -374,8 +374,8 @@ export const TOOLS: AssistantTool[] = [
   },
   {
     name: 'catalog_expand',
-    description: '按标识展开一个目录条目（如 entity:customer、field:customer.city、metric:paid_revenue_30d），或展开一个分组：'
-      + 'group:subject:<主题名>、group:entity:<实体名>、group:sources、group:relationships、group:templates、group:other、合并组 group:entities@<k>'
+    description: '按标识展开一个目录条目（如 entity:customer、field:customer.city、metric:paid_revenue_30d、concept:<概念 ID>），或展开一个分组：'
+      + 'group:subject:<主题名>、group:entity:<实体名>、group:sources、group:relationships、group:templates、group:concepts、group:other、合并组 group:entities@<k>'
       + '（组内放不下时分页，在标识后加 @<页>，如 group:entity:order@2）。先看系统提示里的候选条目（candidates），不够再按分组展开或用 catalog_search 搜索',
     inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } }, additionalProperties: false },
     outputSchema: TEXT,
