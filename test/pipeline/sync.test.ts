@@ -262,6 +262,35 @@ describe('水位线增量同步到原始层', () => {
     });
   });
 
+  it('标记 upsert_only、有主键没有水位线的表每次全量比对时只新增与更新、不发现删除；改回 false 后照旧发现删除', async () => {
+    const { acme, engineer, id } = await pgSourceWithWatermarks(`
+      CREATE TABLE shop.legacy_orders (order_no text PRIMARY KEY, customer_id int NOT NULL, amount int NOT NULL);
+      INSERT INTO shop.legacy_orders SELECT 'L' || i, i % 5, i * 10 FROM generate_series(1, 6) i;
+      GRANT SELECT ON shop.legacy_orders TO ${READER.user};`);
+    expect((await getSource(engineer, id)).tables.find(t => t.name === 'legacy_orders')).toMatchObject({ syncMode: 'full_compare' });
+    await sync(engineer, id);
+    await getDb().update(sourceTables).set({ upsertOnly: true })
+      .where(and(eq(sourceTables.sourceId, id), eq(sourceTables.tableName, 'legacy_orders')));
+    await grantOnSource(`
+      INSERT INTO shop.legacy_orders VALUES ('L7', 1, 70);
+      UPDATE shop.legacy_orders SET amount = 99 WHERE order_no = 'L2';
+      DELETE FROM shop.legacy_orders WHERE order_no = 'L3';`);
+    await sync(engineer, id);
+    // 全量比对（不是增量）也不找源端已不见的主键：1 新增 1 更新 0 删除，L3 只留着第一批的新增
+    const all = await bronze(acme, id, 'legacy_orders', 'order_no');
+    expect(ops(all.filter(r => r._batch === 2), 'order_no', 'amount')).toEqual([['L2', 99, 'update'], ['L7', 70, 'insert']]);
+    expect(all.filter(r => r.order_no === 'L3').map(r => [r._batch, r._op])).toEqual([[1, 'insert']]);
+    expect((await historyOf(engineer, id, 'legacy_orders'))[0]).toMatchObject({ batch: 2, mode: 'compare', inserted: 1, updated: 1, deleted: 0 });
+
+    // 改回 false 后照旧发现删除
+    await getDb().update(sourceTables).set({ upsertOnly: false })
+      .where(and(eq(sourceTables.sourceId, id), eq(sourceTables.tableName, 'legacy_orders')));
+    await sync(engineer, id);
+    expect(ops((await bronze(acme, id, 'legacy_orders', 'order_no')).filter(r => r._batch === 3), 'order_no', 'amount'))
+      .toEqual([['L3', null, 'delete']]);
+    expect((await historyOf(engineer, id, 'legacy_orders'))[0]).toMatchObject({ batch: 3, mode: 'compare', deleted: 1 });
+  });
+
   it('源表新增字段后照常同步，原始层随之加列', async () => {
     const { acme, engineer, id } = await pgSourceWithWatermarks();
     await syncSource(engineer, id);
