@@ -208,8 +208,8 @@ export async function modelDraftForDefinition(actor: CurrentMember, kind: string
     const failed = (detail: Record<string, unknown>) => recordAudit(getDb(), {
       tenantId, actor, action: 'definition.model_draft_failed', targetType: 'definition', detail: { kind, ...detail },
     });
-    const { catalog, entries, ambiguity } = await draftSearch(actor, request, SEARCH_LIMIT);
-    const messages = definitionDraftMessages(kind, request, catalog, entries);
+    const { catalog, entries, ambiguity, notes } = await draftSearch(actor, request, SEARCH_LIMIT);
+    const messages = definitionDraftMessages(kind, request, catalog, entries, notes);
     if (!Array.isArray(messages)) throw new DslError(messages.unavailable);
     // 指标沿用一句话解析的输出形状（#1162）：宽松 Schema 放行平铺输出（llm_calls.schema_valid 记的是宽松校验的结果，与 #959 一致），
     // 收拢（normalizeParseOutput）后先判整条做不到（#1323：spec 为空对象且 unsupported 非空，否则严格校验会报缺 base / measure 的
