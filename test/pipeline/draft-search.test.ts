@@ -37,6 +37,13 @@ const GEN = 'test-gen-1';
 /** 假向量按文本内容决定：查询与含 MARK 的文本同向 [1,0]，其余正交 [0,1]（维度一致，余弦可比） */
 const vec = (t: string): number[] => t === QUERY || t.includes(MARK) ? [1, 0] : [0, 1];
 
+/** 起草并取成功分支（#1636 起返回值是联合类型）：这两个用例没有歧义词，歧义 / 过期分支由 dsl-model-draft.test.ts 覆盖 */
+async function drafted(actor: Parameters<typeof modelDraftForDefinition>[0], kind: string, request: string) {
+  const r = await modelDraftForDefinition(actor, kind, request);
+  if (!('yaml' in r)) throw new Error('意外被判歧义，用例假设没有歧义');
+  return r;
+}
+
 /** 模型对任何起草需求的回答：一个能过指标校验的最简定义 */
 const MODEL_DRAFT = { base: 'order', measure: { agg: 'count' } };
 
@@ -107,7 +114,7 @@ describe('起草检索', () => {
 
     // 开着：先为查询发一次 embedding 请求，发给模型的检索段里有那个只靠向量命中的指标
     await getDb().update(tenants).set({ hybridSearch: true }).where(eq(tenants.id, acme));
-    const on = await modelDraftForDefinition(analyst, 'metric', QUERY);
+    const on = await drafted(analyst, 'metric', QUERY);
     expect(on.yaml).toContain('# 模型根据需求生成，请核对');
     expect(received.some(r => 'input' in r.body && (r.body.input as string[]).includes(QUERY))).toBe(true);
     expect(searchSection(received)).toContain('## metric:churn_forecast');
@@ -115,7 +122,7 @@ describe('起草检索', () => {
     // 关掉：关键词各路命不中它（只命中能力条目，不占名额），检索段为空，也不再发 embedding 请求；草稿照常生成
     const callsBefore = received.length;
     await getDb().update(tenants).set({ hybridSearch: false }).where(eq(tenants.id, acme));
-    const off = await modelDraftForDefinition(analyst, 'metric', QUERY);
+    const off = await drafted(analyst, 'metric', QUERY);
     expect(off.yaml).toContain('# 模型根据需求生成，请核对');
     expect(searchSection(received)).toContain('没有找到相关条目');
     expect(received.slice(callsBefore).every(r => !('input' in r.body))).toBe(true); // 只有一次 chat，没有 embedding
