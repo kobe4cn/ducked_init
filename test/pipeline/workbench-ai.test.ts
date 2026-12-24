@@ -10,12 +10,18 @@ import { randomUUID } from 'node:crypto';
 import { assistantConversations, auditLogs, llmCalls, modelProviders, tasks } from '../../app/.server/db/schema';
 import { setLlmFetch, LlmError } from '../../app/.server/llm';
 import { uncitedNumbers } from '../../app/.server/interpretation-numbers';
-import { draftWorkbenchSql, interpretRequest, interpretResult, isDetail, previewInterpretation, WorkbenchAiError } from '../../app/.server/workbench-ai';
+import { draftMessages, draftWorkbenchSql, interpretRequest, interpretResult, isDetail, previewInterpretation, WorkbenchAiError } from '../../app/.server/workbench-ai';
+import { estimateTokens } from '../../app/.server/catalog';
+import { saveBusinessNote } from '../../app/.server/business-notes';
+import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
+import { addAlias } from '../../app/.server/knowledge/aliases';
+import { saveClaim } from '../../app/.server/knowledge/claims';
+import { MAX_KNOWLEDGE_TOKENS } from '../../app/.server/workbench-knowledge';
 import { resetDb } from '../http/harness';
 import { listCatalog } from '../../app/.server/workbench';
 import { memberOf, onLake } from './fixtures';
 import { publishedIdentitySources } from './identity-fixtures';
-import { fakeLlm, json, platformDefault } from './llm-fixtures';
+import { fakeLlm, json, platformDefault, type LlmRequest } from './llm-fixtures';
 import { sensitiveOutputs } from '../../app/.server/pipeline/sql-refs';
 import { SENSITIVE_NAME } from '../../app/lib/sensitive';
 
@@ -727,5 +733,111 @@ describe('sensitiveOutputs（解析树里由敏感源列算出的输出列）', 
     // 回归：COLUMNS 的星号不在展开引用里（relation_name 为空），不带反向引用的 COLUMNS 展开后就是原列名，照旧由列名规则覆盖
     await just("SELECT columns('birth.*') FROM silver.customer", []);
     await just("WITH c AS (SELECT DATE '1990-05-17' AS birthday) SELECT columns(*)::varchar FROM (SELECT birthday AS x FROM c)", ['x']);
+  });
+});
+
+// 业务知识段（#1602，ADR-0063）：draftWorkbenchSql 在表目录之后接一节按需求检索的业务知识（workbench-knowledge）。
+// 库在 describe 之间共用：这里建的知识（说明、别名、口径、两个已发布指标）只在本 describe 的断言里认，前面的用例跑在它之前
+describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
+  const NOTE = '已支付订单 = status 为 paid、shipped、completed';
+  /** 第一次模型请求的 system 消息 */
+  const systemOf = (received: LlmRequest[]) => received[0]!.body.messages.find(m => m.role === 'system')!.content;
+  /** system 里从知识段引导语起截到结尾（知识段接在表目录之后，是 system 的最后一节） */
+  const knowledgeOf = (system: string) => {
+    const lines = system.split('\n');
+    const at = lines.findIndex(l => l.startsWith('下面是按需求检索到的业务知识'));
+    expect(at).toBeGreaterThanOrEqual(0);
+    return lines.slice(at).join('\n');
+  };
+
+  let goldRef: string;
+  beforeAll(async () => {
+    const me = await analyst();
+    const author = await memberOf(acme, 'de@acme.com');
+    const reviewer = await memberOf(acme, 'de2@acme.com');
+    // 两个已发布的指标（别名与口径要求目标已发布），一个有 gold 快照、一个没有
+    await createDefinition(me, 'metric', 'paid_count', 'base: order\nmeasure: { agg: count, field: order_id }\ndescription: 已支付订单数\n');
+    await publishDefinition(reviewer, 'metric', 'paid_count', 1);
+    await createDefinition(me, 'metric', 'paid_rate', 'base: order\nmeasure: { agg: count, field: order_id }\ndescription: 已支付订单占比\n');
+    await publishDefinition(reviewer, 'metric', 'paid_rate', 1);
+    await saveBusinessNote(author, { targetId: 'entity:order', note: NOTE });
+    await addAlias(me, { targetId: 'metric:paid_count', alias: '已支付订单数' });
+    await addAlias(me, { targetId: 'metric:paid_rate', alias: '已支付订单占比' });
+    await saveClaim(me, { targetId: 'metric:paid_rate', type: 'unit', value: 'percent' });
+    // paid_count 的 gold 快照：插一个成功的 gold.dsl 任务，再在湖上建它的快照表
+    const [task] = await getDb().insert(tasks).values({ tenantId: acme, kind: 'gold.dsl', status: 'succeeded', params: { kind: 'metric', key: 'paid_count' }, finishedAt: new Date('2026-03-01T00:00:00Z') }).returning();
+    await onLake(acme, `CREATE TABLE gold."metric__${task!.id}" AS SELECT 1 AS x`);
+    goldRef = `lake.gold."metric__${task!.id}"`;
+  });
+
+  it('需求命中的实体与指标进知识段：说明、别名、口径与对应表（silver / gold 快照）都在；没有快照的指标只给口径、不写表名；知识段接在表目录之后', async () => {
+    const sql = 'SELECT count(*) AS n_paid FROM silver."order"';
+    const { received } = modelWrites(sql);
+
+    expect(await draftWorkbenchSql(await analyst(), '已支付订单数')).toEqual({ sql, catalogTruncated: false });
+
+    const system = systemOf(received);
+    expect(system.indexOf('能读的表（引用')).toBeLessThan(system.indexOf('下面是按需求检索到的业务知识'));
+    const knowledge = knowledgeOf(system);
+    // 实体的说明与它标准层的表；字段的表取所属实体的 silver 表
+    expect(knowledge).toContain(`- 实体 order | 表 lake.silver."order" | 说明: ${NOTE}`);
+    // 指标：别名、系统口径（count → 个数）、gold 快照表；所属实体的说明跟着第一个带它的指标行走，整节只出现一次
+    const countLine = knowledge.split('\n').find(l => l.includes('指标 paid_count'))!;
+    expect(countLine).toContain(`表 ${goldRef}`);
+    expect(countLine).toContain('口径: 单位：个数');
+    expect(countLine).toContain('别名: 已支付订单数');
+    expect(knowledge).toContain(`实体 order 的说明: ${NOTE}`);
+    expect(knowledge.split(`实体 order 的说明: ${NOTE}`)).toHaveLength(2);
+    // 已发布但没有 gold 快照的指标：行里有成员声明的口径，没有表名段（不编 gold 表）
+    const rateLine = knowledge.split('\n').find(l => l.includes('指标 paid_rate'))!;
+    expect(rateLine).toContain('单位：百分比');
+    expect(rateLine).not.toContain('lake.gold');
+  });
+
+  it('知识段单独限 2000 token：四条长说明放不下时从相关度最低的尾部去掉；表目录的 silver 引用不受挤占', async () => {
+    const author = await memberOf(acme, 'de@acme.com');
+    // 700 字一条：第一条（最多再带一份实体说明）放得下、四条放不下，才会真的从尾部去掉而不是整段清空
+    const long = (marker: string) => `已支付订单的长说明${'长'.repeat(700)}${marker}`;
+    await saveBusinessNote(author, { targetId: 'entity:order', note: long('甲') });
+    await saveBusinessNote(author, { entity: 'order', field: 'status', note: long('乙') });
+    await saveBusinessNote(author, { targetId: 'metric:paid_count', note: long('丙') });
+    await saveBusinessNote(author, { targetId: 'metric:paid_rate', note: long('丁') });
+
+    const { received } = modelWrites('SELECT 2 AS two_k');
+    const me = await analyst();
+    expect(await draftWorkbenchSql(me, '已支付订单数')).toMatchObject({ catalogTruncated: false });
+
+    const system = systemOf(received);
+    const knowledge = knowledgeOf(system);
+    expect(estimateTokens(knowledge)).toBeLessThanOrEqual(MAX_KNOWLEDGE_TOKENS);
+    // 超预算的条目从尾部去掉：四个标记不会全在，但至少放得下相关度最高的一个
+    expect(['甲', '乙', '丙', '丁'].every(m => knowledge.includes(m))).toBe(false);
+    expect(['甲', '乙', '丙', '丁'].some(m => knowledge.includes(m))).toBe(true);
+    // 知识段不挤占表目录自己的预算：silver 引用全在
+    for (const ref of (await listCatalog(me)).silver.map(e => e.ref)) expect(system).toContain(ref);
+  });
+
+  it('审计仍恰好 { sql, valid: true }：不记需求原文，也不记知识段里的说明文字', async () => {
+    const sql = 'SELECT count(*) AS n_audit_k FROM silver."order"';
+    const { received } = modelWrites(sql);
+
+    expect(await draftWorkbenchSql(await analyst(), '已支付订单数')).toEqual({ sql, catalogTruncated: false });
+    expect(received[0].body.messages.find(m => m.role === 'user')!.content).toBe('已支付订单数');
+
+    expect(await drafted(sql)).toEqual([{ sql, valid: true }]);
+    const json = JSON.stringify(await audits('workbench.ai_drafted'));
+    expect(json).not.toContain('已支付订单');
+    expect(json).not.toContain('status 为 paid');
+    expect(json).not.toContain('长长长');
+  });
+
+  it('draftMessages 不传知识段与传空串逐字相同，传了只是接在表目录之后（score.ts 的提示词哈希不变）', () => {
+    const plain = draftMessages('每个城市的客户数', 'lake.silver."customer"(city VARCHAR)');
+    expect(draftMessages('每个城市的客户数', 'lake.silver."customer"(city VARCHAR)', '')).toEqual(plain);
+    expect(plain[0]!.content.endsWith('lake.silver."customer"(city VARCHAR)')).toBe(true);
+    expect(plain[0]!.content).not.toContain('业务知识');
+    const withKnowledge = draftMessages('每个城市的客户数', 'lake.silver."customer"(city VARCHAR)', '- 实体 customer | 说明: 客户主表');
+    expect(withKnowledge[0]!.content).toBe(`${plain[0]!.content}\n- 实体 customer | 说明: 客户主表`);
+    expect(withKnowledge[1]).toEqual(plain[1]);
   });
 });
