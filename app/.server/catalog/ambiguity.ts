@@ -3,18 +3,19 @@
 // 先做点名排除（「成员明确说的永远不被覆盖」）：查询里点到的粒度、时间字段、过滤取值只留取值被点名的候选，窗口只留原话里数字天数被点到的（#1580）；再判定：
 // 剩 1 个或各维度都相同（只是重名）不歧义，剩 1 个时记进 narrowed（词与留下的条目，合并检索判定时以原话为准），否则只有得分拉开且口径声明完全一致、不含未知时不追问；投影回退（得分全为 0）一律按差异追问。
 // 本来要追问的组先看「词的默认指向」（ADR-0056）：候选里恰好一个是这个词的有效默认（knowledge.termDefaults，不分大小写）就不追问、记进 defaults，点名 > 默认 > 追问。
+// 业务概念也参与（ADR-0063）：词既对上概念、又对上不在其关联条目里的同名指标 / 标签时另起概念组按「含义」追问，关联里的不算歧义；纯标签之间、指标之间、字段之间的判定不动。
 // 查询里的词按最长匹配认：被更长的词覆盖的出现不算（「订单明细」里的「订单」、「触达渠道」里的「渠道」）。纯函数，只用传进来的目录，不读库
 import { CLAIM_TYPE_ORDER, claimTypeLabel, claimValueLabel, type ClaimType } from '../../lib/semantic-claims';
-import type { Catalog, CatalogEntry, FieldEntry, MetricEntry } from './index';
+import type { Catalog, CatalogEntry, ConceptEntry, FieldEntry, MetricEntry, TagEntry } from './index';
 import type { Ranked } from './rank';
 
 /** 第 1 名减第 2 名不小于它算得分拉开（RRF 分：别名一路相邻名次差约 0.001，多命中一路约 0.03） */
 export const SCORE_GAP = 0.01;
 
-export type Dimension = 'measure' | 'grain' | 'window' | 'timeField' | 'filter' | 'claims';
+export type Dimension = 'measure' | 'grain' | 'window' | 'timeField' | 'filter' | 'claims' | 'meaning';
 export interface AmbiguityGroup {
   term: string;
-  /** 点名排除后剩下的候选标识，按 rank() 名次 */
+  /** 组里的候选标识，按 rank() 名次（原有组是点名排除后剩下的；概念组概念在前） */
   candidates: string[];
   /** 实际不同的维度，values 是每个候选的取值文字 */
   diffs: { dimension: Dimension; label: string; values: Record<string, string> }[];
@@ -34,7 +35,7 @@ export interface Ambiguity {
 }
 
 const DIMENSION_LABEL: Record<Dimension, string> = {
-  measure: '度量', grain: '粒度', window: '窗口', timeField: '时间字段', filter: '过滤', claims: '口径声明',
+  measure: '度量', grain: '粒度', window: '窗口', timeField: '时间字段', filter: '过滤', claims: '口径声明', meaning: '含义',
 };
 
 /** 追问模板：{term} 是分组的词，{values} 是各候选的取值用「还是」连起来 */
@@ -45,6 +46,7 @@ const DIMENSION_QUESTION: Record<Dimension, string> = {
   timeField: '{term}按{values}算？',
   filter: '{term}的过滤条件是{values}？',
   claims: '{term}的口径声明是{values}？',
+  meaning: '{term}指的是{values}？',
 };
 
 /** 原话点名单候选指标的追问模板（#1579，ADR-0047 修订）：{term} 是原话里的指标词，{names} 是候选名（去 metric: 前缀）用「、」连接。
@@ -127,6 +129,18 @@ function factsOf(e: MetricEntry | FieldEntry, c: Catalog): Facts {
 }
 
 const termsOf = (e: CatalogEntry) => [e.name, ...('knowledge' in e ? e.knowledge?.aliases ?? [] : [])];
+
+/** 概念组取值文字的种类中文名（局部表，不改 app/routes/catalog.changes.tsx 的 KIND_LABELS） */
+const KIND_TEXT: Record<'concept' | 'metric' | 'tag', string> = { concept: '业务概念', metric: '指标', tag: '标签' };
+
+/** 概念组「含义」维度每个候选的取值文字：概念是定义（需复核或没写定义的写名称加注），指标 / 标签是名称（有说明接说明） */
+const meaningText = (e: ConceptEntry | MetricEntry | TagEntry): string => {
+  if (e.kind === 'concept') {
+    if (e.needsReview) return `${KIND_TEXT.concept}：${e.name}（定义待复核）`;
+    return e.definition ? `${KIND_TEXT.concept}：${e.definition}` : `${KIND_TEXT.concept}：${e.name}（未写定义）`;
+  }
+  return e.description ? `${KIND_TEXT[e.kind]}：${e.name}，${e.description}` : `${KIND_TEXT[e.kind]}：${e.name}`;
+};
 
 export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Ambiguity {
   const q = query.toLowerCase();
@@ -213,6 +227,37 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
     out.push({
       term, candidates: left.map(r => r.entry.id), diffs,
       questions: diffs.map(d => DIMENSION_QUESTION[d.dimension].replace('{term}', term).replace('{values}', [...new Set(Object.values(d.values))].join('还是'))),
+    });
+  }
+
+  // 概念组（ADR-0063）：同一个词既是一个业务概念的名称、又是不在该概念关联条目里的同名指标 / 标签（名称或别名）时，按含义追问；
+  // 这些指标 / 标签都在该概念的 related 里时不算歧义。概念的 related 已按可见目录裁过（projection.ts），判定只用传入的 c / ranked。
+  // 词已进原有组时这里照样加：两组 term 相同、候选不同，调用方按组展示。概念没有别名、也没有可与指标比较的口径声明，
+  // settled（得分拉开且口径一致）不适用，投影回退（得分全为 0）同样追问。进 out / defaults 的 term 由 handled 收进，不再进 named
+  const conceptRows = ranked.filter((r): r is Ranked & { entry: ConceptEntry } =>
+    r.entry.kind === 'concept' && r.reasons.some(x => x.lane !== 'expand'));
+  const mtRows = ranked.filter((r): r is Ranked & { entry: MetricEntry | TagEntry } =>
+    (r.entry.kind === 'metric' || r.entry.kind === 'tag') && r.reasons.some(x => x.lane !== 'expand'));
+  const presentConcepts = named(conceptRows.map(r => r.entry.name), q);
+  for (const r of conceptRows) {
+    const concept = r.entry;
+    const term = concept.name;
+    if (!presentConcepts.has(term)) continue;
+    const relatedIds = new Set(concept.related.map(x => x.id));
+    const others = mtRows.filter(x => !relatedIds.has(x.entry.id) && termsOf(x.entry).some(t => t.toLowerCase() === term.toLowerCase()));
+    if (!others.length) continue;
+    // 词的默认指向照 ADR-0056，只看这些指标 / 标签：恰好一个带这个词的有效默认就不追问、按默认条目处理
+    const withDefault = others.filter(x => x.entry.knowledge?.termDefaults?.some(t => t.toLowerCase() === term.toLowerCase()));
+    if (withDefault.length === 1) {
+      defaults.push({ term, entryId: withDefault[0]!.entry.id });
+      continue;
+    }
+    ambiguous = true;
+    const values = { [concept.id]: meaningText(concept), ...Object.fromEntries(others.map(x => [x.entry.id, meaningText(x.entry)])) };
+    out.push({
+      term, candidates: [concept.id, ...others.map(x => x.entry.id)],
+      diffs: [{ dimension: 'meaning', label: DIMENSION_LABEL.meaning, values }],
+      questions: [DIMENSION_QUESTION.meaning.replace('{term}', term).replace('{values}', [...new Set(Object.values(values))].join('还是'))],
     });
   }
   const handled = new Set([...out, ...defaults, ...narrowed].map(g => g.term.toLowerCase()));
