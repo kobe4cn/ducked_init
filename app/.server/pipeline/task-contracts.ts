@@ -340,6 +340,8 @@ const syncTable = z.object({
   key: z.union([z.string(error(SYNC_TABLES)), strings(SYNC_TABLES)], error(SYNC_TABLES))
     .transform(k => (typeof k === 'string' ? [k] : k))
     .optional(),
+  // 再次上传（ADR-0037）：按业务主键增量，同步只新增与更新、不发现删除；只有有主键的表会带上
+  upsertOnly: z.boolean().optional(),
 }, error(SYNC_TABLES))
   .refine(t => (t.column === undefined) === (t.kind === undefined), error(SYNC_TABLES))
   .loose();

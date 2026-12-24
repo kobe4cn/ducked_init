@@ -339,6 +339,8 @@ export const sourceTables = platform.table('source_tables', {
   /** 成员声明的软删除字段：取值为真（布尔）、非零（整数）或非空（时间）的行按删除处理。只用于有主键的表 */
   softDeleteColumn: text('soft_delete_column'),
   softDeleteConfirmedByEmail: text('soft_delete_confirmed_by_email'),
+  /** 再次上传（ADR-0037）：按业务主键增量，同步只新增与更新、不发现删除。只对有主键（源端主键或已确认的业务主键）的表生效 */
+  upsertOnly: boolean('upsert_only').notNull().default(false),
 }, t => [primaryKey({ columns: [t.sourceId, t.tableName] })]);
 
 // 源端的表注释与列注释（#522）：登记与重新列出表时用同一个只读连接采回。原文没变版本不变、变了 +1；

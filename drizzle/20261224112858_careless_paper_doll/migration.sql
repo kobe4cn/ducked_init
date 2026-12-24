@@ -1,0 +1,1 @@
+ALTER TABLE "platform"."source_tables" ADD COLUMN "upsert_only" boolean DEFAULT false NOT NULL;

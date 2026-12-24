@@ -400,6 +400,7 @@ async function ensureKeyState(t: TableSync, columns: Column[]) {
 /**
  * 在写入数据湖的事务之前：有主键的表按主键与当前主键状态比对，结果暂存在 stage 里。CHANGED 是要写入的行及其操作类型：
  * 新增、更新，以及软删除字段标记为删除、主键状态里还有的行；全表读取时 GONE 是主键状态里有、源端已经没有的主键。
+ * 标了 upsert_only 的表（再次上传，ADR-0037）不找 GONE：之后的同步只新增与更新，不发现删除（水位线增量本来就不找）。
  * 全表读取时主键状态先取到本机，两边按主键的哈希分桶比对；增量读取的行不多，直接与数据湖里的主键状态比对。
  * 主键状态为空（首次同步）时读到的行都是新增，不必比对。
  * 返回要写入的行所在的关系，以及主键状态里要换掉的主键数（主键状态为空时为 0）
@@ -431,7 +432,7 @@ async function stageKeyedDiff(t: TableSync, incremental: boolean) {
         INSERT INTO ${CHANGED} BY NAME SELECT i.*, 'delete' AS _op
         FROM ${read} i SEMI JOIN ${held} s ON ${joinOn(keys, 's', 'i')} WHERE NOT (${isLive(t, 'i')})`);
     }
-    if (!incremental) {
+    if (!incremental && !t.param.upsertOnly) {
       await con.run(`INSERT INTO ${GONE} SELECT ${keyList(keys, 's')} FROM ${held} s ANTI JOIN ${read} i ON ${joinOn(keys, 's', 'i')}`);
     }
   }
@@ -701,6 +702,7 @@ async function readRowsByKey(t: TableSync, missing: string, count: number) {
 /**
  * 比对主键全集（有主键的水位线表，每 reconcileHours 小时一次），产出一个批次：当前主键状态里有、源端已没有的主键记为删除
  * （只带主键列），源端有、当前主键状态里没有的主键（水位线漏掉的行）读取整行后记为新增。软删除字段标记为删除的行不算源端有。
+ * 标了 upsert_only 的表不记删除（再次上传，ADR-0037）：主键状态与原始层里的行都留着，水位线漏掉的新增照常补。
  * 水位线不变
  */
 async function reconcileTable(t: TableSync, previous: Extract<SyncRecord, { batch: number }>): Promise<SyncRecord> {
@@ -722,7 +724,8 @@ async function reconcileTable(t: TableSync, previous: Extract<SyncRecord, { batc
     const names = columns.map(c => c.column_name);
 
     return await inTransaction(con, async () => {
-      await con.run(`
+      // 不记删除时下面的 DELETE FROM state 也自然跳过：它只删这一批次记成删除的主键
+      if (!t.param.upsertOnly) await con.run(`
         INSERT INTO ${target} BY NAME
         SELECT ${keyList(keys, 's')}, ${batchColumns(t, `'delete'`, batch, syncedAt, 's')}
         FROM ${state} s ANTI JOIN source_keys k ON ${joinOn(keys, 's', 'k')}`);

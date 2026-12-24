@@ -1,9 +1,9 @@
 // 同步的流水线接缝：确认水位线（没有水位线的表全量比对）→ 手动触发或按周期入队同步任务 → 调度器派发 → 变更批次追加到原始层 → 查看每张表的同步历史
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { MongoClient } from 'mongodb';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
-import { tenants } from '../../app/.server/db/schema';
+import { sourceTables, tenants } from '../../app/.server/db/schema';
 import { lakeRow, lakeSpecOf } from '../../app/.server/lake';
 import { openTenantLake } from '../../app/.server/pipeline/lake-engine';
 import { bronzeSchema } from '../../app/.server/pipeline/sync-engine';
@@ -216,6 +216,49 @@ describe('水位线增量同步到原始层', () => {
       await drain();
       const [failed] = (await getSyncStatus(engineer, id)).history.subscriptions;
       expect(failed).toMatchObject({ error: expect.stringContaining('不唯一') });
+    });
+  });
+
+  it('标记 upsert_only 的表同步时只新增与更新、不发现删除；改回 false 或没有主键时照旧发现删除', async () => {
+    await withEnv({ SOURCE_RECONCILE_HOURS: '0' }, async () => {
+      const { acme, engineer, id } = await pgSourceWithWatermarks(`
+        CREATE TABLE shop.subscriptions (email text NOT NULL, plan text NOT NULL, updated_at timestamp NOT NULL);
+        INSERT INTO shop.subscriptions SELECT 'user' || i || '@example.com', 'basic', TIMESTAMP '2024-06-01' + i * INTERVAL '1 hour' FROM generate_series(1, 10) i;
+        GRANT SELECT ON shop.subscriptions TO ${READER.user};`);
+      await confirmWatermark(engineer, id, 'subscriptions', 'updated_at');
+      await declareKey(engineer, id, 'subscriptions', ['email']);
+      await sync(engineer, id);
+      // 「再次上传」的开关页面在 #247 的第二张子票里，这里直接改库
+      await getDb().update(sourceTables).set({ upsertOnly: true })
+        .where(and(eq(sourceTables.sourceId, id), eq(sourceTables.tableName, 'subscriptions')));
+      await grantOnSource(`
+        UPDATE shop.subscriptions SET plan = 'pro', updated_at = '2024-07-01' WHERE email = 'user2@example.com';
+        DELETE FROM shop.subscriptions WHERE email = 'user3@example.com';
+        INSERT INTO shop.subscriptions VALUES ('user11@example.com', 'basic', '2024-07-02');`);
+      await sync(engineer, id);
+      // 增量批次记下新增与更新；随后的核对主键比对不记删除（0 行批次），原始层里那行还在
+      const all = await bronze(acme, id, 'subscriptions', 'email');
+      expect(all.filter(r => r._batch === 2).map(r => [r.email, r._op])).toEqual([['user11@example.com', 'insert'], ['user2@example.com', 'update']]);
+      expect(all.filter(r => r.email === 'user3@example.com').map(r => r._op)).toEqual(['insert']);
+      const history = (await historyOf(engineer, id, 'subscriptions')).map(h => 'batch' in h && [h.batch, h.mode, h.rows, h.deleted]);
+      expect(history).toEqual([[3, 'reconcile', 0, 0], [2, 'incremental', 2, 0], [1, 'full', 10, 0]]);
+
+      // 改回 false 后照旧发现删除
+      await getDb().update(sourceTables).set({ upsertOnly: false })
+        .where(and(eq(sourceTables.sourceId, id), eq(sourceTables.tableName, 'subscriptions')));
+      await sync(engineer, id);
+      expect((await bronze(acme, id, 'subscriptions', 'email')).filter(r => r._batch === 5).map(r => [r.email, r._op]))
+        .toEqual([['user3@example.com', 'delete']]);
+      const later = (await historyOf(engineer, id, 'subscriptions')).map(h => 'batch' in h && [h.batch, h.mode, h.rows, h.deleted]);
+      expect(later).toEqual([[5, 'reconcile', 1, 1], [4, 'incremental', 0, 0], [3, 'reconcile', 0, 0], [2, 'incremental', 2, 0], [1, 'full', 10, 0]]);
+
+      // 没有主键的表标了 upsert_only 仍发现删除：param 不带 upsertOnly，照旧整行比对
+      await getDb().update(sourceTables).set({ upsertOnly: true })
+        .where(and(eq(sourceTables.sourceId, id), eq(sourceTables.tableName, 'regions')));
+      await grantOnSource(`DELETE FROM shop.regions WHERE code = 'S'`);
+      await sync(engineer, id);
+      expect((await bronze(acme, id, 'regions', 'code')).filter(r => Number(r._batch) > 1).map(r => [r.code, r._op]))
+        .toEqual([['S', 'delete']]);
     });
   });
 
