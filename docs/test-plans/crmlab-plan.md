@@ -191,11 +191,13 @@ pnpm tenant:create --slug crmlab --name "简衣 CRM 测试" --admin-email admin@
 | `points_earned_90d` | change_type = earn，90 天 | L1 = 100 |
 | `views_7d` | event_type = view，7 天，事件按 `_customer_source`（商城）找统一消费者 | E1 = 10；P06 = 12（匿名浏览经设备归属计入，登录事件同样跨源找到商城消费者） |
 | `coupons_redeemed` | status = redeemed | C1 = 1 |
-| `coupon_redeem_rate` | ratio：分子 count（status = redeemed）/ 分母 count | C1 = 1/3（0.333…）；没有券的人不在结果里 |
-| `days_since_last_order` | days_since created_at，status in paid/shipped/completed | 每人 = asOf − 最近一笔已付单的 UTC 日期（E2 的 POS 单按 UTC 前一天算） |
+| `coupon_redeem_rate` | ratio：分子 count（status = redeemed）/ 分母 count | C1 = 1/3（0.333…）；没有券的人不在结果里。2026-12-24 实测 ✔：25228 行，缺 0、多 0、不符 0，C1 = 0.333（#231） |
+| `days_since_last_order` | days_since created_at，status in paid/shipped/completed | 每人 = asOf − 最近一笔已付单的 UTC 日期（E2 的 POS 单按 UTC 前一天算）。2026-12-24 实测 ✔：49500 行，缺 0、多 0、不符 0（#231） |
 | `wecom_chats_30d` | event_type = wecom_chat，30 天，维度 `event.x_guide_id` | P12 在 G0001 下 4 |
 | `activity_attended` | event_type = activity_attend | E3 = 1 |
 | `revenue_by_city` | 维度 `order.customer_id -> customer.city` | K8：P01 三行（上海、杭州、未关联）；改写维度为 `consumer.city` 后 P01 一行（ADR-0027） |
+
+两行的 2026-12-24 核对（#231）：快照 asOf 2026-11-15，`verify.ts crmlab --only metrics` 用 #1618 之后的比对（一边为空一边有值记为不符）全部 ✔；crmlab 的 `serving.build` 9 次都成功。
 
 ### T4 标签 ✅ / ⚠️
 | 键 | 规则 | 核对 |
