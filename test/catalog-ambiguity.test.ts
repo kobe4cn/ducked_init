@@ -266,6 +266,12 @@ describe('业务概念参与一词多义（ADR-0063）', () => {
     expect(a.named).toBeUndefined();
   });
 
+  it('原有指标组已把词记进 defaults、概念不关联这些指标时，defaults 不重复记同一条', () => {
+    const c = catalogWith([concept()], { defs: [['rev_a', 'item_by_order_time'], ['rev_b', 'item_by_paid_time']], defaults: { rev_a: ['营收'] } });
+    const a = judgeAmbiguity(ranked(c, '营收'), c, '营收');
+    expect(a.defaults).toEqual([{ term: '营收', entryId: 'metric:rev_a' }]);
+  });
+
   it('词不分大小写：概念名 GMV、指标别名 gmv 也算同一个词，term 取概念原文', () => {
     const c = catalogWith([concept({ name: 'GMV' })], { metricAlias: 'gmv' });
     const a = judgeAmbiguity(ranked(c, 'GMV'), c, 'GMV');
