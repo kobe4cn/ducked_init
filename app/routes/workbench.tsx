@@ -321,7 +321,7 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
                 <Button type="submit" name="intent" value="draft" variant="outline" disabled={running}>{drafting ? '起草中…' : 'AI 起草'}</Button>
                 <span className="text-sm text-slate-400">会把需求与你能读的表名、字段名发给模型服务（不发数据）；起草的 SQL 替换编辑框里的内容，不会执行。</span>
               </div>
-              {stale && <p className="text-sm text-red-600" data-stale>{t('所选口径已失效或不在候选里，请重新选择')}</p>}
+              {stale && <p className="flex items-center gap-1 text-sm text-red-600" data-stale><CircleAlert className="size-4" />{t('所选口径已失效或不在候选里，请重新选择')}</p>}
               {ambiguity && <DraftAmbiguity ambiguity={ambiguity} select hint={t('选好每个词的口径后再点「AI 起草」')} />}
               {draftId && <p className="flex items-center gap-1 text-sm text-amber-600" data-drafted><Sparkles className="size-4" />已填入 AI 起草的 SQL，请核对后点「执行」。</p>}
             </div>
