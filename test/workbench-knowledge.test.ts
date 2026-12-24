@@ -44,7 +44,7 @@ const input = (): CatalogInput => ({
 });
 
 describe('工作台起草的业务知识段 knowledgeBlock()', () => {
-  it('四种条目各一行：类型与名称、表、说明、口径、别名，缺的段省略；指标与标签行尾带所属实体的说明；头部是引导语加 dataOnlyNotice', () => {
+  it('四种条目各一行：类型与名称、表、说明、口径、别名，缺的段省略；实体说明已由实体行写过时指标与标签行不再带；头部是引导语加 dataOnlyNotice', () => {
     const c = buildCatalog(input());
     const entry = (id: string) => c.entries.find(e => e.id === id)!;
     const ranked: Ranked[] = ['entity:order', 'field:order.status', 'metric:paid_count', 'tag:active_buyer']
@@ -57,11 +57,28 @@ describe('工作台起草的业务知识段 knowledgeBlock()', () => {
     // 实体：自己的说明与别名；字段的表取所属实体的 silver 表，说明合并实体字段说明（note）与业务知识里的说明
     expect(lines).toContain(`- 实体 order | 表 lake.silver."order" | 说明: ${ENTITY_NOTE} | 别名: 交易单`);
     expect(lines).toContain('- 字段 order.status | 表 lake.silver."order" | 说明: 订单状态，paid 为已支付；本租户按状态过滤 | 别名: 单据状态');
-    // 指标：description 不当说明用，口径是系统口径（count → 个数）接成员声明的口径，表取 gold 映射，行尾带基础实体的说明
-    expect(lines).toContain(`- 指标 paid_count | 表 lake.gold."metric__t1" | 口径: 单位：个数；币种：人民币 | 别名: 已支付订单数 | 实体 order 的说明: ${ENTITY_NOTE}`);
-    // 标签：gold 映射里没有它 → 不写表名段，只有说明与系统口径（单位不适用）；实体说明已由排在前面的指标行带过，不再重复
+    // 指标：description 不当说明用，口径是系统口径（count → 个数）接成员声明的口径，表取 gold 映射；
+    // 基础实体 order 的说明已由排在前面的实体行写过，指标行不再带
+    expect(lines).toContain('- 指标 paid_count | 表 lake.gold."metric__t1" | 口径: 单位：个数；币种：人民币 | 别名: 已支付订单数');
+    // 标签：gold 映射里没有它 → 不写表名段，只有说明与系统口径（单位不适用）；同样不再带实体说明
     expect(lines).toContain('- 标签 active_buyer | 说明: 高消费人群 | 口径: 单位：不适用');
     expect(lines.slice(2).every(l => l.startsWith('- '))).toBe(true);
+    // 同一实体的说明整段只出现一次
+    expect(lines.join('\n').split(ENTITY_NOTE)).toHaveLength(2);
+  });
+
+  it('指标排在实体前面：实体说明跟着指标行走，后面的实体行省掉说明段，整段仍只出现一次', () => {
+    const c = buildCatalog(input());
+    const entry = (id: string) => c.entries.find(e => e.id === id)!;
+    const ranked: Ranked[] = ['metric:paid_count', 'entity:order']
+      .map(id => ({ entry: entry(id), score: 1, reasons: [] }));
+    const tables = { silver: new Map([['order', 'lake.silver."order"']]), gold: new Map([['metric:paid_count', 'lake.gold."metric__t1"']]) };
+    const block = knowledgeBlock({ catalog: c, ranked, notes: new Map([['entity:order', ENTITY_NOTE]]) }, tables);
+    expect(block.split('\n').slice(2)).toEqual([
+      `- 指标 paid_count | 表 lake.gold."metric__t1" | 口径: 单位：个数；币种：人民币 | 别名: 已支付订单数 | 实体 order 的说明: ${ENTITY_NOTE}`,
+      '- 实体 order | 表 lake.silver."order" | 别名: 交易单',
+    ]);
+    expect(block.split(ENTITY_NOTE)).toHaveLength(2);
   });
 
   it('表名只取自传入的映射：silver / gold 里没有的条目不写表名段；没有任何说明、口径、别名或实体说明的条目不占行；别的种类不收', () => {
@@ -131,7 +148,9 @@ describe('工作台起草的业务知识段 knowledgeBlock()', () => {
     expect(ranked.map(r => r.entry.id)).toEqual(expect.arrayContaining(['metric:paid_count', 'entity:order']));
     const block = knowledgeBlock({ catalog: c, ranked, notes: new Map([['entity:order', ENTITY_NOTE]]) },
       { silver: new Map([['order', 'lake.silver."order"']]), gold: new Map() });
-    expect(block).toContain('- 指标 paid_count | 口径: 单位：个数；币种：人民币 | 别名: 已支付订单数');
-    expect(block).toContain(`- 实体 order | 表 lake.silver."order" | 说明: ${ENTITY_NOTE} | 别名: 交易单`);
+    // 别名精确命中的指标排在实体前面：实体说明跟着指标行走，实体行省掉说明段，整段只出现一次
+    expect(block).toContain(`- 指标 paid_count | 口径: 单位：个数；币种：人民币 | 别名: 已支付订单数 | 实体 order 的说明: ${ENTITY_NOTE}`);
+    expect(block).toContain('- 实体 order | 表 lake.silver."order" | 别名: 交易单');
+    expect(block.split(ENTITY_NOTE)).toHaveLength(2);
   });
 });

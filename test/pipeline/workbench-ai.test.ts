@@ -779,15 +779,15 @@ describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
     const system = systemOf(received);
     expect(system.indexOf('能读的表（引用')).toBeLessThan(system.indexOf('下面是按需求检索到的业务知识'));
     const knowledge = knowledgeOf(system);
-    // 实体的说明与它标准层的表；字段的表取所属实体的 silver 表
-    expect(knowledge).toContain(`- 实体 order | 表 lake.silver."order" | 说明: ${NOTE}`);
-    // 指标：别名、系统口径（count → 个数）、gold 快照表；所属实体的说明跟着第一个带它的指标行走，整节只出现一次
+    // 实体与它标准层的表（说明写在实体行还是跟着排在前面的指标行，看检索排序；下面钉住整节只出现一次）
+    expect(knowledge).toContain('- 实体 order | 表 lake.silver."order"');
+    // 指标：别名、系统口径（count → 个数）、gold 快照表
     const countLine = knowledge.split('\n').find(l => l.includes('指标 paid_count'))!;
     expect(countLine).toContain(`表 ${goldRef}`);
     expect(countLine).toContain('口径: 单位：个数');
     expect(countLine).toContain('别名: 已支付订单数');
-    expect(knowledge).toContain(`实体 order 的说明: ${NOTE}`);
-    expect(knowledge.split(`实体 order 的说明: ${NOTE}`)).toHaveLength(2);
+    // 实体说明整节只出现一次：实体行写过就不再跟在指标行后面（指标排在实体前面时则跟着指标行、实体行省掉）
+    expect(knowledge.split(NOTE)).toHaveLength(2);
     // 已发布但没有 gold 快照的指标：行里有成员声明的口径，没有表名段（不编 gold 表）
     const rateLine = knowledge.split('\n').find(l => l.includes('指标 paid_rate'))!;
     expect(rateLine).toContain('单位：百分比');
