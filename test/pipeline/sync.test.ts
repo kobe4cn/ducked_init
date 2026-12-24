@@ -359,11 +359,15 @@ describe('水位线增量同步到原始层', () => {
 
     // 有同步在排队（入队后不 drain）时再次上传 400，文件与 upsert_only 都不动
     const before2 = await stored();
+    const uploadAudits = async () => (await getDb().select().from(auditLogs)
+      .where(and(eq(auditLogs.tenantId, acme), eq(auditLogs.action, 'source.file_uploaded')))).length;
+    const auditsBefore = await uploadAudits();
     await syncSource(engineer, id);
     await expect(reuploadTable(engineer, id, 'signups', 'replace', new File(['no,name\n9,新人\n'], 'x.csv')))
       .rejects.toThrow('已有一次同步在排队或运行中');
     expect(await stored()).toBe(before2);
-    expect((await getSource(engineer, id)).tables[0]).toMatchObject({ name: 'signups' });
+    expect(await uploadAudits()).toBe(auditsBefore);
+    expect((await getDb().select({ upsertOnly: sourceTables.upsertOnly }).from(sourceTables).where(eq(sourceTables.sourceId, id)))).toEqual([{ upsertOnly: false }]);
   });
 
   it('源表新增字段后照常同步，原始层随之加列', async () => {
