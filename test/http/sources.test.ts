@@ -388,7 +388,7 @@ describe('再次上传', () => {
     const changed = 'no,name\n1,张三丰\n';
     expect((await reupload(browser, id, { table: 'signups', mode: 'replace' }, new File([changed], 'x.csv'))).status).toBe(302);
     expect(await stored()).toBe(changed);
-    const audits = await getDb().select().from(auditLogs).where(and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, 'source.file_uploaded'))).orderBy(auditLogs.id);
+    const audits = await getDb().select().from(auditLogs).where(and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, 'source.file_uploaded'))).orderBy(auditLogs.createdAt);
     expect(audits).toHaveLength(2);
     expect(audits[1].detail).toEqual({ table: 'signups', file: 'x.csv', bytes: new TextEncoder().encode(changed).length, encoding: 'utf-8', mode: 'replace' });
     // 提交后入队一次同步（任务留在排队里，http 测试不派发）
