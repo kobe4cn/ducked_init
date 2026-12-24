@@ -1657,6 +1657,7 @@
   "这个自定义实体从没发布过，将被删除，目标是它的映射草稿一并丢弃：{list}": "This custom entity has never been published and will be deleted, and the mapping drafts targeting it are discarded as well: {list}",
   "这个要求做不到": "This request cannot be done",
   "这些已发布的定义会受影响，下次刷新可能失败：{affected}": "These published definitions are affected and may fail on the next refresh: {affected}",
+  "这些词对应多个口径不同的条目，AI 没有起草。请在需求里写明要哪一种后再试。": "Several words match entries with different definitions, so the AI did not draft anything. Please specify which one you mean in the request and try again.",
   "这些词没对应到本租户的字段，解析时没有采用。": "These words matched no field of this tenant and were not used in the parse.",
   "这些项没有通过校验，已去掉（退回规则草稿或删除），不在下面的列表里：": "These entries failed validation and were removed (falling back to the rules draft or deleted); they are not in the list below:",
   "这份快照没有数据": "This snapshot has no data",
