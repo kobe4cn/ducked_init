@@ -16,10 +16,16 @@ export const FILE_FORMATS = ['parquet', 'csv', 'json'] as const;
 export type FileFormat = (typeof FILE_FORMATS)[number];
 
 /**
- * 一张上传表的读取选项（ADR-0037）：登记时随表单提交、存进数据源 config.options，按表名索引。
- * encoding 只记录成员指定或识别出的原编码（湖里存的文件登记时已转成 UTF-8），不传给 read_csv
+ * 上传文件的格式（ADR-0037）：按文件扩展名分派读取函数；读取选项里也记一份（format），不写就是 csv
  */
-export type UploadReadOptions = { encoding?: 'utf-8' | 'gbk'; delim?: string; header?: boolean; skip?: number; columns?: Record<string, string> };
+export type UploadFormat = 'csv' | 'parquet' | 'xlsx';
+
+/**
+ * 一张上传表的读取选项（ADR-0037）：登记时随表单提交、存进数据源 config.options，按表名索引。
+ * encoding 只记录成员指定或识别出的原编码（湖里存的文件登记时已转成 UTF-8），不传给 read_csv；
+ * parquet 只许 format、xlsx 只许 format 与 header（列类型与列名都在文件里），CSV 不用 format
+ */
+export type UploadReadOptions = { format?: Exclude<UploadFormat, 'csv'>; encoding?: 'utf-8' | 'gbk'; delim?: string; header?: boolean; skip?: number; columns?: Record<string, string> };
 
 /** 连接一个数据源所需的全部信息（含解密后的凭据）。只在内存里传递：平台进程解密后直接使用，或经 IPC 交给工作进程 */
 export type SourceSpec =
@@ -31,7 +37,7 @@ export type SourceSpec =
   | { kind: 's3'; path: string; format: FileFormat; s3: S3Connection }
   /** path 是对象存储上的文件（带 s3）或平台本机上租户源文件目录里的文件 */
   | { kind: 'duckdb'; path: string; s3?: S3Connection }
-  /** 文件上传（ADR-0037）：path 是租户数据湖里以 / 结尾的上传目录，其下每个 <表名>.csv 是一张表；数据湖在对象存储时带 s3；options 是每张表的读取选项 */
+  /** 文件上传（ADR-0037）：path 是租户数据湖里以 / 结尾的上传目录，其下每个 <表名>.<扩展名>（csv / parquet / xlsx）是一张表；数据湖在对象存储时带 s3；options 是每张表的读取选项 */
   | { kind: 'upload'; path: string; s3?: S3Connection; options?: Record<string, UploadReadOptions> };
 
 /** 账号在源端可以写入的对象与权限 */
@@ -109,10 +115,13 @@ const FILE_EXTENSIONS: Record<FileFormat, RegExp> = {
 const READERS: Record<FileFormat, string> = { parquet: 'read_parquet', csv: 'read_csv', json: 'read_json_auto' };
 
 /**
- * 上传表的 FROM 子句：没有选项（或只有 encoding）时按 read_csv 自动识别读，与没有读取选项的表一样（ADR-0037）；
- * 有选项时只拼给出的参数，列名与类型都走 lit。encoding 不拼进去：湖里存的文件登记时已转成 UTF-8
+ * 上传表的 FROM 子句：按文件扩展名分派（ADR-0037）——`.parquet` 用 read_parquet（列类型取文件自带的，选项忽略），
+ * `.xlsx` 用 read_xlsx（第一个工作表，只拼 header）；其余（`.csv`）没有选项（或只有 encoding）时按 read_csv 自动识别读，
+ * 与没有读取选项的表一样；有选项时只拼给出的参数，列名与类型都走 lit。encoding 不拼进去：湖里存的文件登记时已转成 UTF-8
  */
 export function uploadReader(file: string, opts?: UploadReadOptions): string {
+  if (/\.parquet$/.test(file)) return `read_parquet(${lit(file)})`;
+  if (/\.xlsx$/.test(file)) return opts?.header !== undefined ? `read_xlsx(${lit(file)}, header=${opts.header ? 'true' : 'false'})` : `read_xlsx(${lit(file)})`;
   if (!opts) return `read_csv(${lit(file)})`;
   const params: string[] = [];
   if (opts.delim !== undefined) params.push(`delim=${lit(opts.delim)}`);
@@ -120,6 +129,15 @@ export function uploadReader(file: string, opts?: UploadReadOptions): string {
   if (opts.skip !== undefined) params.push(`skip=${opts.skip}`);
   if (opts.columns) params.push(`columns={${Object.entries(opts.columns).map(([name, type]) => `${lit(name)}: ${lit(type)}`).join(', ')}}`);
   return params.length ? `read_csv(${lit(file)}, ${params.join(', ')})` : `read_csv(${lit(file)})`;
+}
+
+/** 上传数据源里有 xlsx 表时装 DuckDB 的 excel 扩展（read_xlsx 用，要联网下载，ADR-0037）：失败时报出原因，不会静默跳过这张表 */
+export async function loadExcel(con: DuckDBConnection) {
+  try {
+    await con.run('INSTALL excel; LOAD excel;');
+  } catch (e) {
+    throw new Error(`无法加载 excel 扩展：${(e as Error).message}`);
+  }
 }
 
 /**
@@ -212,6 +230,9 @@ export async function attachSource(con: DuckDBConnection, spec: SourceSpec): Pro
       return { allowed: [spec.path] };
     case 'upload':
       if (spec.s3) await con.run(s3Secret(spec.s3, spec.path));
+      // xlsx 表要用 excel 扩展的 read_xlsx（ADR-0037）：必须在 lockConfiguration（禁外部访问）之前装好；
+      // 纯 CSV / Parquet 数据源不装，不依赖联网
+      if (Object.values(spec.options ?? {}).some(o => o.format === 'xlsx')) await loadExcel(con);
       return { allowed: [spec.path] };
   }
 }
@@ -256,11 +277,14 @@ export async function listTables(con: DuckDBConnection, spec: SourceSpec, mongo?
     return [...byTable].map(([name, list]) => ({ name, schema: '', table: name, from: `${READERS[spec.format]}([${list.map(lit).join(', ')}])`, readable: true }));
   }
   if (spec.kind === 'upload') {
-    const files = await rows<{ file: string }>(con, `SELECT file FROM glob(${lit(`${spec.path}*.csv`)}) ORDER BY file`);
-    return files.map(({ file }) => {
-      const name = file.slice(spec.path.length).replace(/\.csv$/, '');
-      return { name, schema: '', table: name, from: uploadReader(file, spec.options?.[name]), readable: true };
-    });
+    // 每个文件是一张表，表名是去掉扩展名的文件名；读取函数按扩展名选（ADR-0037），其他扩展名的文件不列出
+    const files = await rows<{ file: string }>(con, `SELECT file FROM glob(${lit(`${spec.path}*`)}) ORDER BY file`);
+    return files
+      .filter(({ file }) => /\.(csv|parquet|xlsx)$/.test(file))
+      .map(({ file }) => {
+        const name = file.slice(spec.path.length).replace(/\.(csv|parquet|xlsx)$/, '');
+        return { name, schema: '', table: name, from: uploadReader(file, spec.options?.[name]), readable: true };
+      });
   }
   if (spec.kind === 'mongodb' && !mongo!.can('listCollections', spec.database, '')) {
     throw new Error(`账号 ${spec.user} 没有库 ${spec.database} 的读权限，列不出集合。请在 MongoDB 授予：${mongoReadGrant(spec)}`);
