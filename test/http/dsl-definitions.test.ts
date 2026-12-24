@@ -956,6 +956,31 @@ describe('用模型生成指标草稿', () => {
     expect(received).toHaveLength(1);
   });
 
+  it('歧义消失前选好的口径在重新检索后已无歧义时被忽略（#1636，AC2 最后一句）：照常起草，提示不带「成员已选」，旧选项外的候选不被当落选项去掉', async () => {
+    const { acme } = await seedAmbiguity('an-gone@acme.com', 'de-gone@acme.com', '营收', [['revenue_365d', 'created_at'], ['gmv_365d', 'paid_at']]);
+    const proposal = (await getDb().transaction(tx => proposeKnowledge(tx, acme, {
+      targetId: 'metric:revenue_365d', kind: 'term_default', content: { term: '营收' },
+      evidence: [{ ref: 'metric:revenue_365d', version: 1 }], generatorVersion: 'test-gen-1',
+    })))!;
+    await acceptProposal(await memberOf(acme, 'an-gone@acme.com', 'analyst'), proposal.id);
+
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
+    // 设默认指向之前页面列出过候选、成员选了 gmv_365d；默认指向设好后歧义消失，这个旧选择应被忽略
+    const res = await (await loginAs(app, 'an-gone@acme.com'))
+      .post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request: '营收', yaml: '', 'choice:营收': 'metric:gmv_365d' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain('data-ambiguity');
+    expect(html).not.toContain('data-stale');
+    expect(html).toContain('data-generated');
+    expect(received).toHaveLength(1);
+    const prompt = received[0]!.body.messages.find(m => m.role === 'user')!.content;
+    expect(prompt).not.toContain('成员已选');
+    // 没有按旧选择裁剪：gmv_365d 仍在「与需求相关的条目」里
+    expect(entriesSection(received)).toContain('metric:gmv_365d');
+  });
+
   it('编辑框为空时直接填入完整 YAML，上方逐项说明、认不出的词与不支持的说法（固定原因），没有「没有填入」的提示', async () => {
     const acme = await newTenant('acme');
     await memberOf(acme, 'analyst@acme.com', 'analyst');

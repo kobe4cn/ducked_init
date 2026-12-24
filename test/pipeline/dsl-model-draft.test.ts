@@ -593,6 +593,25 @@ describe('一词多义先点选（#1636：先停下、选择由服务端核对�
     expect(ok.yaml).toContain('# 模型根据需求生成，请核对');
     expect(received).toHaveLength(1);
   });
+
+  it('重新检索后已经没有歧义时忽略所选口径照常起草（#1636，AC2 最后一句）：提示不带「成员已选」，旧选项外的候选不被去掉', async () => {
+    const acme = await seedAmbiguity('an-gone@acme.com', 'de-gone@acme.com', '营业款', [['revenue_gone', 'created_at'], ['gmv_gone', 'paid_at']]);
+    const analyst = await memberOf(acme, 'an-gone@acme.com', 'analyst');
+    // 排序抛错走回退，检索结果不判歧义（ambiguity 为 null），模拟歧义消失前就选好的口径
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(rankModule, 'rank').mockImplementation(() => { throw new Error('boom'); });
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(MODEL_REVENUE, USAGE));
+
+    const ok = await modelDraftForDefinition(analyst, 'metric', '营业款', [{ term: '营业款', entryId: 'metric:revenue_gone' }]);
+    if (!('yaml' in ok)) throw new Error('已无歧义时不应当停下');
+    expect(ok.ambiguity).toBe(null);
+    expect(ok.yaml).toContain('# 模型根据需求生成，请核对');
+    expect(received).toHaveLength(1);
+    const prompt = received[0]!.body.messages[1]!.content;
+    expect(prompt).not.toContain('成员已选');
+    expect(prompt.split('# 与需求相关的条目')[1]!.split('# 需求')[0]!).toContain('metric:gmv_gone');
+  });
 });
 
 describe('起草提示带成员点选的口径（#1636：definitionDraftMessages(…, picks)）', () => {
