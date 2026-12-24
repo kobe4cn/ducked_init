@@ -231,7 +231,7 @@ describe('计划卡视图 planCardView', () => {
     ]);
     expect(Object.keys(card.selected[0]).sort()).toEqual(['description', 'id', 'kind', 'name']);
     expect(Object.keys(card.selected[1]).sort()).toEqual(['description', 'id', 'kind', 'name', 'needsReview']);
-    // 重新校验不受影响：概念的计划仍是 valid
-    expect(card.status).toBe('valid');
+    // 重新校验照 #1638：概念出现在 selected 里时计划校验不通过，卡片照样列出所选条目
+    expect(card.status).toBe('invalid');
   });
 });
