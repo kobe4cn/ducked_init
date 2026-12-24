@@ -13,6 +13,8 @@ export default [
   route('lineage', 'routes/lineage.tsx'),
   route('catalog/changes', 'routes/catalog.changes.tsx'),
   route('knowledge', 'routes/knowledge.tsx'),
+  route('knowledge/concepts', 'routes/knowledge.concepts.tsx'),
+  route('knowledge/concepts/search', 'routes/knowledge.concepts.search.ts'),
   route('knowledge/import', 'routes/knowledge.import.tsx'),
   route('knowledge/sources/:sourceId', 'routes/knowledge.sources.$id.tsx'),
   route('mappings', 'routes/mappings.tsx'),

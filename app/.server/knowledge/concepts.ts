@@ -13,7 +13,7 @@ import { getDb } from '../db/client';
 import { knowledgeConcepts } from '../db/schema';
 import { UUID } from '../tenants';
 import { cmpName } from '../../lib/compare';
-import { msg, MsgError } from '../../lib/i18n';
+import { msg, MsgError, type Msg } from '../../lib/i18n';
 import { assertTarget, basisOf, currentBases, type Basis } from './basis';
 import { assertCanTouchKnowledge } from './guards';
 
@@ -24,6 +24,8 @@ import { assertCanTouchKnowledge } from './guards';
  */
 export class ConceptError extends MsgError {
   readonly status = 400;
+  /** 错误归属的表单字段（页面把报错显示在对应输入下方）；不填的显示在表单顶部。本模块只构造、不改变 400 行为 */
+  constructor(detail: Msg, readonly field?: 'name' | 'definition' | 'relatedIds') { super(detail); }
 }
 
 /** 名称与定义的长度上限、关联条目的个数上限（ADR-0063） */
@@ -40,12 +42,12 @@ export interface ConceptInput { conceptId?: string; name: string; definition?: s
 function validated({ name, definition, relatedIds }: ConceptInput): { name: string; definition: string | null; relatedIds: string[] } {
   const trimmedName = name.trim();
   const nameLength = [...trimmedName].length;
-  if (nameLength < 1 || nameLength > CONCEPT_NAME_MAX_LENGTH) throw new ConceptError(msg('概念名称去掉首尾空白后要 1–{max} 字', { max: CONCEPT_NAME_MAX_LENGTH }));
+  if (nameLength < 1 || nameLength > CONCEPT_NAME_MAX_LENGTH) throw new ConceptError(msg('概念名称去掉首尾空白后要 1–{max} 字', { max: CONCEPT_NAME_MAX_LENGTH }), 'name');
   const trimmedDefinition = definition?.trim() ?? '';
-  if ([...trimmedDefinition].length > CONCEPT_DEFINITION_MAX_LENGTH) throw new ConceptError(msg('定义最多 {max} 字', { max: CONCEPT_DEFINITION_MAX_LENGTH }));
-  if (relatedIds.length > CONCEPT_RELATED_MAX) throw new ConceptError(msg('最多关联 {max} 个条目', { max: CONCEPT_RELATED_MAX }));
+  if ([...trimmedDefinition].length > CONCEPT_DEFINITION_MAX_LENGTH) throw new ConceptError(msg('定义最多 {max} 字', { max: CONCEPT_DEFINITION_MAX_LENGTH }), 'definition');
+  if (relatedIds.length > CONCEPT_RELATED_MAX) throw new ConceptError(msg('最多关联 {max} 个条目', { max: CONCEPT_RELATED_MAX }), 'relatedIds');
   const hasMetricOrTag = relatedIds.some(id => /^(metric|tag):/.test(id));
-  if (!hasMetricOrTag && !trimmedDefinition) throw new ConceptError(msg('没有关联指标或标签时必须填写定义'));
+  if (!hasMetricOrTag && !trimmedDefinition) throw new ConceptError(msg('没有关联指标或标签时必须填写定义'), 'definition');
   return { name: trimmedName, definition: trimmedDefinition || null, relatedIds };
 }
 
@@ -80,7 +82,7 @@ async function saveConceptRow(tx: Tx, actor: CurrentMember, input: ConceptInput)
     isNull(knowledgeConcepts.retiredAt),
     ...(previous ? [ne(knowledgeConcepts.conceptId, previous.conceptId)] : []),
   ));
-  if (dup) throw new ConceptError(msg('已有同名的业务概念「{name}」', { name }));
+  if (dup) throw new ConceptError(msg('已有同名的业务概念「{name}」', { name }), 'name');
   for (const id of relatedIds) await assertTarget(tx, tenantId, id);
   const conceptId = previous?.conceptId ?? randomUUID();
   if (previous) {
@@ -153,6 +155,6 @@ const isUniqueViolation = (e: unknown) => (e as { code?: string } | null)?.code 
 
 /** 并发保存同名业务概念时唯一索引兜底：23505 改写成 400，其他错误原样抛出 */
 export function rethrowDuplicateConcept(e: unknown): never {
-  if (isUniqueViolation(e)) throw new ConceptError(msg('已有同名的业务概念，请重试'));
+  if (isUniqueViolation(e)) throw new ConceptError(msg('已有同名的业务概念，请重试'), 'name');
   throw e;
 }
