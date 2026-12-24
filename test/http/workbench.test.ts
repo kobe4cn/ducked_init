@@ -8,6 +8,8 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { auditLogs, members, sandboxTables, sources } from '../../app/.server/db/schema';
+import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
+import { addAlias } from '../../app/.server/knowledge/aliases';
 import { memberOf, newTenant, onLake } from '../pipeline/fixtures';
 import { publishedIdentitySources } from '../pipeline/identity-fixtures';
 import { fakeLlm, json, platformDefault } from '../pipeline/llm-fixtures';
@@ -18,10 +20,11 @@ let acme: string;
 beforeAll(async () => {
   app = await startApp();
   await resetDb();
-  ({ acme } = await publishedIdentitySources());
+  // orders: true：AI 起草的一词多义用例要种 base: order 的指标（窗口字段不同），订单实体得先发布
+  ({ acme } = await publishedIdentitySources({ orders: true }));
   await memberOf(acme, 'an@acme.com', 'analyst');
   await memberOf(acme, 'vi@acme.com', 'viewer');
-});
+}, 180_000);
 afterAll(async () => { await app?.close(); await closeDb(); });
 
 afterEach(() => { app.setLlmFetch(undefined); vi.unstubAllEnvs(); });
@@ -155,6 +158,35 @@ describe('AI 起草', () => {
     expect(page).not.toContain('must NOT');
     expect(page).not.toContain('data-drafted');
     expect(page).toMatch(/<textarea[^>]*name="sql"[^>]*>SELECT 1<\/textarea>/);
+  });
+
+  it('需求里的词对应多个口径不同的条目时先停下：起草区列出候选（黄色提示块），需求原文仍在输入框里、编辑框的 SQL 不变，模型没被调用', async () => {
+    // 种两个窗口字段不同的已发布指标、别名都是「营收」（照 pipeline/workbench-ai.test.ts 的种法）：检索判为歧义、没有默认指向
+    const me = await memberOf(acme, 'an-ai-amb@acme.com', 'analyst');
+    const reviewer = await memberOf(acme, 'de-ai-amb@acme.com');
+    const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+    for (const [key, field] of [['revenue_created', 'created_at'], ['revenue_paid', 'paid_at']] as const) {
+      await createDefinition(me, 'metric', key, windowed(field));
+      await publishDefinition(reviewer, 'metric', key, 1);
+      await addAlias(me, { targetId: `metric:${key}`, alias: '营收' });
+    }
+    const analyst = await loginAs(app, 'an-ai-amb@acme.com');
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ sql: 'SELECT 1' }));
+
+    const res = await analyst.post('/workbench', { intent: 'draft', request: '按月看营收', sql: 'SELECT 1' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('data-ambiguity');
+    expect(html).toContain('这些词有多种理解');
+    expect(html).toContain('revenue_created');
+    expect(html).toContain('revenue_paid');
+    expect(html).toContain('这些词对应多个口径不同的条目，AI 没有起草');
+    // 编辑框里原来的 SQL 不变（没带 draftId，key 不换），需求原文仍在输入框里
+    expect(html).toMatch(/<textarea[^>]*name="sql"[^>]*>SELECT 1<\/textarea>/);
+    expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>按月看营收<\/textarea>/);
+    expect(html).not.toContain('data-drafted');
+    expect(received).toEqual([]); // 没有调模型
   });
 });
 
