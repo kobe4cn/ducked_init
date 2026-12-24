@@ -1,9 +1,11 @@
 // test/pipeline/draft-search.test.ts —— 起草检索（#827 之一）的接缝：modelDraftForDefinition / draftSearch → rankedSearch（租户 hybrid_search
 // 开关带向量一路，ADR-0049）+ judgeAmbiguity（歧义与词的默认指向，ADR-0056）。开混合时只靠向量命中的指标进起草上下文、关着时不进且照常起草；
 // 两个指标挂同一个别名时结果带歧义提示；设默认指向后不再提示、默认条目排第一；
-// 不同实体的同名字段判成歧义时，候选名称带所属实体区分（#1319）
+// 不同实体的同名字段判成歧义时，候选名称带所属实体区分（#1319）；实体条目的业务说明随 notes 带出、回退时为空（#1635，起草提示带所属实体的说明）
 import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { saveBusinessNote } from '../../app/.server/business-notes';
+import * as rankModule from '../../app/.server/catalog/rank';
 import { draftSearch } from '../../app/.server/catalog/draft-search';
 import { ensureEmbeddings } from '../../app/.server/catalog/embeddings';
 import { currentCatalogVersion } from '../../app/.server/catalog/versions';
@@ -95,6 +97,10 @@ async function setup() {
   return { ...s, analyst, reviewer };
 }
 
+/** base: order 的指标与 order 实体的业务说明（#1635 的接线用例用） */
+const PAID = 'base: order\nmeasure: { agg: count, field: order_id }\ndescription: 已支付订单的笔数\n';
+const ORDER_NOTE = '已支付订单 = 状态为 paid、shipped、completed 的订单';
+
 describe('起草检索', () => {
   it('租户开了 hybrid_search 时，只靠向量命中的指标进起草上下文；关着时不进，且起草照常不失败', async () => {
     const { acme, analyst, received } = await vectorReady();
@@ -153,5 +159,28 @@ describe('起草检索', () => {
     const group = ambiguous.ambiguity?.groups.find(g => g.term === '渠道');
     expect(group?.candidates.map(c => c.id).sort()).toEqual(['field:consent.channel', 'field:order.channel']);
     expect(group?.candidates.map(c => c.name).sort()).toEqual(['营销同意 · 渠道', '订单 · 渠道']);
+  });
+
+  it('检索结果带实体条目的业务说明（notes，#1635）：命中 base: order 的指标时带出 order 的说明，键是实体条目 id', async () => {
+    const { author, analyst, reviewer } = await setup();
+    await createDefinition(author, 'metric', 'paid_orders', PAID);
+    await publishDefinition(reviewer, 'metric', 'paid_orders', 1);
+    await saveBusinessNote(author, { targetId: 'entity:order', note: ORDER_NOTE });
+
+    const { notes, entries } = await draftSearch(analyst, '已支付订单', SEARCH_LIMIT);
+    expect(notes.get('entity:order')).toBe(ORDER_NOTE);
+    expect([...notes.keys()].every(k => k.startsWith('entity:'))).toBe(true);
+    // 命中的指标在 entries 里：modelDraftForDefinition 用同一份结果拼起草提示，实体的说明随 notes 进「与需求相关的条目」
+    expect(entries.some(e => e.id === 'metric:paid_orders')).toBe(true);
+  });
+
+  it('检索回退（排序抛错、得分全 0）时 notes 为空：起草提示与原来逐字相同（#1635，与工作台回退时不放知识段一致）', async () => {
+    const { author, analyst } = await setup();
+    await saveBusinessNote(author, { targetId: 'entity:order', note: ORDER_NOTE });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(rankModule, 'rank').mockImplementation(() => { throw new Error('boom'); });
+
+    const { notes } = await draftSearch(analyst, '已支付订单', SEARCH_LIMIT);
+    expect(notes.size).toBe(0);
   });
 });

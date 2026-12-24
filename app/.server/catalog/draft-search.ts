@@ -3,6 +3,7 @@
 // 默认条目提前（词的默认指向生效的组不再歧义，其余保持名次）、同组重名候选的区分（#1319），
 // 以及把歧义判定 + 回退拦截抽成纯函数 draftAmbiguityOf（#1626，工作台起草遇到一词多义时先停下，也用它判）。
 // 能力说明已在起草的 system 里，检索走 capabilities: false（多取 CAPABILITIES.length 条再去掉能力条目，不占名额，判歧义在截断之后）；
+// notes（实体条目 id → 业务说明，#1635）透传给起草提示、回退时为空（提示与原来逐字相同）；
 // 投影不可用回退（fallback: true、得分全为 0）时 judgeAmbiguity 会一律判成歧义，这种情况不提示、只照常起草（#827 的决定）
 import type { CurrentMember } from '../auth';
 import { knowledgeContext, type KnowledgeContext } from './knowledge-context';
@@ -42,9 +43,11 @@ export function draftAmbiguityOf(ctx: Pick<KnowledgeContext, 'catalog' | 'ambigu
  * 起草用的检索：按成员权限可见的目录、与需求相关的条目（能力条目除外）与歧义判定。
  * embedding 超时或不可用由 vectorHits 自己吞掉，只少向量一路，起草不失败
  */
-export async function draftSearch(actor: CurrentMember, query: string, limit: number): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null }> {
-  const { catalog, ranked: hits, fallback, ambiguity } = await knowledgeContext(actor, query, { limit, capabilities: false });
+export async function draftSearch(actor: CurrentMember, query: string, limit: number): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null; notes: Map<string, string> }> {
+  const { catalog, ranked: hits, fallback, ambiguity, notes } = await knowledgeContext(actor, query, { limit, capabilities: false });
   const defaulted = new Set(ambiguity.defaults.map(d => d.entryId));
   const entries = [...hits.filter(r => defaulted.has(r.entry.id)), ...hits.filter(r => !defaulted.has(r.entry.id))].map(r => r.entry);
-  return { catalog, entries, ambiguity: draftAmbiguityOf({ catalog, ambiguity, fallback }) };
+  // notes（实体条目 id → 业务说明）透传给起草提示（#1635，knowledgeContext 的 notes 是全目录带说明的实体、与命中了什么无关）：
+  // 检索回退（fallback、得分全 0）时为空，起草提示与原来逐字相同（与工作台的做法一致：workbench-ai 回退时知识段整节不放）
+  return { catalog, entries, ambiguity: draftAmbiguityOf({ catalog, ambiguity, fallback }), notes: fallback ? new Map() : notes };
 }

@@ -152,11 +152,37 @@ const DRAFTS = {
 export const definitionDraftSchema = (kind: DslKind) => DRAFTS[kind].schema;
 export const definitionDraftPurpose = (kind: DslKind) => DRAFTS[kind].purpose;
 
-/** 排序出的条目的 Markdown，估算超过 SEARCH_TOKENS 时减少条数 */
-function relevantMarkdown(hits: CatalogEntry[]): string {
+/** 要带所属实体说明的实体标识：指标取基础实体加依赖的实体，标签取依赖的实体——和 workbench-knowledge.ts 的 entityIdsOf 同一条规则；
+ *  这里本地写一份、保持纯函数（不引那个模块：它经 knowledge/catalog.ts 会把读库的依赖带进 pipeline/dsl）（#1635，写法照工作台知识段 #1602） */
+const noteEntityIds = (e: CatalogEntry): string[] =>
+  e.kind === 'metric' ? [e.base, ...e.dependencies.entities] : e.kind === 'tag' ? [...e.dependencies.entities] : [];
+
+/** 前 n 条指标 / 标签条目带进来的所属实体说明行（`- 实体 <名> 的说明: …`）：按第一次出现去重，
+ *  实体条目已在前 n 条里的不带（它自己的 Markdown 已由 knowledgeMarkdown 写出「业务说明」，notes 里是同一段文字），notes 里没有的也不带 */
+const entityNotesOf = (hits: CatalogEntry[], notes: ReadonlyMap<string, string>): string[] => {
+  const inList = new Set(hits.map(e => e.id));
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const e of hits) {
+    for (const id of noteEntityIds(e)) {
+      if (inList.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      const note = notes.get(id);
+      if (note) lines.push(`- 实体 ${id.replace(/^entity:/, '')} 的说明: ${note}`);
+    }
+  }
+  return lines;
+};
+
+/** 排序出的条目的 Markdown，估算超过 SEARCH_TOKENS 时减少条数（notes 与条目一起算预算，被减条目带进来的说明随之去掉）；
+ *  notes 是实体条目 id → 业务说明（draftSearch 透传，检索回退时为空）：有的话指标 / 标签条目在节末带「## 所属实体的业务说明」小节，
+ *  没传或为空时输出与原来逐字相同 */
+function relevantMarkdown(hits: CatalogEntry[], notes?: ReadonlyMap<string, string>): string {
   for (let n = hits.length; n > 0; n--) {
     const md = toMarkdown(hits.slice(0, n));
-    if (estimateTokens(md) <= SEARCH_TOKENS) return md;
+    const lines = notes?.size ? entityNotesOf(hits.slice(0, n), notes) : [];
+    const text = lines.length ? `${md}\n\n## 所属实体的业务说明\n\n${lines.join('\n')}` : md;
+    if (estimateTokens(text) <= SEARCH_TOKENS) return text;
   }
   return toMarkdown([]);
 }
@@ -164,13 +190,15 @@ function relevantMarkdown(hits: CatalogEntry[]): string {
 /**
  * 发给模型的消息：system 是角色说明与该种类的能力说明，user 依次是目录分层上下文（第一层分组、相关分组的组内列表）、按需求搜出的条目与需求原文；
  * 条目由调用方经 catalog/draft-search.ts 排好传入（这里保持纯函数，不读库），只按 SEARCH_TOKENS 截断；
+ * notes 是实体条目 id → 业务说明（#1635，draftSearch 从 knowledgeContext 透传）：命中的指标 / 标签条目在「与需求相关的条目」一节末尾
+ * 带所属实体的说明（写法照工作台知识段），检索回退时调用方传空 Map、输出与原来逐字相同；
  * 目录里没有可用的东西时（如标签没有可引用的指标）返回提示，调用方不发请求
  */
-export function definitionDraftMessages(kind: DslKind, request: string, catalog: Catalog, ranked: CatalogEntry[]): LlmMessage[] | { unavailable: string } {
+export function definitionDraftMessages(kind: DslKind, request: string, catalog: Catalog, ranked: CatalogEntry[], notes?: ReadonlyMap<string, string>): LlmMessage[] | { unavailable: string } {
   const { system, unavailable } = DRAFTS[kind];
   const hint = unavailable(catalog);
   if (hint) return { unavailable: hint };
-  const user = [layeredContext(catalog, ranked, OVERVIEW_TOKENS), `# 与需求相关的条目\n\n${relevantMarkdown(ranked)}`, `# 需求\n\n${request}`].join('\n\n');
+  const user = [layeredContext(catalog, ranked, OVERVIEW_TOKENS), `# 与需求相关的条目\n\n${relevantMarkdown(ranked, notes)}`, `# 需求\n\n${request}`].join('\n\n');
   return [
     { role: 'system', content: system },
     { role: 'user', content: user },
