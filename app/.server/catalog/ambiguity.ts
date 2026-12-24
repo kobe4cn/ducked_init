@@ -249,7 +249,9 @@ export function judgeAmbiguity(ranked: Ranked[], c: Catalog, query: string): Amb
     // 词的默认指向照 ADR-0056，只看这些指标 / 标签：恰好一个带这个词的有效默认就不追问、按默认条目处理
     const withDefault = others.filter(x => x.entry.knowledge?.termDefaults?.some(t => t.toLowerCase() === term.toLowerCase()));
     if (withDefault.length === 1) {
-      defaults.push({ term, entryId: withDefault[0]!.entry.id });
+      const entryId = withDefault[0]!.entry.id;
+      // 原有指标组可能已把同一个词、同一条目记进 defaults，不重复推（否则 plan 会补两条一样的默认口径假设）
+      if (!defaults.some(d => d.term.toLowerCase() === term.toLowerCase() && d.entryId === entryId)) defaults.push({ term, entryId });
       continue;
     }
     ambiguous = true;
