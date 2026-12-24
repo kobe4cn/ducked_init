@@ -18,7 +18,8 @@ import { addAlias } from '../../app/.server/knowledge/aliases';
 import { saveClaim } from '../../app/.server/knowledge/claims';
 import { acceptProposal, proposeKnowledge } from '../../app/.server/knowledge/proposals';
 import * as rankModule from '../../app/.server/catalog/rank';
-import { MAX_KNOWLEDGE_TOKENS } from '../../app/.server/workbench-knowledge';
+import { knowledgeBlock, MAX_KNOWLEDGE_TOKENS } from '../../app/.server/workbench-knowledge';
+import { knowledgeContext } from '../../app/.server/catalog/knowledge-context';
 import { resetDb } from '../http/harness';
 import { listCatalog } from '../../app/.server/workbench';
 import { memberOf, onLake } from './fixtures';
@@ -842,6 +843,28 @@ describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
     expect(withKnowledge[0]!.content).toBe(`${plain[0]!.content}\n- 实体 customer | 说明: 客户主表`);
     expect(withKnowledge[1]).toEqual(plain[1]);
   });
+
+  it('knowledgeBlock 带 chosen（#1627）：「成员已选」行不参与预算裁剪，ranked 被裁空或为空也保留；others 里的条目整条不进段；不传 chosen 时行为不变', async () => {
+    const me = await analyst();
+    const ctx = await knowledgeContext(me, '已支付订单数', { limit: 20, capabilities: false });
+    const tables = { silver: new Map([['order', 'lake.silver."order"']]), gold: new Map() };
+    const pickLine = '成员已选：按 paid_count（metric:paid_count）理解『已支付订单数』';
+    const chosenOf = (others: string[]) => [{ term: '已支付订单数', entryId: 'metric:paid_count', name: 'paid_count', others }];
+    expect(ctx.ranked.length).toBeGreaterThan(0); // 前提：检索有命中
+
+    // ranked 里的条目全列进 others：条目行整段去掉，只剩头部加「成员已选」行（不参与预算裁剪的前提）
+    const block = knowledgeBlock(ctx, tables, MAX_KNOWLEDGE_TOKENS, chosenOf(ctx.ranked.map(r => r.entry.id)));
+    expect(block).toContain(pickLine);
+    expect(block.split('\n').filter(l => l.startsWith('- '))).toEqual([]);
+    // 预算很小：ranked 的行全被裁掉，「成员已选」行仍在
+    const tight = knowledgeBlock(ctx, tables, 1, chosenOf([]));
+    expect(tight).toContain(pickLine);
+    expect(tight.split('\n').filter(l => l.startsWith('- '))).toEqual([]);
+    // ranked 为空：头部加「成员已选」行，不是空串；不传 chosen 时仍是空串（原行为逐字不变）
+    const empty = { ...ctx, ranked: [] };
+    expect(knowledgeBlock(empty, tables, MAX_KNOWLEDGE_TOKENS, chosenOf([]))).toContain(pickLine);
+    expect(knowledgeBlock(empty, tables)).toBe('');
+  });
 });
 
 // 一词多义先停下（#1626，ADR-0063）：需求里的词能对上多个口径不同的条目、又没有生效的默认指向时，draftWorkbenchSql 不调模型，
@@ -871,6 +894,39 @@ describe('一词多义先停下（#1626）', () => {
         { id: 'metric:revenue_created', name: 'revenue_created' }, { id: 'metric:revenue_paid', name: 'revenue_paid' },
       ] }] },
     });
+    expect(received).toEqual([]); // 没有调模型
+    expect((await audits('workbench.ai_drafted')).length).toBe(before); // 没有起草，不写审计
+  });
+
+  it('带所选口径（#1627）时按它起草：system 里有「成员已选」行，没被选的候选不进提示', async () => {
+    const sql = 'SELECT sum(amount) AS rev_chosen FROM silver."order"';
+    const { received } = modelWrites(sql);
+
+    expect(await draftWorkbenchSql(await analyst(), '按月看营收', undefined, [{ term: '营收', entryId: 'metric:revenue_paid' }]))
+      .toEqual({ sql, catalogTruncated: false });
+
+    const system = received[0]!.body.messages.find(m => m.role === 'system')!.content;
+    expect(system).toContain('成员已选：按 revenue_paid（metric:revenue_paid）理解『营收』');
+    // 没被选的候选（同组另一个指标）整条不在 system 里：知识段把它去掉，表目录里也没有指标名
+    expect(system).not.toContain('revenue_created');
+  });
+
+  it('所选口径伪造（标识不在候选里）、词不在歧义组里、同一个词选两次都按过期返回 stale（#1627），不调模型、不写审计', async () => {
+    const { received } = modelWrites('SELECT 1 AS stale_pick');
+    const before = (await audits('workbench.ai_drafted')).length;
+    const amb = {
+      groups: [{ term: '营收', candidates: [
+        { id: 'metric:revenue_created', name: 'revenue_created' }, { id: 'metric:revenue_paid', name: 'revenue_paid' },
+      ] }],
+    };
+
+    expect(await draftWorkbenchSql(await analyst(), '按月看营收', undefined, [{ term: '营收', entryId: 'metric:nope' }]))
+      .toEqual({ ambiguity: amb, stale: true });
+    expect(await draftWorkbenchSql(await analyst(), '按月看营收', undefined, [{ term: '别的话', entryId: 'metric:revenue_paid' }]))
+      .toEqual({ ambiguity: amb, stale: true });
+    expect(await draftWorkbenchSql(await analyst(), '按月看营收', undefined, [
+      { term: '营收', entryId: 'metric:revenue_created' }, { term: '营收', entryId: 'metric:revenue_paid' },
+    ])).toEqual({ ambiguity: amb, stale: true });
     expect(received).toEqual([]); // 没有调模型
     expect((await audits('workbench.ai_drafted')).length).toBe(before); // 没有起草，不写审计
   });

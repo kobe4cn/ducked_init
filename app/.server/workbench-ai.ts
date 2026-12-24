@@ -29,7 +29,7 @@ import { ALL_SENSITIVE } from './pipeline/sql-refs';
 import { checkDraftedSql, listCatalog, runQuery, WorkbenchError, type CatalogEntry, type QueryOutcome, type WorkbenchCatalog } from './workbench';
 import { draftAmbiguityOf, type DraftAmbiguity } from './catalog/draft-search';
 import { knowledgeContext } from './catalog/knowledge-context';
-import { knowledgeBlock } from './workbench-knowledge';
+import { knowledgeBlock, RANK_LIMIT } from './workbench-knowledge';
 import { SNAPSHOT_TABLE } from './pipeline/task-contracts';
 import { templateOfKind } from './pipeline/templates';
 import { samplesAllowed } from './model-provider';
@@ -170,8 +170,12 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
 
 /**
  * 按需求起草一条工作台 SQL，通过白名单校验后返回，不执行（ADR-0043）。
- * 需求里的词能对上多个口径不同的条目、又没有生效的默认指向时（#1626），不调模型，返回 { ambiguity }（待选的歧义组），
- * 也不写审计；检索回退（投影不可用）或词有默认指向时不打断，照常起草。
+ * 需求里的词能对上多个口径不同的条目、又没有生效的默认指向时（#1626），不调模型，返回 { ambiguity }（待选的歧义组），也不写审计；
+ * 此时带了 chosen（成员为歧义词点选的口径，#1627）就先核对：词集合必须与歧义组完全相同（同一个词出现两次也算无效）、
+ * 每个标识都在该组的候选里，不通过按「过期」返回 { ambiguity, stale: true }（状态码 400 由调用方给），同样不调模型、不写审计；
+ * 通过则按所选口径起草——提示里带「成员已选」行、没被选的候选条目不进知识段（knowledgeBlock）。
+ * 重新检索后已经没有歧义（如期间设了默认指向、需求改得不再歧义）时忽略 chosen，照常起草；检索回退（投影不可用）或词有默认指向时也不打断。
+ * chosen 只带词与标识：名称与同组其他候选由服务端从算出的候选里取，不信表单。
  * 需求为空或超过 MAX_REQUEST 字时 400；没配置模型服务时 409（都不发请求）；模型失败或 SQL 没通过校验时 422（没通过时审计 valid: false）；
  * 客户端中止（signal）时 422，不写任何审计（回复到手也一样，#1250）；
  * 模型判断做不到时 422，报错就是它给的原因（截到 MAX_UNSUPPORTED 字），审计 { unsupported: true }，不记原因（可能复述需求）；
@@ -179,8 +183,12 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
  * 模型给了口径假设时带 notes（去掉空白条，最多 MAX_NOTES 条、每条截到 MAX_NOTE 字，没有就不带这个键），notes 不进审计。
  * 两个分支用 'ambiguity' in r 区分（不加 kind 字段：测试里的 toEqual 依赖现有形状）
  */
-export type WorkbenchDraftResult = { sql: string; catalogTruncated: boolean; notes?: string[] } | { ambiguity: DraftAmbiguity };
-export async function draftWorkbenchSql(actor: CurrentMember, request: string, signal?: AbortSignal): Promise<WorkbenchDraftResult> {
+export type WorkbenchDraftResult =
+  | { sql: string; catalogTruncated: boolean; notes?: string[] }
+  | { ambiguity: DraftAmbiguity; stale?: true };
+export async function draftWorkbenchSql(
+  actor: CurrentMember, request: string, signal?: AbortSignal, chosen?: { term: string; entryId: string }[],
+): Promise<WorkbenchDraftResult> {
   // 整个入口包进 withLlmContext（#1257）：这次操作里的模型调用在 llm_calls 里记发起人、共用一个 turn_id（不发请求的分支不受影响）
   return withLlmContext({ actorEmail: actor.email }, async () => {
     assertCan(actor, 'sandbox');
@@ -190,19 +198,35 @@ export async function draftWorkbenchSql(actor: CurrentMember, request: string, s
     if (!(await resolveProvider(tenantId))) throw new WorkbenchAiError('未配置模型服务：请让租户管理员在「模型服务」页配置，或由平台配置默认模型服务', 409);
     try {
       const catalog = await listCatalog(actor);
-      // 只检索一次（#1626）：歧义判定与业务知识段共用这一次知识上下文（原来 workbenchKnowledge 自己查，这里接过来）。
-      // limit 20 是 workbench-knowledge.ts 的 RANK_LIMIT（没导出，写死在这里，#1627 统一）；检索可能调 embedding，
-      // 已在 withLlmContext 内、resolveProvider 之后。有歧义（没有回退、词没有生效的默认指向）就先停下：不调模型、不写审计
-      const ctx = await knowledgeContext(actor, request, { limit: 20, capabilities: false });
+      // 只检索一次（#1626）：歧义判定与业务知识段共用这一次知识上下文（limit 是 workbench-knowledge 的 RANK_LIMIT，#1627 统一）。
+      // 检索可能调 embedding，已在 withLlmContext 内、resolveProvider 之后。有歧义（没有回退、词没有生效的默认指向）就先停下：
+      // 没传选择时返回待选组（不调模型、不写审计，#1626）；传了选择先核对（#1627），不通过按「过期」返回，同样不调模型、不写审计
+      const ctx = await knowledgeContext(actor, request, { limit: RANK_LIMIT, capabilities: false });
       const ambiguity = draftAmbiguityOf(ctx);
-      if (ambiguity) return { ambiguity };
+      if (ambiguity) {
+        if (!chosen?.length) return { ambiguity };
+        // 词集合与歧义组完全相同（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
+        const groups = new Map(ambiguity.groups.map(g => [g.term, g]));
+        const ok = chosen.length === ambiguity.groups.length && new Set(chosen.map(c => c.term)).size === chosen.length
+          && chosen.every(c => groups.get(c.term)?.candidates.some(d => d.id === c.entryId));
+        if (!ok) return { ambiguity, stale: true };
+      }
       const { lines, refs } = await goldSnapshots(tenantId, catalog.gold);
       const { text, truncated } = catalogText(catalog, lines);
-      // 业务知识段（#1602）：在目录之后单独一节，表名只认 listCatalog 列出的 silver / gold 表；投影不可用或没有命中时为空
-      const knowledge = ctx.fallback || !ctx.ranked.length ? '' : knowledgeBlock(ctx, {
-        silver: new Map(catalog.silver.map(t => [t.name, t.ref])),
-        gold: refs,
-      });
+      const tables = { silver: new Map(catalog.silver.map(t => [t.name, t.ref])), gold: refs };
+      // 业务知识段（#1602）：在目录之后单独一节，表名只认 listCatalog 列出的 silver / gold 表；投影不可用或没有命中时为空。
+      // 带所选口径（#1627）时总是排段（不算回退短路：候选条目被选走了也要留「成员已选」行；有歧义时 fallback 一定为 false，见 draft-search.ts），
+      // 名称与同组其他候选取服务端算出的候选，不信表单
+      const picked = ambiguity && chosen?.length
+        ? ambiguity.groups.map(g => {
+            const pick = chosen.find(c => c.term === g.term)!;
+            const entry = g.candidates.find(d => d.id === pick.entryId)!;
+            return { term: g.term, entryId: entry.id, name: entry.name, others: g.candidates.filter(d => d.id !== entry.id).map(d => d.id) };
+          })
+        : undefined;
+      const knowledge = picked
+        ? knowledgeBlock(ctx, tables, undefined, picked)
+        : ctx.fallback || !ctx.ranked.length ? '' : knowledgeBlock(ctx, tables);
       let output: { sql?: string; unsupported?: string; notes?: unknown[] };
       try {
         output = await chatJson<{ sql?: string; unsupported?: string; notes?: unknown[] }>(tenantId, 'workbench_draft', draftMessages(request, text, knowledge), WORKBENCH_DRAFT_SCHEMA, { signal });

@@ -181,11 +181,67 @@ describe('AI 起草', () => {
     expect(html).toContain('这些词有多种理解');
     expect(html).toContain('revenue_created');
     expect(html).toContain('revenue_paid');
-    expect(html).toContain('这些词对应多个口径不同的条目，AI 没有起草');
+    expect(html).toContain('选好每个词的口径后再点「AI 起草」');
     // 编辑框里原来的 SQL 不变（没带 draftId，key 不换），需求原文仍在输入框里
     expect(html).toMatch(/<textarea[^>]*name="sql"[^>]*>SELECT 1<\/textarea>/);
     expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>按月看营收<\/textarea>/);
     expect(html).not.toContain('data-drafted');
+    expect(received).toEqual([]); // 没有调模型
+  });
+
+  /** 种两个窗口字段不同的已发布指标、别名都是同一个词（照上面「营收」用例的种法）；每个用例换一个词，避免互相影响、单独跑也能过 */
+  const seedAmbiguity = async (anEmail: string, deEmail: string, alias: string, keys: [string, string][]) => {
+    const me = await memberOf(acme, anEmail, 'analyst');
+    const reviewer = await memberOf(acme, deEmail);
+    const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+    for (const [key, field] of keys) {
+      await createDefinition(me, 'metric', key, windowed(field));
+      await publishDefinition(reviewer, 'metric', key, 1);
+      await addAlias(me, { targetId: `metric:${key}`, alias });
+    }
+    return loginAs(app, anEmail);
+  };
+
+  it('歧义候选列成单选（#1627）：不选就提交 400 并重新列出候选；选中后按所选口径起草，需求原文仍在输入框里', async () => {
+    const analyst = await seedAmbiguity('an-ai-pick@acme.com', 'de-ai-pick@acme.com', '成交额', [['revenue_web', 'created_at'], ['revenue_app', 'paid_at']]);
+    platformDefault();
+    const draft = 'SELECT count(*) AS picked_n FROM silver.customer';
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ sql: draft }));
+
+    // 候选列出来了但不选就点「AI 起草」：每组 radio 前的隐藏空值也提交（choice:成交额=），400、重新列出候选、提示重新选择，模型没被调用
+    const none = await analyst.post('/workbench', { intent: 'draft', request: '按月看成交额', sql: 'SELECT 1', 'choice:成交额': '' });
+    expect(none.status).toBe(400);
+    const noneHtml = await none.text();
+    expect(noneHtml).toContain('data-ambiguity');
+    expect(noneHtml).toContain('type="radio"');
+    expect(noneHtml).toContain('name="choice:成交额"');
+    expect(noneHtml).toContain('value="metric:revenue_web"');
+    expect(noneHtml).toContain('所选口径已失效或不在候选里，请重新选择');
+    expect(received).toEqual([]);
+
+    // 选中 revenue_web 再提交：草稿填进编辑框（带 draftId），需求原文还在输入框里
+    const res = await analyst.post('/workbench', { intent: 'draft', request: '按月看成交额', sql: 'SELECT 1', 'choice:成交额': 'metric:revenue_web' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toMatch(/<textarea[^>]*name="sql"[^>]*>SELECT count\(\*\) AS picked_n FROM silver.customer<\/textarea>/);
+    expect(html).toContain('data-drafted');
+    expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>按月看成交额<\/textarea>/);
+    expect(received).toHaveLength(1); // 第二次才调了模型
+  });
+
+  it('伪造的所选口径（标识不在候选里）报 400（#1627）：重新列出候选并提示重新选择，编辑框与需求不变，模型没被调用', async () => {
+    const analyst = await seedAmbiguity('an-ai-stale@acme.com', 'de-ai-stale@acme.com', '流水', [['revenue_ios', 'created_at'], ['revenue_android', 'paid_at']]);
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ sql: 'SELECT 2' }));
+
+    const res = await analyst.post('/workbench', { intent: 'draft', request: '按月看流水', sql: 'SELECT 1', 'choice:流水': 'metric:nonexistent' });
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain('data-ambiguity');
+    expect(html).toContain('type="radio"');
+    expect(html).toContain('所选口径已失效或不在候选里，请重新选择');
+    expect(html).toMatch(/<textarea[^>]*name="sql"[^>]*>SELECT 1<\/textarea>/);
+    expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>按月看流水<\/textarea>/);
     expect(received).toEqual([]); // 没有调模型
   });
 });
