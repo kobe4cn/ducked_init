@@ -1,0 +1,145 @@
+// app/.server/knowledge/concepts.ts —— 业务概念（ADR-0063，#1605）：租户自己的说法（如「高价值客户」）与它的定义，及关联的目录条目
+// （entity:x、field:e.f、metric:k、tag:k）。只加和停用、不改行：修改是停用旧行、插入同 concept_id 的新行，旧版本留在表里；
+// 目录标识以后用 concept:<concept_id>，本票只做存储与服务端函数，不进目录、没有页面。based_on 与别名同口径（basis.ts）：
+// 关联的指标与标签存当前已发布版本 YAML 的摘要，实体与字段没有依据、也不参与需复核判定；读时与 currentBases 比较，
+// 依据变了或不在了就是需复核。一律限定在操作者所属租户内
+import { randomUUID } from 'node:crypto';
+import { and, eq, isNull, ne, sql } from 'drizzle-orm';
+import { assertCan } from '../access';
+import { recordAudit, type Tx } from '../audit';
+import type { CurrentMember } from '../auth';
+import { catalogTx } from '../catalog/tx';
+import { getDb } from '../db/client';
+import { knowledgeConcepts } from '../db/schema';
+import { UUID } from '../tenants';
+import { cmpName } from '../../lib/compare';
+import { assertTarget, basisOf, type Basis, KnowledgeError } from './basis';
+import { assertCanTouchKnowledge } from './guards';
+
+/** 名称与定义的长度上限、关联条目的个数上限（ADR-0063） */
+export const CONCEPT_NAME_MAX_LENGTH = 30;
+export const CONCEPT_DEFINITION_MAX_LENGTH = 500;
+export const CONCEPT_RELATED_MAX = 10;
+
+/** 一行业务概念（一个版本） */
+export type Concept = typeof knowledgeConcepts.$inferSelect;
+
+export interface ConceptInput { conceptId?: string; name: string; definition?: string | null; relatedIds: string[] }
+
+/** 校验并规范化输入：名称去空白后 1–30 字，定义最多 500 字，关联最多 10 个；没有关联指标或标签时定义必填（没有它们，概念只剩说法没有可依据的内容） */
+function validated({ name, definition, relatedIds }: ConceptInput): { name: string; definition: string | null; relatedIds: string[] } {
+  const trimmedName = name.trim();
+  const nameLength = [...trimmedName].length;
+  if (nameLength < 1 || nameLength > CONCEPT_NAME_MAX_LENGTH) throw new KnowledgeError(`概念名称去掉首尾空白后要 1–${CONCEPT_NAME_MAX_LENGTH} 字`);
+  const trimmedDefinition = definition?.trim() ?? '';
+  if ([...trimmedDefinition].length > CONCEPT_DEFINITION_MAX_LENGTH) throw new KnowledgeError(`定义最多 ${CONCEPT_DEFINITION_MAX_LENGTH} 字`);
+  if (relatedIds.length > CONCEPT_RELATED_MAX) throw new KnowledgeError(`最多关联 ${CONCEPT_RELATED_MAX} 个条目`);
+  const hasMetricOrTag = relatedIds.some(id => /^(metric|tag):/.test(id));
+  if (!hasMetricOrTag && !trimmedDefinition) throw new KnowledgeError('没有关联指标或标签时必须填写定义');
+  return { name: trimmedName, definition: trimmedDefinition || null, relatedIds };
+}
+
+/** 锁住本租户一个概念当前未停用的行（FOR UPDATE，并发互斥）；conceptId 不是 UUID、不存在或别的租户的返回 undefined */
+async function lockActiveConcept(tx: Tx, tenantId: string, conceptId: string): Promise<Concept | undefined> {
+  if (!UUID.test(conceptId)) return undefined;
+  const [row] = await tx.select().from(knowledgeConcepts).where(and(
+    eq(knowledgeConcepts.tenantId, tenantId), eq(knowledgeConcepts.conceptId, conceptId), isNull(knowledgeConcepts.retiredAt),
+  )).for('update');
+  return row;
+}
+
+/** 概念的依据摘要：每个关联条目的依据合在一起（实体与字段没有依据，basisOf 返回空数组） */
+async function basedOnOf(tx: Tx, tenantId: string, relatedIds: string[]): Promise<Basis[]> {
+  const out: Basis[] = [];
+  for (const id of relatedIds) out.push(...await basisOf(tx, tenantId, id));
+  return out;
+}
+
+async function saveConceptRow(tx: Tx, actor: CurrentMember, input: ConceptInput): Promise<{ conceptId: string }> {
+  const tenantId = actor.tenant.id;
+  const { name, definition, relatedIds } = validated(input);
+  let previous: Concept | undefined;
+  if (input.conceptId !== undefined) {
+    previous = await lockActiveConcept(tx, tenantId, input.conceptId);
+    if (!previous) throw new KnowledgeError('没有这个业务概念');
+  }
+  // 同租户内未停用的不能重名（不分大小写）；修改自己时不和自己比。并发撞唯一索引由 rethrowDuplicateConcept 兜底
+  const [dup] = await tx.select({ id: knowledgeConcepts.id }).from(knowledgeConcepts).where(and(
+    eq(knowledgeConcepts.tenantId, tenantId),
+    sql`lower(${knowledgeConcepts.name}) = lower(${name})`,
+    isNull(knowledgeConcepts.retiredAt),
+    ...(previous ? [ne(knowledgeConcepts.conceptId, previous.conceptId)] : []),
+  ));
+  if (dup) throw new KnowledgeError(`已有同名的业务概念「${name}」`);
+  for (const id of relatedIds) await assertTarget(tx, tenantId, id);
+  const conceptId = previous?.conceptId ?? randomUUID();
+  if (previous) {
+    await tx.update(knowledgeConcepts)
+      .set({ retiredAt: new Date(), retiredByEmail: actor.email })
+      .where(eq(knowledgeConcepts.id, previous.id));
+  }
+  const [row] = await tx.insert(knowledgeConcepts).values({
+    tenantId, conceptId, name, definition, relatedIds,
+    basedOn: await basedOnOf(tx, tenantId, relatedIds), createdByEmail: actor.email,
+  }).returning({ id: knowledgeConcepts.id });
+  await recordAudit(tx, {
+    tenantId, actor, action: 'concept.saved', targetType: 'knowledge', targetId: row!.id,
+    detail: { conceptId, name, relatedIds },
+  });
+  return { conceptId };
+}
+
+/**
+ * 新建或修改一个业务概念，返回概念的 concept_id（各版本相同，目录标识以后用 concept:<concept_id>）。
+ * 修改（带 conceptId）是停用旧行、插入新行，旧版本留在表里。需要 definitions:draft（ADR-0046 的生效规则）。
+ * 并发保存同名概念时撞唯一索引（23505），改写成 400、整个事务回滚
+ */
+export async function saveConcept(actor: CurrentMember, input: ConceptInput): Promise<{ conceptId: string }> {
+  assertCan(actor, 'definitions:draft');
+  try {
+    return await catalogTx(actor.tenant.id, tx => saveConceptRow(tx, actor, input));
+  } catch (e) {
+    rethrowDuplicateConcept(e);
+  }
+}
+
+/**
+ * 停用一个业务概念：当前未停用的行带 retired_at 与 retired_by_email，旧版本（已停用的行）不动。
+ * 权限与保存一致（definitions:draft）。已停用、不存在、别的租户或不是 UUID 的 conceptId 都 400
+ */
+export async function retireConcept(actor: CurrentMember, conceptId: string): Promise<void> {
+  assertCanTouchKnowledge(actor);
+  const tenantId = actor.tenant.id;
+  await catalogTx(tenantId, async tx => {
+    const row = await lockActiveConcept(tx, tenantId, conceptId);
+    if (!row) {
+      // 已停用与不存在分开说（与 term-default 同口径）；不是 UUID、别的租户的都当不存在
+      const [any] = UUID.test(conceptId) ? await tx.select({ id: knowledgeConcepts.id }).from(knowledgeConcepts)
+        .where(and(eq(knowledgeConcepts.tenantId, tenantId), eq(knowledgeConcepts.conceptId, conceptId))) : [];
+      throw new KnowledgeError(any ? '业务概念已停用' : '没有这个业务概念');
+    }
+    assertCan(actor, 'definitions:draft');
+    await tx.update(knowledgeConcepts).set({ retiredAt: new Date(), retiredByEmail: actor.email }).where(eq(knowledgeConcepts.id, row.id));
+    await recordAudit(tx, {
+      tenantId, actor, action: 'concept.retired', targetType: 'knowledge', targetId: row.id,
+      detail: { conceptId: row.conceptId, name: row.name, relatedIds: row.relatedIds },
+    });
+  });
+}
+
+/** 本租户当前有效的业务概念（retiredAt is null），按名称排序（ADR-0045），每个概念带是否需复核 */
+export async function listConcepts(db: Tx | ReturnType<typeof getDb>, tenantId: string): Promise<(Concept & { needsReview: boolean })[]> {
+  const rows = await db.select().from(knowledgeConcepts)
+    .where(and(eq(knowledgeConcepts.tenantId, tenantId), isNull(knowledgeConcepts.retiredAt)));
+  return rows.map(c => ({ ...c, needsReview: false })).sort((a, b) => cmpName(a.name, b.name));
+}
+
+/** 唯一索引冲突（PG 23505；drizzle 可能把它包在 cause 里），与 guards.ts 的判定相同（本票不改那个文件） */
+const isUniqueViolation = (e: unknown) => (e as { code?: string } | null)?.code === '23505'
+  || (e as { cause?: { code?: string } } | null)?.cause?.code === '23505';
+
+/** 并发保存同名业务概念时唯一索引兜底：23505 改写成 400，其他错误原样抛出 */
+export function rethrowDuplicateConcept(e: unknown): never {
+  if (isUniqueViolation(e)) throw new KnowledgeError('已有同名的业务概念，请重试');
+  throw e;
+}
