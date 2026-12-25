@@ -29,8 +29,11 @@ export function hasNumericCondition(query: string): boolean {
 const MEMBER_SUFFIXES = ['', '客户', '会员', '用户', '人群'];
 
 /** 一个条目里能与词相等的名称与别名：指标 / 标签的中文名在 aliases 里（需复核的别名照常生效），模板只看 name（label），概念只看 name（没有别名） */
-const nameCandidates = (e: CatalogEntry): string[] =>
-  e.kind === 'metric' || e.kind === 'tag' ? [e.name, ...(e.knowledge?.aliases ?? [])] : e.kind === 'concept' || e.kind === 'template' ? [e.name] : [];
+function nameCandidates(e: CatalogEntry): string[] {
+  if (e.kind === 'metric' || e.kind === 'tag') return [e.name, ...(e.knowledge?.aliases ?? [])];
+  if (e.kind === 'concept' || e.kind === 'template') return [e.name];
+  return [];
+}
 
 /** 这次放进知识上下文的条目与实体业务说明里，哪些词算有了定义（#1614 的判定第 2、4 条）：
  *  - 名称或别名与词（或词加客户 / 会员 / 用户 / 人群）相等；概念需复核或定义为空时不算（需复核的业务概念按没有定义处理）；

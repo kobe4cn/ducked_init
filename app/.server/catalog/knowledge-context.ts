@@ -27,7 +27,7 @@ export interface KnowledgeContext {
   catalog: Catalog; ranked: Ranked[]; fallback: boolean;
   ambiguity: Ambiguity;
   notes: Map<string, string>;
-  chain: { text: string; entries: ChainEntry[] };
+  chain: { text: string; entries: ChainEntry[]; dropped: string[] };
   missing: MissingTerm[];
   supplement: Ranked[];
 }
