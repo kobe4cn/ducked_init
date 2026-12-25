@@ -4,13 +4,17 @@
 // capabilities: false 时多取 CAPABILITIES.length 条、去掉能力条目、截到 limit，然后才判歧义（起草现在的顺序）。
 // 多跳（#1657）：只在 opts.chain 时按租户 knowledge_max_hops 展开（expandChain，ADR-0063 多跳一节），ranked 里的条目不重复、不参与歧义判定；
 // 不传 chain（起草、工作台）的调用方结果不变。
+// 缺失判定与定向补检索（#1614）：主检索不回退时按词表认原话里缺的必备口径（missingTerms），缺了用缺的词再检索一次单独放进 supplement
+// （不并进 ranked、不参与歧义判定），补到的不再缺失；投影回退时两个新字段都是空。
 // 助手与起草改用它之后的行为不变分别由 assistant.test.ts（候选块与原话歧义）与 draft-search.test.ts（条目顺序与歧义提示）不改断言地钉住
 import { eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CurrentMember } from '../../app/.server/auth';
 import { addAlias } from '../../app/.server/knowledge/aliases';
+import { saveConcept } from '../../app/.server/knowledge/concepts';
 import { saveBusinessNote } from '../../app/.server/business-notes';
 import { knowledgeContext } from '../../app/.server/catalog/knowledge-context';
+import * as rankModule from '../../app/.server/catalog/rank';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { tenants } from '../../app/.server/db/schema';
 import { createDefinition, publishDefinition } from '../../app/.server/dsl-definitions';
@@ -103,5 +107,37 @@ describe('知识上下文公共模块', () => {
     const ctx = await knowledgeContext(analyst, '销售额', { chain: true });
     expect(ctx.chain).toEqual({ text: '', entries: [], dropped: [] });
     expect(ctx.ranked.some(r => r.entry.id === 'metric:order_amount')).toBe(true);
+  });
+
+  it('缺必备口径：原话里的词表词在放进上下文的条目与业务说明里都没有定义时，missing 列出它；补检索补不到就是 undefined（#1614）', async () => {
+    const { analyst } = await setup();
+    const ctx = await knowledgeContext(analyst, '忠诚会员的订单金额', { chain: true });
+    // 目录里没有任何能定义「忠诚」的条目（名称 / 别名 / 标签取值 / 业务说明），缺的词按原话里的词列出
+    expect(ctx.missing).toEqual([{ term: '忠诚', reason: 'undefined' }]);
+    // 定向补检索（只用缺的词、limit 10）也没有补到能定义它的条目
+    expect(ctx.supplement).toEqual([]);
+    // 补检索不并进 ranked（本票不改各入口的行为）
+    expect(ctx.ranked.every(r => !r.entry.id.startsWith('concept:'))).toBe(true);
+  });
+
+  it('补检索补到定义：主检索（limit 1）没放进上下文的概念，用缺的词再检索一次补到——missing 不再列、supplement 有它、ranked 没有（#1614）', async () => {
+    const { analyst } = await setup();
+    // 概念叫「高潜会员」：原话说的是「高潜客户」，概念名称不是原话的子串，吃不到名称一路的高分，只有「高潜」这个关键词的重叠
+    const { conceptId } = await saveConcept(analyst, { name: '高潜会员', definition: '复购频次上升明显的人群', relatedIds: ['entity:order'] });
+    // 原话很长、limit 1：主检索只放得下一条（字段条目吃的词更多），概念进不了 ranked，按放进上下文的条目判它缺
+    const ctx = await knowledgeContext(analyst, '高潜客户的订单金额合计与渠道分布', { chain: true, limit: 1 });
+    expect(ctx.ranked.map(r => r.entry.id)).not.toContain(`concept:${conceptId}`);
+    // 补到的词不再缺失，单独放进 supplement
+    expect(ctx.missing).toEqual([]);
+    expect(ctx.supplement.map(r => r.entry.id)).toContain(`concept:${conceptId}`);
+  });
+
+  it('投影回退时缺失判定整个不做：missing 与 supplement 都是空（#1614）', async () => {
+    const { analyst } = await setup();
+    vi.spyOn(rankModule, 'rank').mockImplementation(() => { throw new Error('boom'); });
+    const ctx = await knowledgeContext(analyst, '忠诚会员的订单金额');
+    expect(ctx.fallback).toBe(true);
+    expect(ctx.missing).toEqual([]);
+    expect(ctx.supplement).toEqual([]);
   });
 });
