@@ -9,6 +9,8 @@
 // 块里实际展示的条目记进 retrieved / shown——模型不调检索工具也能直接提交引用这些候选的计划；每轮新建一个检索候选集合（ToolCtx.retrieved）
 // 传给每次工具调用，validate_plan 只认平台候选、本轮 catalog_search / catalog_expand 返回过的条目
 // 与对话里最近一份计划引用过的条目（#1179，一轮开始时用 planRetrievedIds(priorPlan) 预先填入）；
+// 多跳段（ADR-0063 多跳一节，#1657）：候选之后、prior_plan 之前另拼一段沿定义依赖 / 实体关系 / 概念关联逐跳展开的条目（knowledgeContext 按
+// 租户 knowledge_max_hops 做，跳数 0 没有），同样记进 retrieved / shown，模型可以直接引用交给 validate_plan；起草与工作台不做多跳
 // 本轮校验过的最后一份结构合法的计划（ToolCtx.plan）随答复返回、由路由存进对话，对话里最近一份作为 priorPlan 带进下一轮：
 // 它的摘要（不含 rationale 与步骤）拼在系统提示末尾，模型沿用它时不必重新检索；存草稿 / 填工作台前照旧对当前目录重新校验
 // 本轮 prefill_workbench 通过校验的 SQL（ToolCtx.workbenchSql）随答复返回；本轮最后一次 catalog_search 判为歧义的追问候选（ToolCtx.choices，⑥-3）也随答复返回；
@@ -215,7 +217,7 @@ function assistantAbilities(role: Role): string {
   ].join('');
 }
 
-const systemPrompt = (page: AssistantPage, role: Role, priorPlan?: AnalysisPlan, candidates?: string) => [
+const systemPrompt = (page: AssistantPage, role: Role, priorPlan?: AnalysisPlan, candidates?: string, chain?: string) => [
   '你是本租户 CRM 数据分析平台的数据助手，用中文回答成员的问题。',
   assistantAbilities(role),
   ...memberLimits(role),
@@ -232,6 +234,8 @@ const systemPrompt = (page: AssistantPage, role: Role, priorPlan?: AnalysisPlan,
   `成员当前在页面 ${clip(page.path)}「${clip(page.title)}」。`,
   // 候选块拼在 prior_plan 之前：「request 超长」的用例从 prior_plan: 起切、断言长度不超过 MAX_PLAN_SUMMARY，候选块不能跟在它后面
   ...(candidates ? [candidates] : []),
+  // 多跳段（#1657）跟在候选块之后、prior_plan 之前：同样不挤占候选块 2000 token 的上限，也不被 prior_plan: 的切分断言算进去
+  ...(chain ? [chain] : []),
   ...(priorPlan ? [planSummary(priorPlan)] : []),
 ].join('\n');
 
@@ -363,10 +367,18 @@ export async function assistantTurn(
         (ctx.shown ??= new Map()).set(r.entry.id, semanticHash(r.entry));
       }
     }
+    // 多跳段（#1657，ADR-0063）：段里的条目与候选一样记进 retrieved / shown——模型不检索、直接引用交给 validate_plan 照样有效（shown 补抄错的哈希）；
+    // 必须在 preloaded 之前：多跳与平台候选同属预填，「本轮检索过」（#1441）的判断只看工具调用新加的，不算多跳
+    if (search) {
+      for (const c of search.chain.entries) {
+        ctx.retrieved.add(c.entry.id);
+        (ctx.shown ??= new Map()).set(c.entry.id, semanticHash(c.entry));
+      }
+    }
     // 「本轮检索过」的判断（#1441）：开局从 priorPlan 预填与平台候选都不算（AC 的预填口径），只看这轮工具调用新加的（catalog_search / catalog_expand 会写）
     const preloaded = ctx.retrieved.size;
     const messages: LlmMessage[] = [
-      { role: 'system', content: systemPrompt(page, actor.role, priorPlan, candidates?.text) },
+      { role: 'system', content: systemPrompt(page, actor.role, priorPlan, candidates?.text, search?.chain.text || undefined) },
       ...history.map(m => (m.source === 'interpretation' ? { role: 'user' as const, content: wrapInterpretation(m.content) } : { role: m.role, content: m.content })),
     ];
     // 经助手的操作在审计里注明（只加在这里传给工具的 actor 上）
