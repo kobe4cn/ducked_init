@@ -68,7 +68,7 @@ describe('英文界面：数据源连接参数表单', () => {
     expect(upload).toContain('Cannot be changed after upload');
     const uploadNew = render('en', createElement(SourceFields, { kind: 'upload', values: {} }));
     expect(uploadNew).not.toMatch(/[一-鿿]/);
-    expect(uploadNew).toContain('CSV file');
+    expect(uploadNew).toContain('File (CSV / Excel / Parquet)');
   });
 });
 

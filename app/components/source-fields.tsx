@@ -160,8 +160,8 @@ export function SourceFields({ kind, values, editing = false }: { kind: SourceKi
             hint={editing ? t('上传后不能修改') : t('小写字母、数字与下划线，以字母开头')} placeholder={t('如：signups')} />
           {!editing && (
             <Field>
-              <FieldLabel htmlFor="source-file">{t('CSV 文件')}</FieldLabel>
-              <Input id="source-file" name="file" type="file" accept=".csv" required />
+              <FieldLabel htmlFor="source-file">{t('文件（CSV / Excel / Parquet）')}</FieldLabel>
+              <Input id="source-file" name="file" type="file" accept=".csv,.parquet,.xlsx" required />
               <FieldDescription>{t('UTF-8 或 GBK 编码；点「预览」可以确认或修改分隔符、表头与列类型')}</FieldDescription>
             </Field>
           )}
