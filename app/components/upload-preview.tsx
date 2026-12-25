@@ -137,10 +137,13 @@ export function UploadPreview() {
                   </Field>
                 </>
               )}
-              <Field orientation="horizontal" className="mt-7">
+              {/* xlsx 的说明文字跟在复选框后面；独占整行，不然 flex 会把中文标签挤成一列一个字 */}
+              <Field orientation="horizontal" className={result.format === 'xlsx' ? 'col-span-full mt-7' : 'mt-7'}>
                 <input type="checkbox" id="preview-header" className="size-4" checked={header} onChange={e => changeStructure({ header: e.target.checked })} />
-                <FieldLabel htmlFor="preview-header">{t('第一行是表头')}</FieldLabel>
-                {result.format === 'xlsx' && <span className="text-sm text-slate-500">{t('Excel 只读第一个工作表')}</span>}
+                <FieldLabel htmlFor="preview-header" className={result.format === 'xlsx' ? 'whitespace-nowrap' : undefined}>
+                  {t('第一行是表头')}
+                </FieldLabel>
+                {result.format === 'xlsx' && <span className="whitespace-nowrap text-sm text-slate-500">{t('Excel 只读第一个工作表')}</span>}
               </Field>
               {result.format === 'csv' && (
                 <Field>
