@@ -10,14 +10,14 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { sources, tasks } from '../../app/.server/db/schema';
 import { createDispatcher } from '../../app/.server/pipeline/dispatcher';
-import { loadExcel, openSource, uploadReader } from '../../app/.server/pipeline/source-engine';
+import { loadExcel, openSource, uploadReader, type UploadReadOptions } from '../../app/.server/pipeline/source-engine';
 import { loadSourceSpec, parseUploadOptions } from '../../app/.server/source-config';
 import { confirmKey, confirmWatermark, getSource, registerSource, SourceError, testSource, updateSource } from '../../app/.server/sources';
 import { bronzeSchema } from '../../app/.server/pipeline/sync-engine';
 import { syncSource } from '../../app/.server/source-sync';
 import { tenantPiiSalt } from '../../app/.server/secrets';
 import { claimNextTask, enqueueTask, finishTask } from '../../app/.server/tasks';
-import { decodeUpload, previewUpload, storeUpload, UPLOAD_TABLE_RULE } from '../../app/.server/uploads';
+import { decodeUpload, previewUpload, storeUpload, UPLOAD_TABLE_RULE, uploadOptionsFor } from '../../app/.server/uploads';
 import { resetDb } from '../http/harness';
 import { dbNameOf } from '../setup-env';
 import { memberOf, newTenant, onLake, publish, selectAllTables, silver } from './fixtures';
@@ -536,6 +536,107 @@ describe('文件上传数据源', () => {
     const cols = await onLake<{ column_name: string; column_type: string }>(acme, `DESCRIBE "${bronzeSchema(id)}"."signups"`);
     // 原始层在源列之后还有 _op / _commit_ts 等平台列，只比源列
     expect(cols.slice(0, typed.columns.length).map(c => ({ name: c.column_name, type: c.column_type }))).toEqual(typed.columns);
+  });
+
+  /** 进程内 DuckDB 生成样本文件再读成字节：预览走的是二进制 / 原文，样本要真实（COPY 的列类型原样进预览） */
+  async function uploadSampleBytes(sql: string, name: string): Promise<Uint8Array> {
+    const tmp = await mkdtemp(join(tmpdir(), 'crm-preview-sample-'));
+    try {
+      const instance = await DuckDBInstance.create(':memory:');
+      const con = await instance.connect();
+      await con.run(sql.replaceAll('__SAMPLE__', join(tmp, name)));
+      const bytes = await readFile(join(tmp, name));
+      con.closeSync();
+      instance.closeSync();
+      return bytes;
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  const SAMPLE_25 = `SELECT i::BIGINT AS id, '客户' || i AS name, DATE '2026-10-01' + i::INTEGER AS d FROM range(1, 26) t(i)`;
+
+  it('上传前预览 Parquet：返回文件自带的列名与 DuckDB 原始类型、前 20 行，没有编码 / 分隔符 / 表头 / 跳过行数；报错里的临时路径脱敏', async () => {
+    const bytes = await uploadSampleBytes(`COPY (${SAMPLE_25}) TO '__SAMPLE__' (FORMAT parquet)`, 'metrics.parquet');
+    const preview = await previewUpload(bytes, 'metrics', { format: 'parquet' });
+    expect(preview.format).toBe('parquet');
+    // parquet 没有可改的选项：csv 专有的识别结果都不给
+    expect(preview.encoding).toBeUndefined();
+    expect(preview.delim).toBeUndefined();
+    expect(preview.header).toBeUndefined();
+    expect(preview.skip).toBeUndefined();
+    expect(preview.columns).toEqual([
+      { name: 'id', type: 'BIGINT' },
+      { name: 'name', type: 'VARCHAR' },
+      { name: 'd', type: 'DATE' },
+    ]);
+    expect(preview.rows).toHaveLength(20);
+    // DuckDB 值对象按字符串显示（DATE 列），空值保持 null
+    expect(preview.rows[0]).toEqual(['1', '客户1', '2026-10-02']);
+    expect(preview.rows[19]).toEqual(['20', '客户20', '2026-10-21']);
+
+    // 不是 Parquet 的字节：400，DuckDB 报错里的临时文件绝对路径脱敏成 <表名>.<实际扩展名>
+    const bad = await previewUpload(new TextEncoder().encode('id\n1\n'), 'metrics', { format: 'parquet' }).catch(e => e);
+    expect(bad).toBeInstanceOf(SourceError);
+    expect(bad.status).toBe(400);
+    expect(bad.message).toContain('预览读不了这份文件');
+    expect(bad.message).toContain('<metrics.parquet>');
+    expect(bad.message).not.toContain(tmpdir());
+  });
+
+  it('上传前预览 xlsx（只读第一个工作表）：header 显式传，改了重新预览读到不同结果；excel 扩展装不上时 400', async () => {
+    const bytes = await uploadSampleBytes(`INSTALL excel; LOAD excel;
+      COPY (${SAMPLE_25}) TO '__SAMPLE__' (FORMAT xlsx, HEADER true)`, 'metrics.xlsx');
+
+    // 默认第一行是表头：列名与类型来自工作表，前 20 行是数据
+    const preview = await previewUpload(bytes, 'metrics', { format: 'xlsx' });
+    expect(preview.format).toBe('xlsx');
+    expect(preview.header).toBe(true);
+    expect(preview.encoding).toBeUndefined();
+    expect(preview.delim).toBeUndefined();
+    expect(preview.skip).toBeUndefined();
+    expect(preview.columns.map(c => c.name)).toEqual(['id', 'name', 'd']);
+    expect(preview.rows).toHaveLength(20);
+    expect(preview.rows[0]).toEqual(['1', '客户1', '2026-10-02']);
+
+    // 勾掉「第一行是表头」再预览：原列名那行当数据读，列名是 DuckDB 自动生成的
+    const noHeader = await previewUpload(bytes, 'metrics', { format: 'xlsx', header: false });
+    expect(noHeader.format).toBe('xlsx');
+    expect(noHeader.header).toBe(false);
+    expect(noHeader.columns.map(c => c.name)).not.toEqual(['id', 'name', 'd']);
+    expect(noHeader.rows[0]).toEqual(['id', 'name', 'd']);
+
+    // excel 扩展装不上：包成 400「预览读不了这份文件：无法加载 excel 扩展：…」（loadExcel 的报错文案另有用例锁住）
+    const boom = { run: async () => { throw new Error('network down'); } } as unknown as DuckDBConnection;
+    await expect(previewUpload(bytes, 'metrics', { format: 'xlsx' }, { loadExcel: () => loadExcel(boom) }))
+      .rejects.toThrow(/^预览读不了这份文件：无法加载 excel 扩展：network down$/);
+    // 装扩展在锁配置之前：普通 Error 同样被包成 400，而不是 500
+    const err = await previewUpload(bytes, 'metrics', { format: 'xlsx' }, { loadExcel: () => loadExcel(boom) }).catch(e => e);
+    expect(err).toBeInstanceOf(SourceError);
+    expect(err.status).toBe(400);
+  });
+
+  it('uploadOptionsFor 按文件扩展名补 / 核对 format：不一致 400；csv 带了 parquet / xlsx 的 format 也不一致', () => {
+    const file = (name: string) => new File(['id\n1\n'], name);
+    // csv 原样返回：没带选项返回 undefined
+    expect(uploadOptionsFor(file('signups.csv'))).toBeUndefined();
+    expect(uploadOptionsFor(file('signups.csv'), { delim: ';', header: true })).toEqual({ delim: ';', header: true });
+    // parquet / xlsx 缺省补上 format，带了一致的 format 原样带过去
+    expect(uploadOptionsFor(file('metrics.parquet'))).toEqual({ format: 'parquet' });
+    expect(uploadOptionsFor(file('metrics.xlsx'), {})).toEqual({ format: 'xlsx' });
+    expect(uploadOptionsFor(file('metrics.xlsx'), { format: 'xlsx', header: false })).toEqual({ format: 'xlsx', header: false });
+    // format 与扩展名不一致（含 csv 文件带了 parquet / xlsx 的 format）：400
+    const mismatches: [string, UploadReadOptions][] = [
+      ['metrics.parquet', { format: 'xlsx' }],
+      ['metrics.xlsx', { format: 'parquet' }],
+      ['signups.csv', { format: 'xlsx' }],
+    ];
+    for (const [name, opts] of mismatches) {
+      const err = (() => { try { return uploadOptionsFor(file(name), opts); } catch (e) { return e as SourceError; } })();
+      expect(err).toBeInstanceOf(SourceError);
+      expect((err as SourceError).message).toBe('读取选项的格式与文件扩展名不一致');
+      expect((err as SourceError).status).toBe(400);
+    }
   });
 
   it('GBK 编码的 CSV 登记时自动识别转成 UTF-8 存湖、审计记 gbk，发布映射后标准层有这些客户', async () => {

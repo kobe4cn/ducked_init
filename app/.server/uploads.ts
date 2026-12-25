@@ -11,7 +11,7 @@ import { lakeRow } from './lake';
 import { deleteLakeFiles, isS3 } from './lake-storage';
 import { platformS3 } from './s3-accounts';
 import { putObject } from './s3-client';
-import { lit, lockConfiguration, rows, uploadReader, type UploadFormat, type UploadReadOptions } from './pipeline/source-engine';
+import { lit, loadExcel, lockConfiguration, rows, uploadReader, type UploadFormat, type UploadReadOptions } from './pipeline/source-engine';
 import { columnType, SourceError } from './source-config';
 
 /** 上传的表名：会拼进文件路径与原始层表名，先校验再用，防路径穿越 */
@@ -145,59 +145,104 @@ export function csvFieldCount(line: string, delim: string): number {
   return count;
 }
 
-/** 上传预览（ADR-0037）：识别出的编码、分隔符、表头行与每列类型，以及按这些选项读出的前 20 行（值都是字符串，空值是 null） */
+/** 上传预览（ADR-0037）：csv 给识别出的编码、分隔符、表头行、跳过行数与每列类型；xlsx 只给表头行（只读第一个工作表）；
+ * parquet 没有可改的选项，只有文件自带的列名与类型。前 20 行的值都是字符串（DuckDB 值对象 String() 化），空值是 null */
 export interface UploadPreview {
-  encoding: 'utf-8' | 'gbk';
-  delim: string;
-  header: boolean;
-  skip: number;
+  format: UploadFormat;
+  /** 以下 csv 专有（xlsx 只有 header） */
+  encoding?: 'utf-8' | 'gbk';
+  delim?: string;
+  header?: boolean;
+  skip?: number;
   columns: { name: string; type: string }[];
   rows: (string | null)[][];
 }
 
 /**
- * 上传前预览（ADR-0037）：把（可能已转码的）文件写进本机临时目录，用进程内 DuckDB 识别分隔符、表头行与列类型，
- * 返回前 20 行。不建数据源、不写湖、不保存状态；临时目录在 finally 里删掉。
- * 成员给的选项（delim / header / skip / columns）优先，没给的用 sniff_csv 识别的结果，与 read_csv 自动识别一致；
- * 列名与列类型取 DESCRIBE 读出的（不用 sniff 的 Columns），这样和同步时 read_csv 实际读出的一致。
- * DuckDB 只放行临时目录（lockConfiguration），选项都经转义，拼不出读其他文件的 SQL
+ * 上传前预览（ADR-0037）：把文件写进本机临时目录，用进程内 DuckDB 读出列类型与前 20 行。
+ * 不建数据源、不写湖、不保存状态；临时目录在 finally 里删掉。
+ * csv（默认）先转码（decodeUpload）再识别分隔符、表头行与列类型：成员给的选项（delim / header / skip / columns）优先，
+ * 没给的用 sniff_csv 识别的结果，与 read_csv 自动识别一致；列名与列类型取 DESCRIBE 读出的（不用 sniff 的 Columns），
+ * 这样和同步时 read_csv 实际读出的一致，类型过 columnType 白名单（options 只收白名单类型）。
+ * parquet / xlsx 是二进制，不经 decodeUpload（它会把非 UTF-8 / GBK 的字节当坏编码拒掉），原样写成 <表名>.<格式>
+ * （uploadReader 只认路径扩展名，扩展名必须对），跳过 sniff_csv：列类型用文件自带的原始类型，不经白名单、不进 options；
+ * xlsx 只读第一个工作表，header 显式传（不让 read_xlsx 自动判断，页面显示的值与实际读法一致）。
+ * DuckDB 只放行临时目录（lockConfiguration），选项都经转义，拼不出读其他文件的 SQL；
+ * deps.loadExcel 供测试换掉 loadExcel（xlsx 要先装 excel 扩展，见 try 里第一行）
  */
-export async function previewUpload(bytes: Uint8Array, table: string, opts?: UploadReadOptions): Promise<UploadPreview> {
+export async function previewUpload(bytes: Uint8Array, table: string, opts?: UploadReadOptions,
+    deps?: { loadExcel?: typeof loadExcel }): Promise<UploadPreview> {
   if (!UPLOAD_TABLE.test(table)) throw new SourceError(UPLOAD_TABLE_RULE);
-  const { text, encoding } = decodeUpload(bytes, opts?.encoding);
+  const format = opts?.format ?? 'csv';
   // 写文件要在 lock 之前（lock 后只能读临时目录）
   const dir = await mkdtemp(join(tmpdir(), 'crm-preview-'));
-  const file = join(dir, `${table}.csv`);
-  await writeFile(file, text, 'utf8');
-  // 读取选项去掉 encoding（临时文件已是 UTF-8）；空选项时 uploadReader 照自动识别读（与 undefined 等价）
-  const { encoding: _ignored, ...read } = opts ?? {};
+  const file = join(dir, `${table}.${format}`);
+  // encoding 只在 csv 分支用（csv 一定先转码）；parquet / xlsx 不转码，原样写临时文件
+  let encoding: 'utf-8' | 'gbk' = 'utf-8';
+  if (format === 'csv') {
+    const decoded = decodeUpload(bytes, opts?.encoding);
+    encoding = decoded.encoding;
+    await writeFile(file, decoded.text, 'utf8');
+  } else {
+    await writeFile(file, bytes);
+  }
+  let read: UploadReadOptions | undefined;
+  if (format === 'csv') {
+    // 读取选项去掉 encoding（临时文件已是 UTF-8）；空选项时 uploadReader 照自动识别读（与 undefined 等价）
+    const { encoding: _ignored, ...rest } = opts ?? {};
+    read = rest;
+  } else if (format === 'xlsx') {
+    // header 显式传，不让 read_xlsx 自动判断（页面显示的值与实际读法一致）
+    read = { format, header: opts?.header ?? true };
+  } else {
+    read = { format };
+  }
   const instance = await DuckDBInstance.create(':memory:', { threads: '1', memory_limit: '256MB' });
   const con = await instance.connect();
   try {
+    // xlsx 要装 excel 扩展：锁配置后禁外部访问，INSTALL 会失败，必须在锁之前；放 try 里，失败包成 400 而不是 500
+    if (format === 'xlsx') await (deps?.loadExcel ?? loadExcel)(con);
     await lockConfiguration(con, [`${dir}/`]);
-    // 成员给的 delim / header / skip 也传给 sniff_csv：没给的按识别结果
-    const sniffParams: string[] = [];
-    if (opts?.delim !== undefined) sniffParams.push(`delim=${lit(opts.delim)}`);
-    if (opts?.header !== undefined) sniffParams.push(`header=${opts.header ? 'true' : 'false'}`);
-    if (opts?.skip !== undefined) sniffParams.push(`skip=${opts.skip}`);
-    const [sniffed] = await rows<{ Delimiter: string; HasHeader: boolean; SkipRows: number }>(con,
-      `SELECT Delimiter, HasHeader, SkipRows FROM sniff_csv(${lit(file)}${sniffParams.length ? `, ${sniffParams.join(', ')}` : ''})`);
     const from = uploadReader(file, read);
     const described = await rows<{ column_name: string; column_type: string }>(con, `DESCRIBE SELECT * FROM ${from}`);
-    // 不在白名单里的类型（如 TIME）按 VARCHAR 返回：options 只收白名单类型
-    const columns = described.map(c => ({ name: c.column_name, type: columnType(c.column_type) ?? 'VARCHAR' }));
+    // csv：不在白名单里的类型（如 TIME）按 VARCHAR 返回（options 只收白名单类型）；parquet / xlsx：文件自带的原始类型
+    const columns = described.map(c => ({ name: c.column_name, type: format === 'csv' ? columnType(c.column_type) ?? 'VARCHAR' : c.column_type }));
     const dataRows = await rows<Record<string, unknown>>(con, `SELECT * FROM ${from} LIMIT 20`);
     const previewRows = dataRows.map(r => columns.map(({ name }) => {
       const v = r[name];
       return v === null || v === undefined ? null : String(v);
     }));
-    return { encoding, delim: opts?.delim ?? sniffed.Delimiter, header: opts?.header ?? sniffed.HasHeader, skip: opts?.skip ?? sniffed.SkipRows, columns, rows: previewRows };
+    if (format === 'csv') {
+      // 成员给的 delim / header / skip 也传给 sniff_csv：没给的按识别结果
+      const sniffParams: string[] = [];
+      if (opts?.delim !== undefined) sniffParams.push(`delim=${lit(opts.delim)}`);
+      if (opts?.header !== undefined) sniffParams.push(`header=${opts.header ? 'true' : 'false'}`);
+      if (opts?.skip !== undefined) sniffParams.push(`skip=${opts.skip}`);
+      const [sniffed] = await rows<{ Delimiter: string; HasHeader: boolean; SkipRows: number }>(con,
+        `SELECT Delimiter, HasHeader, SkipRows FROM sniff_csv(${lit(file)}${sniffParams.length ? `, ${sniffParams.join(', ')}` : ''})`);
+      return { format, encoding, delim: opts?.delim ?? sniffed.Delimiter, header: opts?.header ?? sniffed.HasHeader, skip: opts?.skip ?? sniffed.SkipRows, columns, rows: previewRows };
+    }
+    if (format === 'xlsx') return { format, header: opts?.header ?? true, columns, rows: previewRows };
+    return { format, columns, rows: previewRows };
   } catch (e) {
     // DuckDB 的报错带临时文件的绝对路径，不能暴露出去
-    throw new SourceError(`预览读不了这份文件：${(e as Error).message.split(file).join(`<${table}.csv>`).split(dir).join('<临时目录>')}`, 400);
+    throw new SourceError(`预览读不了这份文件：${(e as Error).message.split(file).join(`<${table}.${format}>`).split(dir).join('<临时目录>')}`, 400);
   } finally {
     con.closeSync();
     instance.closeSync();
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+/** 预览与登记共用的格式核对（ADR-0037）：按文件扩展名补上 / 核对读取选项的 format，不一致 400（文案与再次上传的「同格式」不同，不复用 source-sync 的判断）。
+ * csv 原样返回：parseUploadOptions 已拒 format:'csv'，csv 文件带了 parquet / xlsx 的 format 就是不一致；
+ * parquet / xlsx 缺省补上 format（预览确认与登记提交的 options 都带着格式），下一张子票放开登记时也用它 */
+export function uploadOptionsFor(file: File, opts?: UploadReadOptions): UploadReadOptions | undefined {
+  const format = uploadFormatOf(file);
+  if (format === 'csv') {
+    if (opts?.format !== undefined) throw new SourceError('读取选项的格式与文件扩展名不一致');
+    return opts;
+  }
+  if (opts?.format !== undefined && opts.format !== format) throw new SourceError('读取选项的格式与文件扩展名不一致');
+  return { ...opts, format };
 }

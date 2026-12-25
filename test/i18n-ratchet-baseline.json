@@ -129,7 +129,7 @@
     "app/.server/templates.ts": 24,
     "app/.server/tenants.ts": 26,
     "app/.server/totp.ts": 2,
-    "app/.server/uploads.ts": 9,
+    "app/.server/uploads.ts": 11,
     "app/.server/workbench-ai.ts": 26,
     "app/.server/workbench-knowledge.ts": 9,
     "app/.server/workbench.ts": 17,
