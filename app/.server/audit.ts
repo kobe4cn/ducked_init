@@ -117,7 +117,7 @@ const ACTIONS = {
   // 只记元数据，不记文件内容（ADR-0037）
   'source.file_uploaded': {
     label: '上传文件',
-    describe: (d: Detail) => `${d.table}：${d.file}（${Number(d.bytes).toLocaleString('en-US')} 字节，${d.encoding}）`,
+    describe: (d: Detail) => `${d.table}：${d.file}（${Number(d.bytes).toLocaleString('en-US')} 字节，${d.encoding ?? d.format}）`,
   },
   // 不记凭据
   'source.deleted': { label: '删除数据源', describe: (d: Detail) => `「${d.name}」（${sourceKindLabel(d.kind)}）` },

@@ -1,6 +1,8 @@
 // 同步的流水线接缝：确认水位线（没有水位线的表全量比对）→ 手动触发或按周期入队同步任务 → 调度器派发 → 变更批次追加到原始层 → 查看每张表的同步历史
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { and, eq } from 'drizzle-orm';
 import { MongoClient } from 'mongodb';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -368,6 +370,68 @@ describe('水位线增量同步到原始层', () => {
     expect(await stored()).toBe(before2);
     expect(await uploadAudits()).toBe(auditsBefore);
     expect((await getDb().select({ upsertOnly: sourceTables.upsertOnly }).from(sourceTables).where(eq(sourceTables.sourceId, id)))).toEqual([{ upsertOnly: false }]);
+  });
+
+  /** 内存 DuckDB 生成 parquet 字节（no 唯一、name），读成 Buffer */
+  async function parquetBytes(rows: string) {
+    const tmp = await mkdtemp(join(tmpdir(), 'crm-reupload-parquet-'));
+    try {
+      const instance = await DuckDBInstance.create(':memory:');
+      const con = await instance.connect();
+      await con.run(`COPY (SELECT ${rows}) TO '${join(tmp, 't.parquet')}' (FORMAT parquet)`);
+      const bytes = await readFile(join(tmp, 't.parquet'));
+      con.closeSync();
+      instance.closeSync();
+      return bytes;
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  /** Parquet 上传数据源：storeUpload 原样写湖、options 登记 format: 'parquet'，选表采集、确认业务主键 no、同步一次（批次 1） */
+  async function parquetUploadSource() {
+    const acme = await newTenant('acme');
+    const engineer = await memberOf(acme, 'de@acme.com');
+    const dir = randomUUID();
+    await storeUpload(acme, dir, 'signups', await parquetBytes("1::BIGINT AS no, '张三' AS name UNION ALL SELECT 2::BIGINT, '李四'"), 'parquet');
+    const options = JSON.stringify({ signups: { format: 'parquet' } });
+    const { id } = await registerSource(engineer, { kind: 'upload', name: '活动报名', dir, table: 'signups', options });
+    await selectAllTables(engineer, id);
+    await drain();
+    expect((await declareKey(engineer, id, 'signups', ['no'])).result).toMatchObject({ ok: true });
+    await sync(engineer, id);
+    const storedBytes = async () => readFile(`${(await lakeRow(acme))!.dataPath}_uploads/${dir}/signups.parquet`);
+    const uploadAudits = async () => (await getDb().select().from(auditLogs)
+      .where(and(eq(auditLogs.tenantId, acme), eq(auditLogs.action, 'source.file_uploaded')))).length;
+    return { acme, engineer, id, dir, storedBytes, uploadAudits };
+  }
+
+  it('Parquet 数据源再次上传 .parquet（整表替换）：湖里文件原样换成新字节、同步后原始层是新内容，审计带 format 不带 encoding；换格式 400 且文件不动、不记审计', async () => {
+    const { acme, engineer, id, dir, storedBytes, uploadAudits } = await parquetUploadSource();
+    // 改一行、加一行、删一行（no=2 不见了）
+    const changed = await parquetBytes("1::BIGINT AS no, '张三丰' AS name UNION ALL SELECT 3::BIGINT, '王五' UNION ALL SELECT 4::BIGINT, '赵六'");
+    const task = await reuploadTable(engineer, id, 'signups', 'replace', new File([changed], 'x.parquet'));
+    await drainUntilSucceeded('同步', task, () => syncSource(engineer, id));
+    // 湖里的 <表名>.parquet 原样换成新文件（二进制不转码），原始层批次 2 是新内容
+    expect(await storedBytes()).toEqual(changed);
+    expect((await bronze(acme, id, 'signups', 'no')).map(r => [r.no, r.name, r._op, r._batch]))
+      .toEqual([['1', '张三', 'insert', 1], ['2', '李四', 'insert', 1], ['1', '张三丰', 'update', 2], ['2', null, 'delete', 2], ['3', '王五', 'insert', 2], ['4', '赵六', 'insert', 2]]);
+
+    // 审计只有再次上传那一条：detail 带 format: 'parquet'、不带 encoding，describe 显示 parquet
+    const audits = await getDb().select().from(auditLogs).where(and(eq(auditLogs.tenantId, acme), eq(auditLogs.action, 'source.file_uploaded')));
+    expect(audits).toHaveLength(1);
+    expect(audits[0].detail).toEqual({ table: 'signups', file: 'x.parquet', bytes: changed.byteLength, format: 'parquet', mode: 'replace' });
+    expect((await listAuditLogs(acme, 'source.file_uploaded'))[0]?.summary).toContain('parquet');
+
+    // 再次上传换格式（.csv）：400「再次上传要用与登记时相同的格式（.parquet）」，目录里没有 .csv，不记审计
+    const before = await storedBytes();
+    await expect(reuploadTable(engineer, id, 'signups', 'replace', new File(['no,name\n1,张三\n'], 'x.csv')))
+      .rejects.toThrow('再次上传要用与登记时相同的格式（.parquet）');
+    expect(await storedBytes()).toEqual(before);
+    expect(await uploadAudits()).toBe(1);
+    const lakePath = (await lakeRow(acme))!.dataPath;
+    expect(await readdir(`${lakePath}_uploads`)).toEqual([dir]);
+    expect(await readdir(`${lakePath}_uploads/${dir}`)).toEqual(['signups.parquet']);
   });
 
   it('源表新增字段后照常同步，原始层随之加列', async () => {

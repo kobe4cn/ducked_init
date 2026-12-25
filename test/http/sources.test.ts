@@ -395,6 +395,29 @@ describe('再次上传', () => {
     const [syncTask] = await getDb().select().from(tasks).where(and(eq(tasks.tenantId, tenantId), eq(tasks.kind, 'source.sync'), sql`${tasks.params}->>'sourceId' = ${id}`));
     expect(syncTask).toMatchObject({ status: 'queued' });
   });
+
+  it('再次上传与登记时不同格式 400：文件不动、不入队、不记审计；表单 accept 收 csv / parquet / xlsx', async () => {
+    const { tenantId, browser, id } = await uploadSource();
+    const [source] = await getDb().select().from(sources).where(eq(sources.id, id));
+    const dir = `${await uploadsOf(tenantId)}${source.config.dir}`;
+    const before = await readFile(`${dir}/signups.csv`, 'utf8');
+    const uploadAudits = async () => (await getDb().select().from(auditLogs)
+      .where(and(eq(auditLogs.tenantId, tenantId), eq(auditLogs.action, 'source.file_uploaded'))).orderBy(auditLogs.createdAt)).length;
+    const auditsBefore = await uploadAudits();
+
+    // 详情页表单的文件选择收三种格式（#1647）
+    const detail = await (await browser.get(`/sources/${id}`)).text();
+    expect(detail).toContain('accept=".csv,.parquet,.xlsx"');
+
+    // CSV 数据源再次上传 .parquet：400、文件不动、没有 .parquet 文件、不记审计、不入队同步
+    const res = await reupload(browser, id, { table: 'signups', mode: 'replace' }, new File(['no\n1\n'], 'x.parquet'));
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('再次上传要用与登记时相同的格式（.csv）');
+    expect(await readFile(`${dir}/signups.csv`, 'utf8')).toBe(before);
+    expect(await listLakeFiles(`${dir}/`)).toEqual([{ path: 'signups.csv', size: expect.any(Number) }]);
+    expect(await uploadAudits()).toBe(auditsBefore);
+    expect(await getDb().select().from(tasks).where(and(eq(tasks.tenantId, tenantId), eq(tasks.kind, 'source.sync'), sql`${tasks.params}->>'sourceId' = ${id}`))).toEqual([]);
+  });
 });
 
 describe('测试连接与轮换凭据', () => {
