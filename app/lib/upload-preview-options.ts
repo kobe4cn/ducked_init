@@ -39,7 +39,7 @@ export function uploadOptionsJson(table: string, result: PreviewResultLike | nul
   if (result.format === 'parquet') return JSON.stringify({ [table]: { format: 'parquet' } });
   if (result.format === 'xlsx') return JSON.stringify({ [table]: { format: 'xlsx', header: c.header } });
   const skipNum = Number(c.skip);
-  const skip = Number.isInteger(skipNum) && skipNum >= 0 && skipNum <= 1000 ? skipNum : result.skip!;
+  const skip = Number.isInteger(skipNum) && skipNum >= 0 && skipNum <= 1000 ? skipNum : result.skip ?? 0;
   const columns = structureChanged(result, c)
     ? undefined
     : Object.fromEntries(result.columns.map(col => [col.name, c.types[col.name] ?? col.type]));
