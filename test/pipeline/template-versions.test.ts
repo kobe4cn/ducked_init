@@ -17,6 +17,10 @@ import { drain, onLake, useDefaultTemplates } from './fixtures';
 import { publishedIdentitySources } from './identity-fixtures';
 import { grantOnSource } from './source-fixtures';
 
+// 单个用例第三参的超时不吃全局倍数（test/README.md「测试超时倍数」），要放宽的用例自己乘上；规则同 vitest.config.ts：非数字或 ≤0 按 1
+const parsedTimeoutScale = Number(process.env.CRM_TEST_TIMEOUT_SCALE ?? 1);
+const TIMEOUT_SCALE = Number.isFinite(parsedTimeoutScale) && parsedTimeoutScale > 0 ? parsedTimeoutScale : 1;
+
 // 本文件多处依赖「映射首次合并后自动启用默认模板」的 RFM：关掉 setup-env 默认打开的 CRM_TEST_SKIP_DEFAULT_TEMPLATES（#997）
 useDefaultTemplates();
 afterAll(async () => { await closeDb(); });
@@ -111,7 +115,7 @@ describe('模板升级', () => {
     expect(Object.values(globexSegments).flat().every(s => s.startsWith('v2:'))).toBe(true);
     // 第一个租户的结果仍是第 1 版的
     expect(Object.values(await segmentsByTask(acme)).flat().filter(s => s.startsWith('v2:'))).toEqual([]);
-  }, 240_000); // 本地约 81 s（docs/test-plans/test-duration-report.md），CI 的 4 核 runner 上超过默认的 90 s
+  }, 240_000 * TIMEOUT_SCALE); // 本地约 81 s；沙箱 8 worker 下两次 publishedIdentitySources 加 7 次 drain 超过 240 s（#1230 / #1626 / #1665，负载下各段一起变慢，不是卡住）；单个放宽本来不乘倍数（test/README.md「测试超时倍数」），这里显式乘上
 });
 
 const LAKE_SNAPSHOT = `SELECT max(snapshot_id)::VARCHAR AS n FROM ducklake_snapshots('lake')`;
