@@ -3,7 +3,7 @@
 // 检索前 20 ∪ 多跳（默认 3 跳、默认预算，ADR-0063）的不低于 CHAIN_FLOOR 且高于仅关键词基线。
 // 检索或多跳改好后抬高下限并重记 docs/test-plans/requirements-eval-baseline.md；变低说明退步。纯函数，不读库、不调模型
 import { describe, expect, it } from 'vitest';
-import { expandChain, chainStarts, knowledgeChainBudget } from '../app/.server/catalog/knowledge-chain';
+import { CHAIN_BUDGET, chainStarts, expandChain } from '../app/.server/catalog/knowledge-chain';
 import { rank } from '../app/.server/catalog/rank';
 import { CHAIN_GOLDEN, chainRecall } from '../scripts/eval-retrieval/chain-golden';
 import { REAL_CATALOG, REAL_ROWS } from '../scripts/eval-retrieval/real-golden';
@@ -78,7 +78,7 @@ describe('依赖链找全率黄金集', () => {
   it('检索前 20 ∪ 多跳（默认 3 跳、默认预算）高于仅关键词基线，且不低于多跳下限', () => {
     const rs = CHAIN_GOLDEN.map(c => {
       const ranked = rank(REAL_ROWS, REAL_CATALOG, c.q, {}, 20, []);
-      const chain = expandChain(REAL_CATALOG, chainStarts(ranked), { hops: 3, budget: knowledgeChainBudget(), exclude: new Set(ranked.map(x => x.entry.id)) });
+      const chain = expandChain(REAL_CATALOG, chainStarts(ranked), { hops: 3, budget: CHAIN_BUDGET, exclude: new Set(ranked.map(x => x.entry.id)) });
       return { chain: c.chain, found: new Set([...ranked.map(x => x.entry.id), ...chain.entries.map(x => x.entry.id)]) };
     });
     const recall = chainRecall(rs);
