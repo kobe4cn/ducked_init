@@ -132,6 +132,28 @@ describe('知识上下文公共模块', () => {
     expect(ctx.supplement.map(r => r.entry.id)).toContain(`concept:${conceptId}`);
   });
 
+  it('定向补检索最多 1 次、query 只由缺的词组成；没有缺词（不含词表词或带数字条件）时不补检索（#1614）', async () => {
+    const { acme, author, reviewer, analyst } = await setup();
+    await publishOrderAmount({ acme, author, reviewer });
+    // 透传不改返回值，只记录调用；rank 的第 3 个参数是 query
+    const spy = vi.spyOn(rankModule, 'rank');
+    await knowledgeContext(analyst, '忠诚会员的订单金额', { chain: true });
+    // 主检索 1 次 + 补检索 1 次；补检索的 query 只有缺的词
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy.mock.calls[1][2]).toBe('忠诚');
+
+    // 原话不含词表词：只有主检索
+    spy.mockClear();
+    await knowledgeContext(analyst, '销售额', { chain: true });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 带数字条件（金额）：不算缺失，也只有主检索
+    spy.mockClear();
+    const ctx = await knowledgeContext(analyst, '订单金额超过 5000 元的忠诚会员', { chain: true });
+    expect(ctx.missing).toEqual([]);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
   it('投影回退时缺失判定整个不做：missing 与 supplement 都是空（#1614）', async () => {
     const { analyst } = await setup();
     vi.spyOn(rankModule, 'rank').mockImplementation(() => { throw new Error('boom'); });
