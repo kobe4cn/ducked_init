@@ -15,6 +15,7 @@
   "CSV 文件": "CSV file",
   "Claude Code 命令": "Claude Code command",
   "DuckDB 文件": "DuckDB file",
+  "Excel 只读第一个工作表": "Excel: only the first sheet is read",
   "F：单数": "F: order count",
   "IANA 时区名，如 Asia/Shanghai": "IANA time-zone name, e.g. Asia/Shanghai",
   "MCP 地址": "MCP URL",

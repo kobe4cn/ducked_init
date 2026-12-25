@@ -1,5 +1,7 @@
 // app/components/upload-preview.tsx —— 文件上传数据源的上传前预览（ADR-0037）：点「预览」用 fetcher 提交 intent=preview，不跳转、已选的文件不丢；
-// 显示识别出的编码、分隔符、表头行、每列类型与前 20 行，成员可改选项再预览。确认登记时把确认过的选项经 hidden options 随表单提交；
+// csv 显示识别出的编码、分隔符、表头行、每列类型与前 20 行，成员可改选项再预览；
+// parquet 只显示文件自带的列名、类型与前 20 行，xlsx 只能改「第一行是表头」（只读第一个工作表），列类型只显示（#1648）。
+// 确认登记时把确认过的选项经 hidden options 随表单提交；
 // 改了编码 / 分隔符 / 表头 / 跳过行数而没重新预览时，hidden 不带 columns、服务端按新选项重新识别列（app/lib/upload-preview-options.ts）；
 // 换文件或改表名后预览结果作废（选项 JSON 的键必须是表名），hidden 回到空串、登记照自动识别
 import { useEffect, useRef, useState } from 'react';
@@ -36,15 +38,16 @@ export function UploadPreview() {
   const [table, setTable] = useState('');
   const buttonRef = useRef<HTMLButtonElement | null>(null);
 
-  // 预览结果回来后填进受控 state；之后的改动都对着这份结果比（要不要「重新预览」）
+  // 预览结果回来后填进受控 state；之后的改动都对着这份结果比（要不要「重新预览」）。
+  // parquet / xlsx 的识别结果没有 csv 专有的字段（#1648），回填给兜底默认值（受控 state 不能是 undefined）
   useEffect(() => {
     const p = fetcher.data?.preview;
     if (!p) return;
     setResult(p);
-    setEncoding(p.encoding);
-    setDelim(p.delim);
-    setHeader(p.header);
-    setSkip(String(p.skip));
+    setEncoding(p.encoding ?? 'utf-8');
+    setDelim(p.delim ?? ',');
+    setHeader(p.header ?? true);
+    setSkip(String(p.skip ?? 0));
     setTypes(Object.fromEntries(p.columns.map(c => [c.name, c.type])));
   }, [fetcher.data]);
 
@@ -114,29 +117,39 @@ export function UploadPreview() {
 
       {result && (
         <>
-          <div className="mt-4 grid grid-cols-2 gap-4 lg:grid-cols-5">
-            <Field>
-              <FieldLabel htmlFor="preview-encoding">{t('编码')}</FieldLabel>
-              <NativeSelect id="preview-encoding" value={encoding} onChange={e => changeStructure({ encoding: e.target.value as 'utf-8' | 'gbk' })}>
-                <NativeSelectOption value="utf-8">UTF-8</NativeSelectOption>
-                <NativeSelectOption value="gbk">GBK</NativeSelectOption>
-              </NativeSelect>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="preview-delim">{t('分隔符')}</FieldLabel>
-              <NativeSelect id="preview-delim" value={delim} onChange={e => changeStructure({ delim: e.target.value })}>
-                {DELIMS.map(d => <NativeSelectOption key={d} value={d}>{d === '\t' ? 'Tab' : d}</NativeSelectOption>)}
-              </NativeSelect>
-            </Field>
-            <Field orientation="horizontal" className="mt-7">
-              <input type="checkbox" id="preview-header" className="size-4" checked={header} onChange={e => changeStructure({ header: e.target.checked })} />
-              <FieldLabel htmlFor="preview-header">{t('第一行是表头')}</FieldLabel>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="preview-skip">{t('表头前跳过的行数')}</FieldLabel>
-              <Input id="preview-skip" type="number" min={0} max={1000} value={skip} onChange={e => changeStructure({ skip: e.target.value })} />
-            </Field>
-          </div>
+          {/* parquet 没有可改的选项，整块不显示；xlsx 只能改「第一行是表头」（只读第一个工作表）；csv 照旧全给 */}
+          {result.format !== 'parquet' && (
+            <div className="mt-4 grid grid-cols-2 gap-4 lg:grid-cols-5">
+              {result.format === 'csv' && (
+                <>
+                  <Field>
+                    <FieldLabel htmlFor="preview-encoding">{t('编码')}</FieldLabel>
+                    <NativeSelect id="preview-encoding" value={encoding} onChange={e => changeStructure({ encoding: e.target.value as 'utf-8' | 'gbk' })}>
+                      <NativeSelectOption value="utf-8">UTF-8</NativeSelectOption>
+                      <NativeSelectOption value="gbk">GBK</NativeSelectOption>
+                    </NativeSelect>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="preview-delim">{t('分隔符')}</FieldLabel>
+                    <NativeSelect id="preview-delim" value={delim} onChange={e => changeStructure({ delim: e.target.value })}>
+                      {DELIMS.map(d => <NativeSelectOption key={d} value={d}>{d === '\t' ? 'Tab' : d}</NativeSelectOption>)}
+                    </NativeSelect>
+                  </Field>
+                </>
+              )}
+              <Field orientation="horizontal" className="mt-7">
+                <input type="checkbox" id="preview-header" className="size-4" checked={header} onChange={e => changeStructure({ header: e.target.checked })} />
+                <FieldLabel htmlFor="preview-header">{t('第一行是表头')}</FieldLabel>
+                {result.format === 'xlsx' && <span className="text-sm text-slate-500">{t('Excel 只读第一个工作表')}</span>}
+              </Field>
+              {result.format === 'csv' && (
+                <Field>
+                  <FieldLabel htmlFor="preview-skip">{t('表头前跳过的行数')}</FieldLabel>
+                  <Input id="preview-skip" type="number" min={0} max={1000} value={skip} onChange={e => changeStructure({ skip: e.target.value })} />
+                </Field>
+              )}
+            </div>
+          )}
 
           <div className="mt-4">
             <div className="mb-2 text-sm font-medium">{t('列类型')}</div>
@@ -144,15 +157,20 @@ export function UploadPreview() {
               {result.columns.map(c => (
                 <div key={c.name} className="grid grid-cols-[1fr_10rem] items-center gap-2">
                   <span className="truncate font-mono text-xs" title={c.name}>{c.name}</span>
-                  <NativeSelect
-                    aria-label={t('{name} 的类型', { name: c.name })}
-                    value={types[c.name] ?? c.type}
-                    onChange={e => setTypes({ ...types, [c.name]: e.target.value })}
-                  >
-                    {(COLUMN_TYPES.includes(c.type) ? COLUMN_TYPES : [...COLUMN_TYPES, c.type]).map(ty => (
-                      <NativeSelectOption key={ty} value={ty}>{ty}</NativeSelectOption>
-                    ))}
-                  </NativeSelect>
+                  {/* parquet / xlsx 的列类型是文件自带的，改不了也进不了 options，只显示类型文字 */}
+                  {result.format === 'csv' ? (
+                    <NativeSelect
+                      aria-label={t('{name} 的类型', { name: c.name })}
+                      value={types[c.name] ?? c.type}
+                      onChange={e => setTypes({ ...types, [c.name]: e.target.value })}
+                    >
+                      {(COLUMN_TYPES.includes(c.type) ? COLUMN_TYPES : [...COLUMN_TYPES, c.type]).map(ty => (
+                        <NativeSelectOption key={ty} value={ty}>{ty}</NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  ) : (
+                    <span className="font-mono text-xs text-slate-500">{c.type}</span>
+                  )}
                 </div>
               ))}
             </div>

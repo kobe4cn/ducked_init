@@ -1,5 +1,8 @@
 // 数据源的 HTTP 接缝：数据工程师在界面上登记、修改与轮换凭据、测试连接、选定同步范围、查看列统计并确认水位线；凭据在任何页面与接口里都不回显
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DuckDBInstance } from '@duckdb/node-api';
 import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
@@ -225,6 +228,45 @@ describe('登记数据源', () => {
     const over = await preview(browser, { name: '大文件', table: 'big' }, new File(['id\n' + '1\n'.repeat(MiB)], 'big.csv'));
     expect(over.status).toBe(413);
     expect(await over.text()).toContain('文件超过本租户上传上限 1 MiB');
+  });
+
+  it('上传前预览 Parquet 返回 format 与文件自带的列和前 20 行；options 的 format 与文件扩展名不一致 400', async () => {
+    const { tenantId, browser } = await engineerOf('acme');
+    // 进程内 DuckDB 生成 Parquet 样本（预览不走 decodeUpload，二进制原样读）
+    const tmp = await mkdtemp(join(tmpdir(), 'crm-http-parquet-'));
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      const instance = await DuckDBInstance.create(':memory:');
+      const con = await instance.connect();
+      await con.run(`COPY (SELECT 1::BIGINT AS id, '张三' AS name UNION ALL SELECT 2::BIGINT, '李四') TO '${join(tmp, 'metrics.parquet')}' (FORMAT parquet)`);
+      // new Uint8Array(buffer)：拷一份，得到 ArrayBuffer 视角（new File 的 BlobPart 要求）
+      bytes = new Uint8Array(await readFile(join(tmp, 'metrics.parquet')));
+      con.closeSync();
+      instance.closeSync();
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+    const parquet = () => new File([bytes], 'metrics.parquet');
+
+    const res = await preview(browser, { name: '上传的指标', table: 'metrics', options: '{"metrics":{"format":"parquet"}}' }, parquet());
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expect(text).toContain('parquet');
+    expect(text).toContain('张三');
+    // parquet 没有可改的选项：csv 专有的识别结果（编码）不出现
+    expect(text).not.toContain('gbk');
+
+    // options 的 format 与文件扩展名不一致：400（parquet 文件配 xlsx、csv 文件配 parquet）
+    const mismatch = await preview(browser, { name: '上传的指标', table: 'metrics', options: '{"metrics":{"format":"xlsx"}}' }, parquet());
+    expect(mismatch.status).toBe(400);
+    expect(await mismatch.text()).toContain('读取选项的格式与文件扩展名不一致');
+    const csvMismatch = await preview(browser, { name: '活动报名', table: 'signups', options: '{"signups":{"format":"parquet"}}' }, new File([GBK_SIGNUPS_CSV], 'signups.csv'));
+    expect(csvMismatch.status).toBe(400);
+    expect(await csvMismatch.text()).toContain('读取选项的格式与文件扩展名不一致');
+
+    // 预览不建数据源、不写湖
+    expect((await getDb().select().from(sources).where(eq(sources.tenantId, tenantId))).length).toBe(0);
+    expect(await listLakeFiles(await uploadsOf(tenantId))).toEqual([]);
   });
 
   it('上传登记失败（表名不合法、文件为空、不是 .csv、既不是 UTF-8 也不是 GBK、读取选项不合法、名称为空）时 400，不留下数据源与文件；没有 sources:write 的角色 403', async () => {

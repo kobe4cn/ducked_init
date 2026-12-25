@@ -11,7 +11,7 @@ import { errorText, errorTextFor, formatServer } from '~/.server/i18n';
 import { getLocale } from '~/.server/locale';
 import { listSources, registerSource, SourceError } from '~/.server/sources';
 import { parseUploadOptions, type SourceInput } from '~/.server/source-config';
-import { checkUploadColumns, decodeUpload, previewUpload, readLimitedForm, removeUpload, requireUpload, storeUpload } from '~/.server/uploads';
+import { checkUploadColumns, decodeUpload, previewUpload, readLimitedForm, removeUpload, requireUpload, storeUpload, uploadFormatOf, uploadOptionsFor } from '~/.server/uploads';
 import { verifyDifferences } from '~/.server/source-verify';
 import { storageOverQuota } from '~/.server/storage-quota';
 import { uploadLimitOf } from '~/.server/tenants';
@@ -87,17 +87,19 @@ export function shouldRevalidate({ formData, defaultShouldRevalidate }: ShouldRe
   return formData?.get('intent') === 'preview' ? false : defaultShouldRevalidate;
 }
 
-/** 上传前预览（ADR-0037）：校验后交给 previewUpload，识别编码、分隔符、表头与列类型并读前 20 行。
+/** 上传前预览（ADR-0037）：校验后交给 previewUpload，csv 识别编码、分隔符、表头与列类型，parquet / xlsx 读文件自带的列，都返回前 20 行。
  * 不登记、不写湖、不记审计；确认登记时浏览器再提交一次同一个文件 */
 async function previewUploadAction(form: FormData, locale: Locale) {
   const file = form.get('file');
   const input = Object.fromEntries([...form].filter(([k]) => k !== 'file').map(([k, v]) => [k, String(v)]));
   try {
     const table = (input.table ?? '').trim();
-    const upload = requireUpload(file, table);
-    const opts = parseUploadOptions(input.options, table)?.[table];
+    // 登记仍只收 csv（#248 才放开），预览先放开 parquet / xlsx；format 由 uploadOptionsFor 按扩展名补上 / 核对
+    const upload = requireUpload(file, table, ['csv', 'parquet', 'xlsx']);
+    const opts = uploadOptionsFor(upload, parseUploadOptions(input.options, table)?.[table]);
     const bytes = new Uint8Array(await upload.arrayBuffer());
-    checkUploadColumns(opts, decodeUpload(bytes, opts?.encoding).text);
+    // 列数核对（csv 专有）只对 csv 做：parquet / xlsx 不给 columns
+    if (uploadFormatOf(upload) === 'csv') checkUploadColumns(opts, decodeUpload(bytes, opts?.encoding).text);
     return data({ error: null, preview: await previewUpload(bytes, table, opts), values: {} });
   } catch (e) {
     if (e instanceof SourceError) return data({ error: null, previewError: errorText(locale, e), values: {} }, { status: e.status });
