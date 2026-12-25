@@ -5,7 +5,7 @@ import { and, eq } from 'drizzle-orm';
 import { parse } from 'yaml';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, getDb } from '../../app/.server/db/client';
-import { auditLogs, dslVersions, llmCalls } from '../../app/.server/db/schema';
+import { auditLogs, dslVersions, llmCalls, tenants } from '../../app/.server/db/schema';
 import { buildCatalog, estimateTokens, OVERVIEW_TOKENS, type CatalogInput } from '../../app/.server/catalog';
 import { deriveProjection } from '../../app/.server/catalog/projection';
 import { rank } from '../../app/.server/catalog/rank';
@@ -643,5 +643,71 @@ describe('起草提示带成员点选的口径（#1636：definitionDraftMessages
     const five = userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c)));
     expect(userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c), new Map()))).toBe(five);
     expect(userOf(definitionDraftMessages('metric', REQ, c, rankedOf(c), new Map(), []))).toBe(five);
+  });
+});
+
+describe('起草提示带多跳段（#1613，ADR-0063）', () => {
+  /** 发布 member_count 与依赖它的标签 member_tier（别名「会员等级」），照 assistant.test.ts 的多跳夹具：
+   *  搜「会员等级」时标签在检索结果里、被依赖的指标 member_count 不在，只会随多跳段进提示 */
+  const publishTierWithMetric = async () => {
+    const { acme } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst-dsl@acme.com', 'analyst');
+    const reviewer = await memberOf(acme, 'de-dsl@acme.com');
+    await createDefinition(analyst, 'metric', 'member_count', 'base: customer\nmeasure: { agg: count }\n');
+    await publishDefinition(reviewer, 'metric', 'member_count', 1);
+    await createDefinition(analyst, 'tag', 'member_tier', 'metric: member_count\nrules:\n  - { value: high, when: { gte: 100 } }\ndefault: low\n');
+    await publishDefinition(reviewer, 'tag', 'member_tier', 1);
+    await addAlias(analyst, { targetId: 'tag:member_tier', alias: '会员等级' });
+    return { acme, analyst };
+  };
+  /** 指标草稿的回答（base customer 是身份打通目录里的实体） */
+  const COUNT_REPLY = { spec: { base: 'customer', measure: { agg: 'count' } }, items: [], unknowns: [], unsupported: [] };
+
+  it('user 消息里 chain: 段夹在「与需求相关的条目」与 # 需求 之间，含被依赖指标的条目行（它不在条目一节里）', async () => {
+    const { analyst } = await publishTierWithMetric();
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(COUNT_REPLY, USAGE));
+
+    await modelDraftForDefinition(analyst, 'metric', '按会员等级分层统计');
+
+    const user = received[0]!.body.messages[1]!.content;
+    const atSearch = user.indexOf('# 与需求相关的条目');
+    const atRequest = user.indexOf('# 需求');
+    expect(atSearch).toBeGreaterThan(0);
+    expect(atRequest).toBeGreaterThan(atSearch); // 前提：两节都在（否则位置断言是空断言）
+    expect(user.indexOf('chain:')).toBeGreaterThan(atSearch);
+    expect(user.indexOf('chain:')).toBeLessThan(atRequest);
+    expect(user).toContain('via: tag:member_tier (dependency)');
+    expect(user.indexOf('id: metric:member_count')).toBeGreaterThan(user.indexOf('chain:'));
+    // 条目一节里没有指标自己的条目（## metric:member_count …）：只随多跳段进来（标签条目的「引用指标」行会提到它的 id，不算）
+    expect(user.slice(atSearch, atRequest)).not.toContain('## metric:member_count');
+  });
+
+  it('租户的 knowledge_max_hops 为 0 时起草提示没有 chain: 段（与改前一致），条目一节照常', async () => {
+    const { acme, analyst } = await publishTierWithMetric();
+    await getDb().update(tenants).set({ knowledgeMaxHops: 0 }).where(eq(tenants.id, acme));
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(COUNT_REPLY, USAGE));
+
+    await modelDraftForDefinition(analyst, 'metric', '按会员等级分层统计');
+
+    const user = received[0]!.body.messages[1]!.content;
+    expect(user).not.toContain('chain:');
+    expect(user).toContain('# 与需求相关的条目');
+    expect(user).toContain('tag:member_tier'); // 标签条目还在条目一节里
+  });
+
+  it('definitionDraftMessages 的 chain 是最后一个可选参数：不传或空串逐字相同，有值时单独成节插在条目之后、# 需求 之前', () => {
+    const c = buildCatalog({
+      definitions: [{ kind: 'metric', key: 'revenue_paid', version: 1, yaml: 'base: order\nmeasure: { agg: sum, field: amount }\n', spaceId: 'sp-chain' }],
+    });
+    const ranked = ['metric:revenue_paid'].map(id => c.entries.find(e => e.id === id)!);
+    const userOf = (messages: LlmMessage[] | { unavailable: string }) => (messages as LlmMessage[])[1]!.content;
+    const plain = userOf(definitionDraftMessages('metric', '营收', c, ranked));
+    expect(userOf(definitionDraftMessages('metric', '营收', c, ranked, undefined, undefined, ''))).toBe(plain);
+    const chain = 'chain: entries reached from the candidates along definition dependencies';
+    const withChain = userOf(definitionDraftMessages('metric', '营收', c, ranked, undefined, undefined, chain));
+    expect(withChain).toBe(`${plain.split('# 需求')[0]}${chain}\n\n# 需求\n\n营收`);
+    expect(withChain.indexOf('chain:')).toBeGreaterThan(withChain.indexOf('# 与需求相关的条目'));
   });
 });
