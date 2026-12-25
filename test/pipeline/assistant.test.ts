@@ -1158,7 +1158,7 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
       ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE)
       : text('计划可用', TEXT_USAGE));
     const turn = await assistantTurn(analyst, [{ role: 'user', content: '按会员等级分层统计' }], PAGE);
-    // 多跳段里的条目记进了 retrieved / shown：validate_plan 判 valid（version / semanticHash 照抄多跳段），没有退回
+    // 这轮没有调检索工具、指标也不在候选里，计划却 valid：只有多跳段记进 retrieved 能解释（version / semanticHash 照抄多跳段），没有退回
     expect(turn).toEqual({ reply: '计划可用', toolsUsed: ['validate_plan'], plan, planStatus: 'valid' });
     const system = received[0].body.messages[0].content as string;
     // 多跳段单独成节：块头 + 依赖指标的完整条目行（来路是候选标签，第一跳）；候选块没有被它挤占
@@ -1167,8 +1167,8 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
       `id: metric:member_count | name: member_count | kind: metric | version: ${entry.version} | semanticHash: ${semanticHash(entry)} | via: tag:member_tier (dependency)`);
     expect(system.indexOf('chain:')).toBeGreaterThan(system.indexOf('candidates:'));
     expect(system).toContain('candidates:');
-    // 这轮没有调检索工具、指标也不在候选里，计划却 valid：只有多跳段记进 retrieved 能解释
-    expect(system.indexOf(`id: metric:member_count`) ).toBeGreaterThan(system.indexOf('chain:'));
+    // 指标的条目行出现在 chain: 段内（不在候选块里）
+    expect(system.indexOf(`id: metric:member_count`)).toBeGreaterThan(system.indexOf('chain:'));
   });
 
   it('ADR-0063 多跳条目记进 shown：模型直接引用多跳段里的指标但 semanticHash 抄错，validate_plan 按展示值补齐、照样有效', async () => {
