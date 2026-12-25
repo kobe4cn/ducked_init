@@ -195,16 +195,19 @@ function relevantMarkdown(hits: CatalogEntry[], notes?: ReadonlyMap<string, stri
  * 带所属实体的说明（写法照工作台知识段），检索回退时调用方传空 Map、输出与原来逐字相同；
  * picks 是成员点选的口径（#1636，服务端核对过）：每组一行「成员已选：…」（写法照 ADR-0056）写在「与需求相关的条目」一节开头（调用方已把
  * 没被选的候选条目去掉），这些行不参与裁剪；不传或为空时输出与原来逐字相同；
+ * chain 是多跳段（#1613，draftSearch 从 knowledgeContext 透传，ADR-0063）：有值时单独成节插在「与需求相关的条目」之后、# 需求 之前，
+ * 文字已由公共模块按自己的预算（KNOWLEDGE_CHAIN_BUDGET）裁好，这里不再裁、也不挤占 SEARCH_TOKENS / OVERVIEW_TOKENS；
+ * 不传或为空串时输出与原来逐字相同；
  * 目录里没有可用的东西时（如标签没有可引用的指标）返回提示，调用方不发请求
  */
-export function definitionDraftMessages(kind: DslKind, request: string, catalog: Catalog, ranked: CatalogEntry[], notes?: ReadonlyMap<string, string>, picks?: { term: string; entryId: string; name: string }[]): LlmMessage[] | { unavailable: string } {
+export function definitionDraftMessages(kind: DslKind, request: string, catalog: Catalog, ranked: CatalogEntry[], notes?: ReadonlyMap<string, string>, picks?: { term: string; entryId: string; name: string }[], chain?: string): LlmMessage[] | { unavailable: string } {
   const { system, unavailable } = DRAFTS[kind];
   const hint = unavailable(catalog);
   if (hint) return { unavailable: hint };
   const pickLines = (picks ?? []).map(c => `成员已选：按 ${c.name}（${c.entryId}）理解『${c.term}』`);
   const entries = relevantMarkdown(ranked, notes, estimateTokens(pickLines.join('\n')));
   const searchPart = pickLines.length ? `# 与需求相关的条目\n\n${pickLines.join('\n')}\n\n${entries}` : `# 与需求相关的条目\n\n${entries}`;
-  const user = [layeredContext(catalog, ranked, OVERVIEW_TOKENS), searchPart, `# 需求\n\n${request}`].join('\n\n');
+  const user = [layeredContext(catalog, ranked, OVERVIEW_TOKENS), searchPart, ...(chain ? [chain] : []), `# 需求\n\n${request}`].join('\n\n');
   return [
     { role: 'system', content: system },
     { role: 'user', content: user },

@@ -10,7 +10,7 @@
 // 传给每次工具调用，validate_plan 只认平台候选、本轮 catalog_search / catalog_expand 返回过的条目
 // 与对话里最近一份计划引用过的条目（#1179，一轮开始时用 planRetrievedIds(priorPlan) 预先填入）；
 // 多跳段（ADR-0063 多跳一节，#1657）：候选之后、prior_plan 之前另拼一段沿定义依赖 / 实体关系 / 概念关联逐跳展开的条目（knowledgeContext 按
-// 租户 knowledge_max_hops 做，跳数 0 没有），同样记进 retrieved / shown，模型可以直接引用交给 validate_plan；起草与工作台不做多跳
+// 租户 knowledge_max_hops 做，跳数 0 没有），同样记进 retrieved / shown，模型可以直接引用交给 validate_plan（工作台与定义起草 #1613 起也带这段，但不记 retrieved / shown）
 // 本轮校验过的最后一份结构合法的计划（ToolCtx.plan）随答复返回、由路由存进对话，对话里最近一份作为 priorPlan 带进下一轮：
 // 它的摘要（不含 rationale 与步骤）拼在系统提示末尾，模型沿用它时不必重新检索；存草稿 / 填工作台前照旧对当前目录重新校验
 // 本轮 prefill_workbench 通过校验的 SQL（ToolCtx.workbenchSql）随答复返回；本轮最后一次 catalog_search 判为歧义的追问候选（ToolCtx.choices，⑥-3）也随答复返回；

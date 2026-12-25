@@ -40,14 +40,15 @@ export function draftAmbiguityOf(ctx: Pick<KnowledgeContext, 'catalog' | 'ambigu
 }
 
 /**
- * 起草用的检索：按成员权限可见的目录、与需求相关的条目（能力条目除外）与歧义判定。
+ * 起草用的检索：按成员权限可见的目录、与需求相关的条目（能力条目除外）与歧义判定，外加多跳段 chain（#1613，ADR-0063）。
  * embedding 超时或不可用由 vectorHits 自己吞掉，只少向量一路，起草不失败
  */
-export async function draftSearch(actor: CurrentMember, query: string, limit: number): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null; notes: Map<string, string> }> {
-  const { catalog, ranked: hits, fallback, ambiguity, notes } = await knowledgeContext(actor, query, { limit, capabilities: false });
+export async function draftSearch(actor: CurrentMember, query: string, limit: number): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null; notes: Map<string, string>; chain: string }> {
+  const { catalog, ranked: hits, fallback, ambiguity, notes, chain } = await knowledgeContext(actor, query, { limit, capabilities: false, chain: true });
   const defaulted = new Set(ambiguity.defaults.map(d => d.entryId));
   const entries = [...hits.filter(r => defaulted.has(r.entry.id)), ...hits.filter(r => !defaulted.has(r.entry.id))].map(r => r.entry);
   // notes（实体条目 id → 业务说明）透传给起草提示（#1635，knowledgeContext 的 notes 是全目录带说明的实体、与命中了什么无关）：
   // 检索回退（fallback、得分全 0）时为空，起草提示与原来逐字相同（与工作台的做法一致：workbench-ai 回退时知识段整节不放）
-  return { catalog, entries, ambiguity: draftAmbiguityOf({ catalog, ambiguity, fallback }), notes: fallback ? new Map() : notes };
+  // 多跳段（#1613）同理：回退时为空、提示与原来逐字相同，文字（chain.text）带自己的 1500 预算裁好的英文块头，直接透传
+  return { catalog, entries, ambiguity: draftAmbiguityOf({ catalog, ambiguity, fallback }), notes: fallback ? new Map() : notes, chain: fallback ? '' : chain.text };
 }

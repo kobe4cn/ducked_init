@@ -25,7 +25,7 @@ export interface CaseResult {
 
 export interface Total { passRate: number; hitRate: number }
 
-/** 提示词哈希：起草 SQL 的 system 消息（不含目录）加输出 Schema；不含业务知识段（#1602，draftMessages 不传第三个参数时逐字不变） */
+/** 提示词哈希：起草 SQL 的 system 消息（不含目录）加输出 Schema；不含业务知识段（#1602），也不含多跳段（#1613，第 4 个参数不传时逐字不变） */
 export const PROMPT_HASH = hashPrompt(draftMessages('', '')[0]!.content, WORKBENCH_DRAFT_SCHEMA);
 
 const CATALOG_TEXT = catalogText(WORKBENCH_CATALOG, []).text;
