@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { listAuditLogs } from '../../app/.server/audit';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { randomUUID } from 'node:crypto';
-import { assistantConversations, auditLogs, llmCalls, modelProviders, tasks } from '../../app/.server/db/schema';
+import { assistantConversations, auditLogs, llmCalls, modelProviders, tasks, tenants } from '../../app/.server/db/schema';
 import { setLlmFetch, LlmError } from '../../app/.server/llm';
 import { uncitedNumbers } from '../../app/.server/interpretation-numbers';
 import { draftMessages, draftWorkbenchSql, interpretRequest, interpretResult, isDetail, previewInterpretation, WorkbenchAiError } from '../../app/.server/workbench-ai';
@@ -745,12 +745,13 @@ describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
   const NOTE = '已支付订单 = status 为 paid、shipped、completed';
   /** 第一次模型请求的 system 消息 */
   const systemOf = (received: LlmRequest[]) => received[0]!.body.messages.find(m => m.role === 'system')!.content;
-  /** system 里从知识段引导语起截到结尾（知识段接在表目录之后，是 system 的最后一节） */
+  /** system 里从知识段引导语起截到多跳段（#1613 起知识段后面可能还有 chain: 一节，那节有自己的预算，不归知识段）或结尾 */
   const knowledgeOf = (system: string) => {
     const lines = system.split('\n');
     const at = lines.findIndex(l => l.startsWith('下面是按需求检索到的业务知识'));
     expect(at).toBeGreaterThanOrEqual(0);
-    return lines.slice(at).join('\n');
+    const chainAt = lines.findIndex(l => l.startsWith('chain:'));
+    return lines.slice(at, chainAt > at ? chainAt : lines.length).join('\n');
   };
 
   let goldRef: string;
@@ -842,6 +843,12 @@ describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
     const withKnowledge = draftMessages('每个城市的客户数', 'lake.silver."customer"(city VARCHAR)', '- 实体 customer | 说明: 客户主表');
     expect(withKnowledge[0]!.content).toBe(`${plain[0]!.content}\n- 实体 customer | 说明: 客户主表`);
     expect(withKnowledge[1]).toEqual(plain[1]);
+    // 多跳段（#1613）是第 4 个参数：空串与不传逐字相同（score.ts 的哈希仍不变），有值时接在知识段之后（没有知识段就接在目录之后）
+    expect(draftMessages('每个城市的客户数', 'lake.silver."customer"(city VARCHAR)', '', '')).toEqual(plain);
+    const withChain = draftMessages('每个城市的客户数', 'lake.silver."customer"(city VARCHAR)', '- 实体 customer | 说明: 客户主表', 'chain: x');
+    expect(withChain[0]!.content).toBe(`${withKnowledge[0]!.content}\nchain: x`);
+    const chainOnly = draftMessages('每个城市的客户数', 'lake.silver."customer"(city VARCHAR)', undefined, 'chain: x');
+    expect(chainOnly[0]!.content).toBe(`${plain[0]!.content}\nchain: x`);
   });
 
   it('knowledgeBlock 带 chosen（#1627）：「成员已选」行不参与预算裁剪，ranked 被裁空或为空也保留；others 里的条目整条不进段；不传 chosen 时行为不变', async () => {
@@ -864,6 +871,101 @@ describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
     const empty = { ...ctx, ranked: [] };
     expect(knowledgeBlock(empty, tables, MAX_KNOWLEDGE_TOKENS, chosenOf([]))).toContain(pickLine);
     expect(knowledgeBlock(empty, tables)).toBe('');
+  });
+});
+
+// 工作台起草也带多跳段（#1613，ADR-0063）：knowledgeContext 传 chain: true，多跳段用自己的预算、接在知识段之后；
+// 成员点选过口径的那次起草不放（#1666 的收窄，见 issue 的 sandcastle:decided 评论），跳数为 0 时提示与改前一致。
+// 库在 describe 之间共用：本 describe 种的标签（「会员等级」）与指标不影响前面用例（它们的检索词对不上），点选用例的别名（「流水」）也只在这里用
+describe('起草提示里的多跳段（#1613，ADR-0063）', () => {
+  /** 第一次模型请求的 system 消息（与 #1602 describe 的同名 helper 各管各的） */
+  const systemOf = (received: LlmRequest[]) => received[0]!.body.messages.find(m => m.role === 'system')!.content;
+  let tierPublished = false;
+  /** 发布 member_count 与依赖它的标签 member_tier（别名「会员等级」），照 assistant.test.ts 的多跳夹具：
+   *  搜「会员等级」时标签在检索结果里、被依赖的指标 member_count 不在，只会随多跳段进提示。
+   *  库在本文件里共用：种过就不再种（第二次 createDefinition 会报键重复） */
+  async function publishTierWithMetric() {
+    if (tierPublished) return;
+    tierPublished = true;
+    const me = await analyst();
+    const reviewer = await memberOf(acme, 'de2@acme.com');
+    await createDefinition(me, 'metric', 'member_count', 'base: customer\nmeasure: { agg: count }\n');
+    await publishDefinition(reviewer, 'metric', 'member_count', 1);
+    await createDefinition(me, 'tag', 'member_tier', 'metric: member_count\nrules:\n  - { value: high, when: { gte: 100 } }\ndefault: low\n');
+    await publishDefinition(reviewer, 'tag', 'member_tier', 1);
+    await addAlias(me, { targetId: 'tag:member_tier', alias: '会员等级' });
+  }
+
+  let flowPublished = false;
+  /** 两个窗口字段不同的已发布指标、别名都是「流水」（检索判成歧义，照 #1626 的种法，换个词避免互相影响）；种过就不再种 */
+  async function publishFlowAmbiguity() {
+    if (flowPublished) return;
+    flowPublished = true;
+    const me = await analyst();
+    const reviewer = await memberOf(acme, 'de2@acme.com');
+    const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+    for (const [key, field] of [['flow_created', 'created_at'], ['flow_paid', 'paid_at']] as const) {
+      await createDefinition(me, 'metric', key, windowed(field));
+      await publishDefinition(reviewer, 'metric', key, 1);
+      await addAlias(me, { targetId: `metric:${key}`, alias: '流水' });
+    }
+  }
+
+  it('需求命中的标签依赖的指标只在多跳段：system 在知识段之后多出 chain: 一节，含被依赖条目的行（via 指向候选标签）；表目录不被挤占', async () => {
+    await publishTierWithMetric();
+    const sql = 'SELECT count(*) AS n_tier FROM silver."customer"';
+    const { received } = modelWrites(sql);
+
+    expect(await draftWorkbenchSql(await analyst(), '按会员等级分层统计')).toEqual({ sql, catalogTruncated: false });
+
+    const system = systemOf(received);
+    const atKnowledge = system.indexOf('下面是按需求检索到的业务知识');
+    expect(atKnowledge).toBeGreaterThanOrEqual(0); // 前提：知识段在（否则位置断言是空断言）
+    // 多跳段单独成节：块头 chain: 在知识段之后，被依赖的指标整行在里面（来路是候选标签，第一跳），不在知识段里
+    expect(system.indexOf('chain:')).toBeGreaterThan(atKnowledge);
+    expect(system).toContain('via: tag:member_tier (dependency)');
+    expect(system.indexOf('id: metric:member_count')).toBeGreaterThan(system.indexOf('chain:'));
+    // 多跳段用自己的限额：表目录的 silver 引用一条不少
+    for (const ref of (await listCatalog(await analyst())).silver.map(e => e.ref)) expect(system).toContain(ref);
+  });
+
+  it('成员点选过口径的那次起草不放多跳段（#1666 收窄）：system 有「成员已选」行、没有 chain:（前提：这个需求本有多跳段）', async () => {
+    await publishFlowAmbiguity();
+    const me = await analyst();
+    // 前提：同一个需求不点选时确有多跳段（指标的依赖实体不在检索结果里）
+    const ctx = await knowledgeContext(me, '按月看流水', { limit: 20, capabilities: false, chain: true });
+    expect(ctx.chain.text).toContain('chain:');
+
+    const sql = 'SELECT sum(amount) AS n_pick_chain FROM silver."order"';
+    const { received } = modelWrites(sql);
+    expect(await draftWorkbenchSql(me, '按月看流水', undefined, [{ term: '流水', entryId: 'metric:flow_paid' }]))
+      .toEqual({ sql, catalogTruncated: false });
+    const system = systemOf(received);
+    expect(system).toContain('成员已选：按 flow_paid（metric:flow_paid）理解『流水』');
+    expect(system).not.toContain('chain:');
+  });
+
+  it('租户的 knowledge_max_hops 为 0 时没有 chain: 段，system 与不传第 4 个参数的 draftMessages 逐字相同（提示与改前一致）', async () => {
+    await publishTierWithMetric();
+    await getDb().update(tenants).set({ knowledgeMaxHops: 0 }).where(eq(tenants.id, acme));
+    const request = '按会员等级分层统计';
+    const sql = 'SELECT count(*) AS n_no_hops FROM silver."customer"';
+    const { received } = modelWrites(sql);
+
+    expect(await draftWorkbenchSql(await analyst(), request)).toEqual({ sql, catalogTruncated: false });
+
+    const system = systemOf(received);
+    expect(system).not.toContain('chain:');
+    // 逐字相同：从 system 里切出表目录与知识段两节，draftMessages(request, 目录, 知识段)（不传第 4 个参数）拼回去一个字不差
+    const head = '能读的表（引用(字段 类型, …)）：';
+    const atCat = system.indexOf(head) + head.length;
+    const atKnowledge = system.indexOf('下面是按需求检索到的业务知识');
+    expect(atKnowledge).toBeGreaterThanOrEqual(0);
+    // 各节之间是一个 join('\n') 的换行：目录切到知识段引导语的前一个字符（不含那个换行）
+    const rebuilt = draftMessages(request, system.slice(atCat + 1, atKnowledge - 1), system.slice(atKnowledge))[0]!.content;
+    expect(system).toBe(rebuilt);
+    // 恢复默认跳数，别影响共用库里后面的用例
+    await getDb().update(tenants).set({ knowledgeMaxHops: 3 }).where(eq(tenants.id, acme));
   });
 });
 
