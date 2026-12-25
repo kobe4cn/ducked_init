@@ -1,5 +1,5 @@
 // app/routes/sources.tsx —— 数据源（数据工程师、管理员可登记；分析师只读）：指标卡、本租户的数据源卡片（标出未核对与最近一次核对有差异的）与登记表单。
-// 表单按 multipart 提交：文件上传数据源带着 CSV 文件
+// 表单按 multipart 提交：文件上传数据源带着文件（CSV / Excel / Parquet）
 import { useState } from 'react';
 import { data, Form, Link, redirect, useNavigation, type ShouldRevalidateFunctionArgs } from 'react-router';
 import { CircleAlert, Plus, X } from 'lucide-react';
@@ -9,7 +9,7 @@ import { navFor } from '~/.server/nav';
 import type { CurrentMember } from '~/.server/auth';
 import { errorText, errorTextFor, formatServer } from '~/.server/i18n';
 import { getLocale } from '~/.server/locale';
-import { listSources, registerSource, SourceError } from '~/.server/sources';
+import { listSources, registerSource, SourceError, type UploadMeta } from '~/.server/sources';
 import { parseUploadOptions, type SourceInput } from '~/.server/source-config';
 import { checkUploadColumns, decodeUpload, previewUpload, readLimitedForm, removeUpload, requireUpload, storeUpload, uploadFormatOf, uploadOptionsFor } from '~/.server/uploads';
 import { verifyDifferences } from '~/.server/source-verify';
@@ -94,7 +94,7 @@ async function previewUploadAction(form: FormData, locale: Locale) {
   const input = Object.fromEntries([...form].filter(([k]) => k !== 'file').map(([k, v]) => [k, String(v)]));
   try {
     const table = (input.table ?? '').trim();
-    // 登记仍只收 csv（#248 才放开），预览先放开 parquet / xlsx；format 由 uploadOptionsFor 按扩展名补上 / 核对
+    // 预览与登记收同样的三种扩展名；format 由 uploadOptionsFor 按扩展名补上 / 核对
     const upload = requireUpload(file, table, ['csv', 'parquet', 'xlsx']);
     const opts = uploadOptionsFor(upload, parseUploadOptions(input.options, table)?.[table]);
     const bytes = new Uint8Array(await upload.arrayBuffer());
@@ -108,22 +108,38 @@ async function previewUploadAction(form: FormData, locale: Locale) {
 }
 
 /**
- * 文件上传数据源（ADR-0037）：先校验文件与表名（requireUpload）、读取选项与列数（checkUploadColumns），
+ * 文件上传数据源（ADR-0037）：先校验文件与表名（requireUpload）、读取选项（csv 再核对列数 checkUploadColumns），
  * 把文件写进服务端生成的上传目录（登记时要列出这张表），再登记。登记失败（含探测失败）时删掉目录，不留文件
  */
 async function registerUpload(member: CurrentMember, input: SourceInput, file: FormDataEntryValue | null) {
   const table = (input.table ?? '').trim();
-  const upload = requireUpload(file, table);
-  // 读取选项先校验（此时还没写文件）；指定了编码就只按那一种解码，失败 400，不退回自动识别（ADR-0037）
-  const opts = parseUploadOptions(input.options, table)?.[table];
-  const { text, encoding } = decodeUpload(new Uint8Array(await upload.arrayBuffer()), opts?.encoding);
-  checkUploadColumns(opts, text);
-  // 实际编码（选项指定的或自动识别出的）记进 config.options，不带选项上传也记（ADR-0037）；只有 encoding 的选项照自动识别读
-  const options = JSON.stringify({ [table]: { ...opts, encoding } });
+  // 登记也收 parquet / xlsx；format 由 uploadOptionsFor 按扩展名补上，与扩展名不一致时 400
+  const upload = requireUpload(file, table, ['csv', 'parquet', 'xlsx']);
+  const format = uploadFormatOf(upload);
+  // 读取选项先校验（此时还没写文件）；csv 指定了编码就只按那一种解码，失败 400，不退回自动识别（ADR-0037）
+  const opts = uploadOptionsFor(upload, parseUploadOptions(input.options, table)?.[table]);
+  const bytes = new Uint8Array(await upload.arrayBuffer());
+  // csv：解码并核对列数（探测不读行，列数不符在这里拦），实际编码（选项指定的或自动识别出的）记进 config.options，审计记编码；
+  // parquet / xlsx：二进制不进 decodeUpload，列与类型读文件自带，options 原样存（已带 format；xlsx 的 header 前端传了才有），审计记格式
+  let body: string | Uint8Array;
+  let options: string;
+  let meta: UploadMeta;
+  if (format === 'csv') {
+    const { text, encoding } = decodeUpload(bytes, opts?.encoding);
+    checkUploadColumns(opts, text);
+    body = text;
+    options = JSON.stringify({ [table]: { ...opts, encoding } });
+    meta = { table, file: upload.name, bytes: upload.size, encoding };
+  } else {
+    body = bytes;
+    options = JSON.stringify({ [table]: opts });
+    meta = { table, file: upload.name, bytes: upload.size, format };
+  }
   const dir = crypto.randomUUID();
   try {
-    await storeUpload(member.tenant.id, dir, table, text);
-    return await registerSource(member, { ...input, table, dir, options }, { table, file: upload.name, bytes: upload.size, encoding });
+    // csv 存转码后的文本，parquet / xlsx 原样存字节（ADR-0037）
+    await storeUpload(member.tenant.id, dir, table, body, format);
+    return await registerSource(member, { ...input, table, dir, options }, meta);
   } catch (e) {
     await removeUpload(member.tenant.id, dir);
     throw e;

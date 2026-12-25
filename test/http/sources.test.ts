@@ -10,10 +10,11 @@ import { auditLogs, sources, tasks } from '../../app/.server/db/schema';
 import { lakeRow } from '../../app/.server/lake';
 import { listLakeFiles } from '../../app/.server/lake-storage';
 import { createDispatcher } from '../../app/.server/pipeline/dispatcher';
+import { bronzeSchema } from '../../app/.server/pipeline/sync-engine';
 import { ignoreColumn } from '../../app/.server/mappings';
 import { registerSource, relistSource } from '../../app/.server/sources';
 import { setTenantQuota } from '../../app/.server/tenants';
-import { drain, memberOf, newTenant, publish, selectAllTables } from '../pipeline/fixtures';
+import { drain, memberOf, newTenant, onLake, publish, selectAllTables } from '../pipeline/fixtures';
 import { GBK_SIGNUPS_CSV, grantOnSource, pgSourceInput, READER, WRITER } from '../pipeline/source-fixtures';
 import { dbNameOf } from '../setup-env';
 import { loginAs, resetDb, startApp, type Client, type TestApp } from './harness';
@@ -190,6 +191,60 @@ describe('登记数据源', () => {
     expect(await listLakeFiles(await uploadsOf(tenantId))).toHaveLength(4);
   });
 
+  it('工程师上传 Parquet 登记为文件上传数据源：302 到详情页，湖里字节与上传完全一致、config.options 记 format；同步后原始层列类型与文件一致；审计记 format 不记 encoding', async () => {
+    const { tenantId, browser } = await engineerOf('acme');
+    const bytes = await sampleBytes('parquet');
+    const res = await upload(browser, { name: '上传的指标', table: 'metrics', options: '{"metrics":{"format":"parquet"}}' }, new File([bytes], 'metrics.parquet'));
+    expect(res.status).toBe(302);
+    const id = sourceIdOf(res);
+
+    const [source] = await getDb().select().from(sources).where(eq(sources.id, id));
+    expect(source.config.options).toBe('{"metrics":{"format":"parquet"}}');
+    // 二进制原样存湖，与上传的字节完全一致
+    expect(await listLakeFiles(await uploadsOf(tenantId))).toEqual([{ path: `${source.config.dir}/metrics.parquet`, size: bytes.byteLength }]);
+    expect(new Uint8Array(await readFile(`${await uploadsOf(tenantId)}${source.config.dir}/metrics.parquet`))).toEqual(bytes);
+
+    // 上传审计记格式、不记编码，不含文件内容（ADR-0037）
+    const audits = await getDb().select().from(auditLogs).where(eq(auditLogs.action, 'source.file_uploaded'));
+    expect(audits).toHaveLength(1);
+    expect(audits[0].targetId).toBe(id);
+    expect(audits[0].detail).toEqual({ table: 'metrics', file: 'metrics.parquet', bytes: bytes.byteLength, format: 'parquet' });
+
+    // 同步进原始层：列类型取文件自带的（BIGINT / VARCHAR / DATE）
+    expect((await saveScope(browser, id, ['metrics'], ['metrics'])).status).toBe(302);
+    await drain();
+    await browser.post(`/sources/${id}`, { intent: 'sync' });
+    await drain();
+    const cols = await onLake<{ column_name: string; column_type: string }>(tenantId, `DESCRIBE "${bronzeSchema(id)}"."metrics"`);
+    expect(Object.fromEntries(cols.map(c => [c.column_name, c.column_type]))).toMatchObject({ id: 'BIGINT', name: 'VARCHAR', d: 'DATE' });
+    const rows = await onLake<{ id: string; name: string; d: string }>(tenantId,
+      `SELECT id::VARCHAR AS id, name, d::VARCHAR AS d FROM "${bronzeSchema(id)}"."metrics" ORDER BY id`);
+    expect(rows).toEqual([{ id: '1', name: '张三', d: '2026-10-01' }, { id: '2', name: '李四', d: '2026-10-02' }]);
+  });
+
+  it('工程师上传 xlsx 登记为文件上传数据源：config.options 记 format 与 header，同步后原始层有第一个工作表的行', async () => {
+    const { tenantId, browser } = await engineerOf('acme');
+    const bytes = await sampleBytes('xlsx');
+    const res = await upload(browser, { name: '上传的销售', table: 'sales', options: '{"sales":{"format":"xlsx","header":true}}' }, new File([bytes], 'sales.xlsx'));
+    expect(res.status).toBe(302);
+    const id = sourceIdOf(res);
+
+    const [source] = await getDb().select().from(sources).where(eq(sources.id, id));
+    expect(source.config.options).toBe('{"sales":{"format":"xlsx","header":true}}');
+    expect(new Uint8Array(await readFile(`${await uploadsOf(tenantId)}${source.config.dir}/sales.xlsx`))).toEqual(bytes);
+    const audits = await getDb().select().from(auditLogs).where(eq(auditLogs.action, 'source.file_uploaded'));
+    expect(audits).toHaveLength(1);
+    expect(audits[0].detail).toEqual({ table: 'sales', file: 'sales.xlsx', bytes: bytes.byteLength, format: 'xlsx' });
+
+    // 同步进原始层：第一个工作表的行（read_xlsx 把数字推成 DOUBLE）
+    expect((await saveScope(browser, id, ['sales'], ['sales'])).status).toBe(302);
+    await drain();
+    await browser.post(`/sources/${id}`, { intent: 'sync' });
+    await drain();
+    const rows = await onLake<{ region: string; amount: number }>(tenantId, `SELECT region, amount FROM "${bronzeSchema(id)}"."sales" ORDER BY amount`);
+    expect(rows).toEqual([{ region: '乙', amount: 80 }, { region: '甲', amount: 120.5 }]);
+  });
+
   it('上传前预览返回识别结果与前 20 行，改分隔符后结果随之变化；不建数据源、不写湖、不记审计；分析师 403，超上限 413', async () => {
     const { tenantId, browser } = await engineerOf('acme');
     const sourceCount = async () => (await getDb().select().from(sources).where(eq(sources.tenantId, tenantId))).length;
@@ -269,13 +324,15 @@ describe('登记数据源', () => {
     expect(await listLakeFiles(await uploadsOf(tenantId))).toEqual([]);
   });
 
-  it('上传登记失败（表名不合法、文件为空、不是 .csv、既不是 UTF-8 也不是 GBK、读取选项不合法、名称为空）时 400，不留下数据源与文件；没有 sources:write 的角色 403', async () => {
+  it('上传登记失败（表名不合法、文件为空、不是 .csv / .parquet / .xlsx、既不是 UTF-8 也不是 GBK、读取选项不合法、名称为空）时 400，不留下数据源与文件；没有 sources:write 的角色 403', async () => {
     const { tenantId, browser } = await engineerOf('acme');
     const csv = (name = 'a.csv', body = 'id\n1\n') => new File([body], name);
+    // 内容不会被读（这两条 400 都在读文件之前拦下），取 Parquet 魔数 PAR1 当占位
+    const parquetFile = () => new File([new Uint8Array([0x50, 0x41, 0x52, 0x31])], 'a.parquet');
     for (const [name, table, file, message, options] of [
       ['活动报名', '../escape', csv(), '表名只能包含小写字母'],
       ['活动报名', 'signups', csv('a.csv', ''), '文件是空的'],
-      ['活动报名', 'signups', csv('a.txt'), '.csv 文件'],
+      ['活动报名', 'signups', csv('a.txt'), '.xlsx 文件'],
       // 0x81 是 GBK 双字节的首字节范围但单独出现不合法，UTF-8 与 GBK 都解不了
       ['活动报名', 'signups', new File([new Uint8Array([0x81])], 'a.csv'), '不是 UTF-8'],
       // 读取选项不合法：JSON 不合法、键不是本表名、分隔符两个字符、列类型不在白名单、列数与文件对不上（探测不读行，在路由里拦）
@@ -284,6 +341,9 @@ describe('登记数据源', () => {
       ['活动报名', 'signups', csv(), '分隔符必须是单个字符', '{"signups":{"delim":";;"}}'],
       ['活动报名', 'signups', csv(), '列类型只能', '{"signups":{"columns":{"id":"BLOB"}}}'],
       ['活动报名', 'signups', csv('a.csv', 'id,name\n1,zhang\n'), '读取选项给了 3 列', '{"signups":{"columns":{"id":"VARCHAR","name":"VARCHAR","age":"BIGINT"}}}'],
+      // Parquet / xlsx 的读取选项：format 与扩展名不一致、parquet 带了它不支持的键
+      ['活动报名', 'signups', parquetFile(), '读取选项的格式与文件扩展名不一致', '{"signups":{"format":"xlsx"}}'],
+      ['活动报名', 'signups', parquetFile(), 'Parquet 文件不支持读取选项：delim', '{"signups":{"delim":";"}}'],
       // 选项指定 utf-8 而文件是 GBK：按指定编码严格解码失败，不退回自动识别
       ['活动报名', 'signups', new File([GBK_SIGNUPS_CSV], 'signups.csv'), '不是 UTF-8', '{"signups":{"encoding":"utf-8"}}'],
       // 通过前面的校验、文件已写进上传目录，registerSource 才失败：目录要删掉
@@ -375,6 +435,28 @@ function preview(browser: Client, fields: Record<string, string>, file: File) {
 
 /** 租户数据湖里的上传根目录 */
 const uploadsOf = async (tenantId: string) => `${(await lakeRow(tenantId))!.dataPath}_uploads/`;
+
+/** 进程内 DuckDB 生成登记用的 Parquet / xlsx 样本字节（与 pipeline 的样本同列；xlsx 要先装 excel 扩展，需联网） */
+async function sampleBytes(format: 'parquet' | 'xlsx'): Promise<Uint8Array<ArrayBuffer>> {
+  const file = format === 'parquet' ? 'metrics.parquet' : 'sales.xlsx';
+  const tmp = await mkdtemp(join(tmpdir(), `crm-http-${format}-`));
+  try {
+    const instance = await DuckDBInstance.create(':memory:');
+    const con = await instance.connect();
+    if (format === 'xlsx') await con.run('INSTALL excel; LOAD excel;');
+    await con.run(format === 'parquet'
+      ? `COPY (SELECT 1::BIGINT AS id, '张三' AS name, DATE '2026-10-01' AS d UNION ALL
+          SELECT 2::BIGINT, '李四', DATE '2026-10-02') TO '${join(tmp, file)}' (FORMAT parquet)`
+      : `COPY (SELECT '甲' AS region, 120.5 AS amount UNION ALL SELECT '乙', 80 AS amount) TO '${join(tmp, file)}' (FORMAT xlsx, HEADER true)`);
+    // new Uint8Array(buffer)：拷一份，得到 ArrayBuffer 视角（new File 的 BlobPart 要求）
+    const bytes = new Uint8Array(await readFile(join(tmp, file)));
+    con.closeSync();
+    instance.closeSync();
+    return bytes;
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
 
 /** multipart 提交再次上传表单（intent=reupload），带上文件 */
 function reupload(browser: Client, id: string, fields: Record<string, string>, file: File) {
