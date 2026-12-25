@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Catalog, CatalogEntry, MetricEntry, TagEntry } from '../app/.server/catalog';
 import { catalogFor } from '../app/.server/assistant/tools';
 import { judgeAmbiguity } from '../app/.server/catalog/ambiguity';
+import { missingTerms } from '../app/.server/catalog/missing-concepts';
 import { rankedSearch, visibilityClass } from '../app/.server/catalog/projection';
 import { semanticHash, validatePlan, type AnalysisPlan, type PlanRequest, type PlanStatus, type SelectedRef } from '../app/.server/catalog/plan';
 import { closeDb } from '../app/.server/db/client';
@@ -225,6 +226,10 @@ const ROWS: Row[] = [
   // 旧题两道：draft_query 只选组里一个指标，歧义组照样把计划提成追问（status 不看 mode 的期望，看判定的实际结果）
   { id: 'revenue-ambiguous', question: questionOf('revenue-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:revenue_30d')), status: 'needs_clarification', clarifyNeeded: true },
   { id: 'active-ambiguous', question: questionOf('active-ambiguous'), plan: c => planOf('draft_query', entryOf(c, 'metric:login_count_30d')), status: 'needs_clarification', clarifyNeeded: true },
+  // #1615：原话里的词表词（「忠诚」）在目录里没有定义（名称 / 别名 / 标签取值 / 业务说明都没有）时必须先问，不自己编口径——
+  // 计划复用了口径完全吻合的指标也判 needs_clarification（clarifyNeeded true，问题由代码出固定文字）。
+  // id 不在对话题集里、题面写在本行；判缺失的输入与线上 validate_plan 同源（judge 用同一份 ranked 条目算 missingTerms）
+  { id: 'loyal-missing-term', question: '忠诚会员近一年的消费金额是多少？', plan: c => planOf('reuse_result', entryOf(c, 'metric:revenue_365d')), status: 'needs_clarification', clarifyNeeded: true },
   // #1566：revenue-yoy 漏追问那几次的形状——模型不选「营收」组的任何指标，用 order.* 原始字段自己拼（draft_query）。
   // 原话点了「营收」、组内全是指标、没问过 → 即使没选组内候选也判追问（问题用检索给的候选对比），字段组与标签组不变
   {
@@ -346,6 +351,8 @@ const ROWS: Row[] = [
 describe('代码判定的回归用例表：按对话题固定计划跑 validatePlan（#1465）', () => {
   /** 照线上 catalog_search 组装 ctx（tools.ts）再判定：rankedSearch 排序 → judgeAmbiguity 判歧义 → validatePlan。
    *  成员原话传 row.question（#1475）：判「点了名的口径」用原话，与线上对话轮同源。
+   *  缺必备口径也照线上 validate_plan 传（#1615）：用同一份 ranked 条目按词表判缺失（missingTerms，#1614；
+   *  业务说明这里不传——线上传实体说明，差别只在有没有实体说明含词表词的题，现表没有）。
    *  每次都断言 fallback 为 false：投影没刷完时回退到全 0 得分，judgeAmbiguity 判不出歧义组，追问行会假装通过或假装失败 */
   const judge = async (row: Omit<Row, 'id'>) => {
     const { ranked, fallback } = await rankedSearch(tenant.tenantId, visibilityClass(tenant.analyst.role), catalog, row.question,
@@ -358,7 +365,8 @@ describe('代码判定的回归用例表：按对话题固定计划跑 validateP
     // 不并的话口径检查会被「不在本次检索结果里」淹没；extraRetrieved 同理
     const retrieved = new Set([...ranked.map(r => r.entry.id), ...plan.selected.map(s => s.id), ...(row.extraRetrieved ?? [])]);
     const ambiguity = judgeAmbiguity(ranked, catalog, row.question);
-    return { ambiguity, check: validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.question }) };
+    const missing = missingTerms(row.question, ranked.map(r => r.entry), []).map(t => ({ term: t, reason: 'undefined' as const }));
+    return { ambiguity, check: validatePlan(plan, { catalog: cat, retrieved, ambiguity, memberText: row.question, ...(missing.length ? { missing } : {}) }) };
   };
 
   it.each(ROWS)('$id：$question', async ({ id, ...row }) => {

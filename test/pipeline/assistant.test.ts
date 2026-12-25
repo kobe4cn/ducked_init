@@ -714,6 +714,59 @@ describe('本轮校验状态随答复返回（#1451）', () => {
     expect(turn.plan!.assumptions).toContainEqual({ text: '按成员回答的 revenue_paid 理解『营收』', confirmed: false });
     expect(turn.toolsUsed).toEqual(['catalog_search', 'validate_plan']);
   });
+
+  it('缺必备口径先问（#1615）：原话里的词表词在目录里没有定义时 validate_plan 判追问、问题是固定文字；成员用文字作答后不再问同一句，补了数字条件照常 valid', async () => {
+    platformDefault();
+    // 夹具同 knowledge-context.test.ts 的缺失判定用例：身份打通数据源 + 分析师，目录里没有任何能定义「忠诚」的条目
+    const { acme } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'an@acme.com', 'analyst');
+    // 只用 order.amount 原始字段自己拼的计划（不涉及口径相容性，status 只由缺失判定决定）
+    const plan: AnalysisPlan = {
+      schemaVersion: 1, mode: 'draft_query',
+      selected: [{ id: 'field:order.amount', semanticHash: semanticHash((await catalogFor(analyst)).entries.find(e => e.id === 'field:order.amount')!) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['field:order.amount'] }],
+      assumptions: [], questions: [],
+    };
+    // 第一轮：原话「忠诚会员的订单金额」判出缺「忠诚」，追问文字是固定模板、不由模型写；缺失项没有候选（不生成 ChoiceGroup）
+    fakeLlm(setLlmFetch, n => {
+      if (n === 1) return toolCalls({ name: 'catalog_search', args: { query: '订单金额' } }, TOOL_USAGE);
+      if (n === 2) return toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE);
+      return text('『忠诚』还没有定义，需要先问清楚', TEXT_USAGE);
+    });
+    const first = await assistantTurn(analyst, [{ role: 'user', content: '忠诚会员的订单金额' }], PAGE);
+    expect(first.planStatus).toBe('needs_clarification');
+    expect(first.plan!.mode).toBe('draft_query');
+    expect(first.plan!.questions).toEqual(['『忠诚』在目录里还没有定义，你说的 忠诚 是指什么？可以直接给数字条件']);
+    expect(first.choices).toBeUndefined();
+
+    // 第二轮：成员用不带数字的文字回答（原话里「忠诚」还在、目录里依然没有定义），上一轮的问题随 priorPlan 带回来——
+    // 已经问过这个词就不再问同一句，计划照常 valid
+    const priorPlan = first.plan!;
+    fakeLlm(setLlmFetch, n => (n === 1
+      ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE)
+      : text('好的，按订单金额统计', TEXT_USAGE)));
+    const second = await assistantTurn(analyst, [
+      { role: 'user', content: '忠诚会员的订单金额' },
+      { role: 'assistant', content: first.reply },
+      { role: 'user', content: '忠诚就是常来买的老主顾' },
+    ], PAGE, priorPlan);
+    expect(second.planStatus).toBe('valid');
+    expect(second.plan!.questions).toEqual([]);
+    expect(second.toolsUsed).toEqual(['validate_plan']);
+
+    // 第三轮：成员补了数字条件（金额）——原话给了自己的口径，缺失判定整句不判，照常 valid
+    fakeLlm(setLlmFetch, n => (n === 1
+      ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE)
+      : text('按订单金额超过 5000 元统计', TEXT_USAGE)));
+    const third = await assistantTurn(analyst, [
+      { role: 'user', content: '忠诚会员的订单金额' },
+      { role: 'assistant', content: first.reply },
+      { role: 'user', content: '订单金额超过 5000 元的忠诚会员' },
+    ], PAGE, priorPlan);
+    expect(third.planStatus).toBe('valid');
+    expect(third.plan!.questions).toEqual([]);
+  });
 });
 
 const COUNT_MEMBERS = 'base: customer\nmeasure: { agg: count }\n';

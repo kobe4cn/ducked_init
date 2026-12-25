@@ -26,10 +26,11 @@ import { MAX_DIMENSIONS } from '../../lib/metric-vocab';
 import { assertCan, can, type Permission } from '../access';
 import type { CurrentMember } from '../auth';
 import { expand, groupItems, groupOverview, toMarkdown, type Catalog, type CatalogEntry } from '../catalog';
-import { judgeAmbiguity, type Ambiguity, type AmbiguityGroup } from '../catalog/ambiguity';
+import { judgeAmbiguity, MISSING_CONCEPT_QUESTION, type Ambiguity, type AmbiguityGroup } from '../catalog/ambiguity';
 import { knowledgeContext, type KnowledgeContext } from '../catalog/knowledge-context';
 import { tenantCatalog } from '../catalog/load';
 import { PLAN_SCHEMA, planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan, type PlanCheck, type PlanIssue, type PlanStatus } from '../catalog/plan';
+import { CONCEPT_TERMS } from '../catalog/missing-concepts';
 import { rankedSearch, visibilityClass, visibleCatalog } from '../catalog/projection';
 import type { HitReason, Ranked } from '../catalog/rank';
 import { getDb } from '../db/client';
@@ -110,6 +111,19 @@ const answeredFor = (ctx?: ToolCtx): string[] | undefined => {
     ? [...ctx.priorPlan.selected.map(s => s.id), ...(ctx.priorPlan.excluded ?? []).map(x => x.id), ...(ctx?.answered ?? [])]
     : ctx?.answered;
   return ids?.length ? [...new Set(ids)] : undefined;
+};
+
+/** 成员已经回答过缺失追问的词（#1615）：上一轮判追问时固定文字随计划存下（priorPlan.questions），成员用不带数字的文字作答
+ *  （原话里那个词还在、目录里也依然没有定义）时不再问同一句——从 missing 里去掉，与 answeredFor（问过的组）同一思路。
+ *  工具拿不到完整对话历史（ToolCtx 只有 memberText / priorPlan / answered），判断只看 priorPlan.questions 里有没有
+ *  那个词的固定追问文字（MISSING_CONCEPT_QUESTION 按词渲染），不进 loop.ts 加历史参数 */
+const answeredTermsFor = (ctx?: ToolCtx): Set<string> => {
+  const out = new Set<string>();
+  const questions = ctx?.priorPlan?.questions ?? [];
+  for (const t of CONCEPT_TERMS) {
+    if (questions.includes(MISSING_CONCEPT_QUESTION.replaceAll('{term}', t))) out.add(t);
+  }
+  return out;
 };
 
 const TEXT = { type: 'string' };
@@ -473,9 +487,15 @@ export const TOOLS: AssistantTool[] = [
       // 未点名的待复核假设与模型假设改为未确认不以本轮做过检索为前提（#1438）；只有存草稿、填工作台两处重新校验不传（评测改用本轮 status，#1451）。
       // 带上成员本轮原话（#1476）：判「点了名的口径」用原话，派生的 unknown 不追问
       const ambiguity = mergeAmbiguity((await memberAmbiguityFor(actor, ctx)) ?? NO_AMBIGUITY, ctx?.ambiguity ?? NO_AMBIGUITY);
+      // 缺必备口径先问（#1615，ADR-0063）：知识上下文（与 memberAmbiguityFor 共用 memberSearch 的同一次，缓存在 ctx.memberRanked）
+      // 带来按词表判出的缺失（#1614），去掉成员已经回答过的词后传给 validatePlan——缺定义就先问，不自己编口径。
+      // 没有原话（外部 MCP 不带 ctx）或投影回退时 missing 为空，行为不变；只有 validate_plan 传，存草稿、填工作台
+      // 的重新校验（#1501）不传，行为与改前一致
+      const answeredTerms = answeredTermsFor(ctx);
+      const missing = ((await memberSearch(actor, ctx))?.missing ?? []).filter(m => !answeredTerms.has(m.term));
       // 本轮展示过的条目先补齐（#1510，见 withShownValues）再校验：ctx.plan 带走的是补齐后的计划（check.plan 原样解析回）
       const catalog = await catalogFor(actor);
-      const check = validatePlan(withShownValues(plan, ctx, catalog), { catalog, retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText, answered: answeredFor(ctx) });
+      const check = validatePlan(withShownValues(plan, ctx, catalog), { catalog, retrieved: ctx?.retrieved ?? new Set(), ambiguity, memberText: ctx?.memberText, answered: answeredFor(ctx), ...(missing.length ? { missing } : {}) });
       // 本轮收到的最后一份结构合法的计划（status 不是 valid 也算）带走：随对话保存，存草稿前重新校验用（ADR-0050）；
       // 代码判定的 clarifyNeeded 一起带走，助手循环用它区分「必须追问」与模型自己选的 clarify（#1441）；
       // 本轮的 status 也带走（#1451），评测按它判定、不在轮外重新校验。
