@@ -1,14 +1,20 @@
 // test/retrieval-chain.test.ts —— 依赖链找全率的棘轮（scripts/eval-retrieval/chain-golden.ts）：每题标出起点条目与完整依赖链，
-// 链上标识都在目录快照里、每段链都对得上快照里的真实依赖；仅关键词、前 20 名的整链率 / 链上条目率不低于 FLOOR。
-// 检索改好或多跳（ADR-0063）落地后抬高 FLOOR；变低说明检索退步。纯函数，不读库、不调模型
+// 链上标识都在目录快照里、每段链都对得上快照里的真实依赖；仅关键词、前 20 名的整链率 / 链上条目率不低于 FLOOR，
+// 检索前 20 ∪ 多跳（默认 3 跳、默认预算，ADR-0063）的不低于 CHAIN_FLOOR 且高于仅关键词基线。
+// 检索或多跳改好后抬高下限并重记 docs/test-plans/requirements-eval-baseline.md；变低说明退步。纯函数，不读库、不调模型
 import { describe, expect, it } from 'vitest';
+import { CHAIN_BUDGET, chainStarts, expandChain } from '../app/.server/catalog/knowledge-chain';
 import { rank } from '../app/.server/catalog/rank';
 import { CHAIN_GOLDEN, chainRecall } from '../scripts/eval-retrieval/chain-golden';
 import { REAL_CATALOG, REAL_ROWS } from '../scripts/eval-retrieval/real-golden';
 
 /** 仅关键词的下限：2026-12-23 实测整链率 2/10 = 20%、链上条目率 13/38 = 34.21%（向下取两位小数）。数值低是预期：
- *  仅关键词的检索不带依赖展开，链尾的字段基本带不出来；多跳（ADR-0063）落地后抬高 */
+ *  仅关键词的检索不带依赖展开，链尾的字段基本带不出来 */
 const FLOOR = { full: 0.2, items: 0.34 };
+
+/** 多跳（检索前 20 ∪ 默认 3 跳、默认预算）的下限：2026-12-25 实测整链率 8/10 = 80%、链上条目率 34/38 = 89.47%
+ *  （向下取两位小数，scripts/eval-retrieval/chain-hops.ts）；两道实体起点题用的是「实体 → 名下字段」，不属于三种关联，多跳提不上去 */
+const CHAIN_FLOOR = { full: 0.8, items: 0.89 };
 
 const byId = new Map(REAL_CATALOG.entries.map(e => [e.id, e]));
 
@@ -67,6 +73,19 @@ describe('依赖链找全率黄金集', () => {
     const recall = chainRecall(rs);
     expect(recall.full).toBeGreaterThanOrEqual(FLOOR.full);
     expect(recall.items).toBeGreaterThanOrEqual(FLOOR.items);
+  });
+
+  it('检索前 20 ∪ 多跳（默认 3 跳、默认预算）高于仅关键词基线，且不低于多跳下限', () => {
+    const rs = CHAIN_GOLDEN.map(c => {
+      const ranked = rank(REAL_ROWS, REAL_CATALOG, c.q, {}, 20, []);
+      const chain = expandChain(REAL_CATALOG, chainStarts(ranked), { hops: 3, budget: CHAIN_BUDGET, exclude: new Set(ranked.map(x => x.entry.id)) });
+      return { chain: c.chain, found: new Set([...ranked.map(x => x.entry.id), ...chain.entries.map(x => x.entry.id)]) };
+    });
+    const recall = chainRecall(rs);
+    expect(recall.full).toBeGreaterThan(FLOOR.full);
+    expect(recall.items).toBeGreaterThan(FLOOR.items);
+    expect(recall.full).toBeGreaterThanOrEqual(CHAIN_FLOOR.full);
+    expect(recall.items).toBeGreaterThanOrEqual(CHAIN_FLOOR.items);
   });
 
   it('chainRecall 接受任意一组找到的标识，不依赖 rank（多跳落地后直接复用来对比）', () => {

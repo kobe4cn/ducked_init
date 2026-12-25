@@ -119,6 +119,29 @@ qwen4-max 3 次的合计：97.6% / 88.1%、97.6% / 90.5%、92.9% / 88.1%，3 次
 pnpm vitest run test/retrieval-chain.test.ts
 ```
 
+### 依赖链找全率：检索 ∪ 多跳（#1656）
+
+多跳展开（`app/.server/catalog/knowledge-chain.ts` 的 `expandChain`，ADR-0063 多跳一节）落地后，在上一节的同一份黄金集上与仅关键词基线的对比。每题取仅关键词前 20 名当候选，`chainStarts` 取前 5 个非 capability 条目当起点，`exclude` 去掉候选里已有的条目，预算用默认 1500（`KNOWLEDGE_CHAIN_BUDGET`）；found = 检索 id ∪ 多跳放进文字的条目 id，统计函数同 `chainRecall`，「多跳平均 token」是 `estimateTokens(expandChain(...).text)` 对 10 题的平均（0 跳不展开，为 0）。
+
+| 跳数 | 整链率 | 链上条目率 | 多跳平均 token |
+|---|---|---|---|
+| 0（即仅关键词基线） | 20.00% | 34.21% | 0 |
+| 1 | 50.00% | 63.16% | 294.2 |
+| 2 | 80.00% | 89.47% | 370.4 |
+| 3（默认） | 80.00% | 89.47% | 370.4 |
+| 4 | 80.00% | 89.47% | 370.4 |
+| 5 | 80.00% | 89.47% | 370.4 |
+
+- 日期：2026-12-25
+- 提交：e11a72c5（分支 sandcastle/issue-1656）
+- 默认 3 跳的整链率 8/10 = 80%、链上条目率 34/38 = 89.47%，钉进 `test/retrieval-chain.test.ts` 的 `CHAIN_FLOOR`（0.80 / 0.89）
+- 2–5 跳持平：fmcglab 的链最长两跳（标签 → 指标 → 字段），默认 3 跳已到头，预算（实测最多约 370 token）也远没到 1500
+- 两道实体起点题（各门店每周的终端动销量、每个网点在哪个城市）的链用的是「实体 → 名下字段」，不属于三种关联，多跳提不上去——这也是整链率停在 8/10 的原因
+
+```sh
+pnpm tsx scripts/eval-retrieval/chain-hops.ts
+```
+
 ## 对话评测基线（#1445 第二版，2026-12-02，main 18c3f0cf，planPromptVersion 3992d626）
 
 #1467–#1472、#1484、#1486、#1499 合并后重记的基线，替换下面的首版。逐题数字与计数在 `scripts/eval-requirements/baseline/qwen4-max.json`、`qwen-plus.json`。knownFailing 按本次结果重写（3 次里过不了 2 次的题），没有沿用首版的名单。控费起见（2026-12-01 起门槛只跑 qwen4-max 对话评测），这一版没有重跑单次评测。这一版写于 #1507 之前（基线只有人写题的旧格式）；#1507 起对话评测分「人写题 / 真实题·调优 / 真实题·留出」三组，默认题集 = 人写题 + 调优，留出集单列在 `--holdout` 跑出来的 `groups.holdout` 里、不进 Sandcastle 门槛。
