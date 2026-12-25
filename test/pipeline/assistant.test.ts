@@ -1171,6 +1171,24 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     expect(system.indexOf(`id: metric:member_count`) ).toBeGreaterThan(system.indexOf('chain:'));
   });
 
+  it('ADR-0063 多跳条目记进 shown：模型直接引用多跳段里的指标但 semanticHash 抄错，validate_plan 按展示值补齐、照样有效', async () => {
+    const { analyst, entry } = await publishTierWithMetric();
+    const plan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:member_count', version: entry.version, semanticHash: 'wrong' }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:member_count'] }],
+      assumptions: [], questions: [],
+    };
+    fakeLlm(setLlmFetch, n => n === 1
+      ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE)
+      : text('计划可用', TEXT_USAGE));
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '按会员等级分层统计' }], PAGE);
+    // 哈希抄错只能靠 shown 补：多跳段的条目没记进 shown 的话这里会判「依赖变了」
+    expect(turn.planStatus).toBe('valid');
+    expect(turn.plan?.selected[0].semanticHash).toBe(semanticHash(entry));
+  });
+
   it('租户的 knowledge_max_hops 为 0 时系统提示没有 chain: 段（助手提示与改前一致）', async () => {
     const { acme, analyst } = await publishTierWithMetric();
     await getDb().update(tenants).set({ knowledgeMaxHops: 0 }).where(eq(tenants.id, acme));
