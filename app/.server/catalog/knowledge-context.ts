@@ -68,6 +68,8 @@ export async function knowledgeContext(actor: CurrentMember, query: string,
     const terms = missingTerms(query, [...hits, ...chain.entries].map(x => x.entry), notes.values());
     if (terms.length) {
       const found = await rankedSearch(actor.tenant.id, cls, catalog, terms.join(' '), scope, 10, { hybrid: tenant?.hybridSearch ?? false });
+      // 补检索自己回退时 supplement 为空、缺的照样列出
+      if (!found.fallback) supplement = found.ranked;
       const droppedEntries = chain.dropped.flatMap(id => { const e = catalog.entries.find(x => x.id === id); return e ? [e] : []; });
       missing = missingReasons(terms, supplement.map(r => r.entry), droppedEntries);
     }
