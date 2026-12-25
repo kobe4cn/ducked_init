@@ -503,8 +503,11 @@ export const TOOLS: AssistantTool[] = [
       if (ctx) ctx.planIssues = check.issues;
       if (check.plan && ctx) { ctx.plan = check.plan; ctx.clarifyNeeded = check.clarifyNeeded; ctx.planStatus = check.status; }
       // 原话判出的歧义没经过 catalog_search，choices 里还没有它的候选：判出必须追问时换成合并后的组（同一形状，前端才有可点的候选）；
-      // 没判出追问歧义组时不覆盖（catalog_search 留下的未命中候选组等原值照旧）
-      if (ctx && check.clarifyNeeded && ambiguity.groups.length) ctx.choices = ambiguity.groups.map(g => ({ term: g.term, candidates: g.candidates }));
+      // 只取问题真正写进计划的组（#1615）：clarifyNeeded 可能只因缺失项成立，这时没追问的组（有默认指向、选的是豁免字段、
+      // 没选也不算绕过等）不该出候选按钮；缺失项本身没有候选、不生成 ChoiceGroup。没判出追问歧义组时不覆盖
+      // （catalog_search 留下的未命中候选组等原值照旧）
+      const askedGroups = check.clarifyNeeded ? ambiguity.groups.filter(g => g.questions.some(q => check.plan?.questions.includes(q))) : [];
+      if (ctx && askedGroups.length) ctx.choices = askedGroups.map(g => ({ term: g.term, candidates: g.candidates }));
       // 原话点名单候选指标判追问（#1579）：没有歧义组时 choices 换成 named 的词与候选，前端才有可点的候选按钮
       else if (ctx && check.clarifyNeeded && check.askedNamed?.length) ctx.choices = check.askedNamed.map(n => ({ term: n.term, candidates: n.candidates }));
       // 问过的组放行后不再作为追问候选返回（#1513）：成员已经回答过（文字或点选）、这轮计划按回答选一排余通过了校验，

@@ -767,6 +767,56 @@ describe('本轮校验状态随答复返回（#1451）', () => {
     expect(third.planStatus).toBe('valid');
     expect(third.plan!.questions).toEqual([]);
   });
+
+  it('只因缺失判追问时不带没追问的歧义组候选（#1615 review）：原话里的歧义组已问过（answered 覆盖）、计划没选组内条目，choices 不出这个组的候选', async () => {
+    platformDefault();
+    const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    // 两个营收指标同挂别名「营收」（照 #1513 的夹具）：原话里的「营收」照样判成歧义组
+    const BY_CREATED = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n';
+    const BY_PAID = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: paid_at, days: 30 }\n';
+    for (const [key, yaml] of [['revenue_created', BY_CREATED], ['revenue_paid', BY_PAID]] as const) {
+      await createDefinition(author, 'metric', key, yaml);
+      await publishDefinition(reviewer, 'metric', key, 1);
+    }
+    await getDb().insert(knowledgeAliases).values([
+      { tenantId: acme, targetId: 'metric:revenue_created', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+      { tenantId: acme, targetId: 'metric:revenue_paid', alias: '营收', basedOn: [], createdByEmail: 'de@acme.com' },
+    ]);
+    const catalog = await catalogFor(analyst);
+    const ref = (id: string) => {
+      const entry = catalog.entries.find(e => e.id === id)!;
+      if (entry.kind !== 'metric') throw new Error(`${id} 发布后不在目录里`);
+      return { id, version: entry.version, semanticHash: semanticHash(entry) };
+    };
+    // 上一轮问过「营收」组（questions 非空，selected / excluded 覆盖组里的两个候选）：本轮 answered 与组有交集，
+    // 计划只用原始字段也不算绕过指标组（#1566），这个组不追问
+    const priorPlan: AnalysisPlan = {
+      schemaVersion: 1, mode: 'reuse_result',
+      selected: [ref('metric:revenue_created')],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['metric:revenue_created'] }],
+      assumptions: [], questions: ['营收按 created_at 还是 paid_at 算？'],
+      excluded: [{ id: 'metric:revenue_paid', reason: '口径待成员澄清' }],
+    };
+    const plan: AnalysisPlan = {
+      schemaVersion: 1, mode: 'draft_query',
+      selected: [{ id: 'field:order.amount', semanticHash: semanticHash(catalog.entries.find(e => e.id === 'field:order.amount')!) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer', inputs: ['field:order.amount'] }],
+      assumptions: [], questions: [],
+    };
+    // 不调 catalog_search：choices 的原值是空的，只看 validate_plan 怎么填
+    fakeLlm(setLlmFetch, n => (n === 1
+      ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE)
+      : text('『忠诚』还没有定义，需要先问清楚', TEXT_USAGE)));
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '忠诚会员的营收，按原始订单金额算' }], PAGE, priorPlan);
+    expect(turn.planStatus).toBe('needs_clarification');
+    expect(turn.plan!.questions).toEqual(['『忠诚』在目录里还没有定义，你说的 忠诚 是指什么？可以直接给数字条件']);
+    // 缺失项没有候选，没追问的「营收」组也不该出候选按钮
+    expect(turn.choices ?? []).not.toContainEqual(expect.objectContaining({ term: '营收' }));
+    expect(turn.choices).toBeUndefined();
+  });
 });
 
 const COUNT_MEMBERS = 'base: customer\nmeasure: { agg: count }\n';
