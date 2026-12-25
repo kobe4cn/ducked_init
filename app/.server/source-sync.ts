@@ -13,7 +13,7 @@ import { readResult, type InputOf } from './pipeline/task-contracts';
 import type { SyncRecord } from './pipeline/sync-engine';
 import { requireSource, SourceError } from './source-config';
 import { confirmedTables, largeTableSyncHours, syncIntervalMinutes, syncTables } from './sources';
-import { checkUploadColumns, decodeUpload, requireUpload, storeUpload } from './uploads';
+import { checkUploadColumns, decodeUpload, requireUpload, storeUpload, uploadFormatOf } from './uploads';
 import { insertTask } from './tasks';
 
 /** 同步历史取最近多少次同步任务 */
@@ -68,10 +68,10 @@ export async function syncSource(actor: CurrentMember, sourceId: string, { recon
 }
 
 /**
- * 再次上传（ADR-0037）：对文件上传数据源已登记的表再次上传同名文件，按这张表登记时的读取选项转码后覆盖原文件，
- * 同一事务里改这张表的 upsert_only 并记审计，提交后入队一次同步。mode 为 upsert（按业务主键增量，只新增与更新、不发现删除）
- * 要求这张表有主键（源端主键或已确认的业务主键），replace（整表替换）走现有全量比对、发现删除。
- * 预检到有同步或核对在排队或运行就 400，文件与库都还没动；预检之后到 syncSource 之间被别的同步抢先的极小窗口不做补偿（下个周期接上）
+ * 再次上传（ADR-0037）：对文件上传数据源已登记的表再次上传同名文件，按登记时的格式覆盖原文件（csv 按这张表登记时的读取选项转码，
+ * parquet / xlsx 原样写二进制，#1647），同一事务里改这张表的 upsert_only 并记审计，提交后入队一次同步。mode 为 upsert（按业务主键增量，
+ * 只新增与更新、不发现删除）要求这张表有主键（源端主键或已确认的业务主键），replace（整表替换）走现有全量比对、发现删除。
+ * 预检到有同步或核对在排队或运行就 400，文件与库都还没动；换格式与预检一样在写文件之前拦下；预检之后到 syncSource 之间被别的同步抢先的极小窗口不做补偿（下个周期接上）
  */
 export async function reuploadTable(actor: CurrentMember, sourceId: string, table: string, mode: 'replace' | 'upsert', file: FormDataEntryValue | null) {
   assertCan(actor, 'sources:write');
@@ -85,19 +85,32 @@ export async function reuploadTable(actor: CurrentMember, sourceId: string, tabl
   }
   const reason = await pendingReason(getDb(), actor.tenant.id, sourceId);
   if (reason) throw new SourceError(reason);
-  const upload = requireUpload(file, table);
-  // 读取选项按登记时校验过的 config.options（读法同 source-config 的 uploadSpec）；转码沿用原编码，不重新预览
+  const upload = requireUpload(file, table, ['csv', 'parquet', 'xlsx']);
+  // 读取选项按登记时校验过的 config.options（读法同 source-config 的 uploadSpec）；登记格式看 options 里的 format，没登记 options 时按 csv
   const opts = source.config.options ? (JSON.parse(source.config.options) as Record<string, UploadReadOptions>)[table] : undefined;
-  const { text, encoding } = decodeUpload(new Uint8Array(await upload.arrayBuffer()), opts?.encoding);
-  checkUploadColumns(opts, text);
-  await storeUpload(actor.tenant.id, source.config.dir, table, text);
+  const format = opts?.format ?? 'csv';
+  // 再次上传只收与登记时相同的格式：换成别的扩展名会和湖里已有的 <表名>.<登记扩展名> 并存，listTables 列出两张同名表（#1647）
+  if (uploadFormatOf(upload) !== format) throw new SourceError(`再次上传要用与登记时相同的格式（.${format}）`);
+  const bytes = new Uint8Array(await upload.arrayBuffer());
+  const detail: Record<string, unknown> = { table, file: upload.name, bytes: upload.size, mode };
+  if (format === 'csv') {
+    // csv 沿用登记时识别的原编码转码成 UTF-8 后覆盖，不重新预览
+    const { text, encoding } = decodeUpload(bytes, opts?.encoding);
+    checkUploadColumns(opts, text);
+    await storeUpload(actor.tenant.id, source.config.dir, table, text);
+    detail.encoding = encoding;
+  } else {
+    // parquet / xlsx 是二进制，原样覆盖不转码（#1646）；审计记 format，不记 encoding
+    await storeUpload(actor.tenant.id, source.config.dir, table, bytes, format);
+    detail.format = format;
+  }
   await getDb().transaction(async tx => {
     await tx.update(sourceTables).set({ upsertOnly: mode === 'upsert' })
       .where(and(eq(sourceTables.sourceId, sourceId), eq(sourceTables.tableName, table)));
     // detail 自己拼：UploadMeta 没有 mode（照首次上传的 source.file_uploaded，但不显示在 describe 里）
     await recordAudit(tx, {
       tenantId: actor.tenant.id, actor, action: 'source.file_uploaded', targetType: 'source', targetId: sourceId,
-      detail: { table, file: upload.name, bytes: upload.size, encoding, mode },
+      detail,
     });
   });
   return syncSource(actor, sourceId);

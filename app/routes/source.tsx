@@ -618,7 +618,7 @@ function Reupload({ table, submitting }: { table: TableView; submitting: boolean
       <Form method="post" encType="multipart/form-data" preventScrollReset className="mt-1 space-y-1">
         <input type="hidden" name="intent" value="reupload" />
         <input type="hidden" name="table" value={table.name} />
-        <Input type="file" name="file" accept=".csv" required className="h-7 max-w-full text-xs" />
+        <Input type="file" name="file" accept=".csv,.parquet,.xlsx" required className="h-7 max-w-full text-xs" />
         <label className="flex items-center gap-1" data-mode="replace">
           <input type="radio" name="mode" value="replace" defaultChecked />
           <span>{t('整表替换')}</span>

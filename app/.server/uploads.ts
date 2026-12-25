@@ -70,9 +70,19 @@ export async function removeUpload(tenantId: string, dir: string) {
   await deleteLakeFiles(await uploadDirUri(tenantId, dir));
 }
 
-/** 校验上传的文件与表名（登记、预览与再次上传共用），返回收窄后的文件；表名拼进文件路径，先校验再用，防路径穿越 */
-export function requireUpload(file: FormDataEntryValue | null, table: string): File {
-  if (!(file instanceof File) || !file.name.toLowerCase().endsWith('.csv')) throw new SourceError('请选择一份 .csv 文件');
+/** 上传文件按小写扩展名判格式：.parquet / .xlsx 是各自的格式，其余都当 csv */
+export function uploadFormatOf(file: File): UploadFormat {
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.parquet')) return 'parquet';
+  if (name.endsWith('.xlsx')) return 'xlsx';
+  return 'csv';
+}
+
+/** 校验上传的文件与表名（登记、预览与再次上传共用），返回收窄后的文件；表名拼进文件路径，先校验再用，防路径穿越。
+ * formats 是允许的扩展名（默认只收 csv，#248 才放开登记 parquet / xlsx），按扩展名收（其他扩展名不当 csv），报错把允许的都列出来 */
+export function requireUpload(file: FormDataEntryValue | null, table: string, formats: UploadFormat[] = ['csv']): File {
+  const allowed = formats.map(f => `.${f}`).join(' / ');
+  if (!(file instanceof File) || !formats.some(f => file.name.toLowerCase().endsWith(`.${f}`))) throw new SourceError(`请选择一份 ${allowed} 文件`);
   if (file.size === 0) throw new SourceError('文件是空的');
   if (!UPLOAD_TABLE.test(table)) throw new SourceError(UPLOAD_TABLE_RULE);
   return file;

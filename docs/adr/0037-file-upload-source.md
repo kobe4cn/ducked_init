@@ -24,7 +24,7 @@
 - 整表替换：就是现有的全量比对，有主键按主键 + 整行哈希，发现新增、更新与删除；没有主键按整行多重集，改一行算删除加新增。
 - 按业务主键增量：只新增 / 更新、不删除，名单只是补充时用。要求这张表已有主键（源端或 `confirmKey` 确认的业务主键），否则拒绝。`source_tables.upsert_only` 记下这次选的方式，同步时 `stageKeyedDiff` 跳过「不见了」的主键，之后的同步沿用，直到下次上传换方式。
 
-**审计。** 上传（登记时与再次上传）记 `source.file_uploaded`，详情 `{ table, file, bytes, encoding, mode? }`，不含文件内容。同步与其他数据源一样记在任务与同步历史里，不另记审计。
+**审计。** 上传（登记时与再次上传）记 `source.file_uploaded`，详情 `{ table, file, bytes, encoding | format, mode? }`：CSV 记原编码 `encoding`，Parquet / Excel 记格式 `format`（#1647），不含文件内容。同步与其他数据源一样记在任务与同步历史里，不另记审计。
 
 ## 已接受的取舍
 

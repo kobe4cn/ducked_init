@@ -120,7 +120,7 @@
     "app/.server/snapshots.ts": 13,
     "app/.server/source-config.ts": 67,
     "app/.server/source-key-check.ts": 1,
-    "app/.server/source-sync.ts": 8,
+    "app/.server/source-sync.ts": 9,
     "app/.server/source-verify.ts": 1,
     "app/.server/source-views.ts": 12,
     "app/.server/sources.ts": 38,
