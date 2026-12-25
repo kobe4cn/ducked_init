@@ -580,7 +580,7 @@ describe('一词多义先点选（#1636：先停下、选择由服务端核对�
     expect(entries).toContain('metric:revenue_flow');
   });
 
-  it('点选后 user 消息照样带 chain: 段（#1666）：段里有选中指标的 paid_at，没有从落选候选出发的那支（它的 id 与 created_at 都不在提示里）', async () => {
+  it('点选后 user 消息照样带 chain: 段（#1666）：段里有选中指标的 paid_at，没有从落选候选出发的那支（段里没有它的 id 与 created_at）', async () => {
     const acme = await seedAmbiguity('an-picked-chain@acme.com', 'de-picked-chain@acme.com', '货款', [['flow_sum', 'created_at'], ['paid_sum', 'paid_at']]);
     const analyst = await memberOf(acme, 'an-picked-chain@acme.com', 'analyst');
     platformDefault();
