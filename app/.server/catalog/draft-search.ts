@@ -41,10 +41,11 @@ export function draftAmbiguityOf(ctx: Pick<KnowledgeContext, 'catalog' | 'ambigu
 
 /**
  * 起草用的检索：按成员权限可见的目录、与需求相关的条目（能力条目除外）与歧义判定，外加多跳段 chain（#1613，ADR-0063）。
+ * chosen 是成员为歧义词点选的口径（条目 id，#1666）：透传给 knowledgeContext，从没被选中的候选出发的那几支不进多跳段（核对仍在入口做）。
  * embedding 超时或不可用由 vectorHits 自己吞掉，只少向量一路，起草不失败
  */
-export async function draftSearch(actor: CurrentMember, query: string, limit: number): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null; notes: Map<string, string>; chain: string }> {
-  const { catalog, ranked: hits, fallback, ambiguity, notes, chain } = await knowledgeContext(actor, query, { limit, capabilities: false, chain: true });
+export async function draftSearch(actor: CurrentMember, query: string, limit: number, chosen?: string[]): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null; notes: Map<string, string>; chain: string }> {
+  const { catalog, ranked: hits, fallback, ambiguity, notes, chain } = await knowledgeContext(actor, query, { limit, capabilities: false, chain: true, chosen });
   const defaulted = new Set(ambiguity.defaults.map(d => d.entryId));
   const entries = [...hits.filter(r => defaulted.has(r.entry.id)), ...hits.filter(r => !defaulted.has(r.entry.id))].map(r => r.entry);
   // notes（实体条目 id → 业务说明）透传给起草提示（#1635，knowledgeContext 的 notes 是全目录带说明的实体、与命中了什么无关）：

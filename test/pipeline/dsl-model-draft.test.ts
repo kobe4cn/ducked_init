@@ -580,6 +580,29 @@ describe('一词多义先点选（#1636：先停下、选择由服务端核对�
     expect(entries).toContain('metric:revenue_flow');
   });
 
+  it('点选后 user 消息照样带 chain: 段（#1666）：段里有选中指标的 paid_at，没有从落选候选出发的那支（它的 id 与 created_at 都不在提示里）', async () => {
+    const acme = await seedAmbiguity('an-picked-chain@acme.com', 'de-picked-chain@acme.com', '货款', [['flow_sum', 'created_at'], ['paid_sum', 'paid_at']]);
+    const analyst = await memberOf(acme, 'an-picked-chain@acme.com', 'analyst');
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(MODEL_REVENUE, USAGE));
+
+    const ok = await modelDraftForDefinition(analyst, 'metric', '按月看货款', [{ term: '货款', entryId: 'metric:paid_sum' }]);
+    if (!('yaml' in ok)) throw new Error('核对通过应当起草');
+    expect(ok.ambiguity).toBe(null);
+    const user = received[0]!.body.messages[1]!.content;
+    // 多跳段照常在（#1613 的位置）：夹在「与需求相关的条目」与 # 需求 之间，选中那支的窗口字段在段里
+    const atChain = user.indexOf('chain:');
+    const atRequest = user.indexOf('# 需求');
+    expect(atChain).toBeGreaterThan(user.indexOf('# 与需求相关的条目'));
+    expect(atChain).toBeLessThan(atRequest);
+    // 从没被选中的候选（metric:flow_sum）出发的那支不进段：段里只有选中那支的 paid_at，它的 id 与 created_at 都不在
+    // （# 语义目录的分组列表仍会列全部已发布条目，那是 #855 的分层上下文，与多跳无关，所以只在段里断言不在）
+    const chain = user.slice(atChain, atRequest);
+    expect(chain).toContain('id: field:order.paid_at');
+    expect(chain).not.toContain('metric:flow_sum');
+    expect(chain).not.toContain('field:order.created_at');
+  });
+
   it('检索回退（排序抛错、得分全 0）时不打断：不带选择也照常起草（#1636，照工作台 #1626 的回退用例）', async () => {
     const acme = await seedAmbiguity('an-fb@acme.com', 'de-fb@acme.com', '营业额', [['revenue_fb', 'created_at'], ['gmv_fb', 'paid_at']]);
     const analyst = await memberOf(acme, 'an-fb@acme.com', 'analyst');

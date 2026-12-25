@@ -20,6 +20,7 @@ import type { Ranked } from './rank';
  *  fallback 是检索投影不可用的回退标记（得分全为 0）；ambiguity 是 judgeAmbiguity 的原始结果；
  *  notes 是实体条目 id → 业务说明——现在只有实体与字段条目会带出所属实体的说明，指标、标签不带（扩大范围在工作台接入那张票）；
  *  chain 是多跳展开的一段（#1657）：text 拼块头与条目行、entries 是实际放进文字的条目与来路，只在 opts.chain 时做，否则 text 为 ''；
+ *  成员点选了歧义口径（opts.chosen，#1666）时，从没被选中的候选出发的那几支不进段，同组被选中的那支照常展开；
  *  missing 是缺的必备口径（#1614）：原话里的业务概念词在这次放进上下文的条目（ranked + chain.entries）与实体业务说明里都没有定义，
  *  投影回退时不判、原话给了数字条件时不判，为空数组；supplement 是只用缺的词定向补检索的一次结果（#1614，limit 10）：
  *  单独放、不并进 ranked、也不参与歧义判定，怎么用是后面票的事 */
@@ -39,12 +40,17 @@ export interface KnowledgeContext {
  * 截到 limit，**然后**才判歧义（与起草原来的顺序一致）；opts.spaceIds 是原话里点名的空间（助手按成员原话挑出来传进来，起草不传）；
  * opts.chain 为真时另做多跳展开（三个入口都传：助手 #1657、工作台与定义起草 #1613）：起点取检索结果的前几个非能力条目，按租户的 knowledge_max_hops 逐跳（跳数 0 就是关闭，text 为 ''），
  * 预算是 knowledgeChainBudget()，ranked 里已有的条目不重复输出（exclude 用整份 ranked）；多跳条目不并进 ranked，也不参与歧义判定（judgeAmbiguity 只吃 hits）。
+ * opts.chosen 是成员为歧义词点选的口径（条目 id，#1666）：有歧义且检索没有回退时，点选过的组里没被选中的候选不再当起点（展开前的 chainStarts 里滤掉，
+ * 空出来的名额不补第 6 个命中），选中的那支照常展开——先滤再展开，两支共享的依赖才不会被名次靠前的落选候选占走（visited 按起点名次先到先得）；
+ * 落选候选只是不当起点，仍在 exclude 里（它们在 hits 中）：选中口径真的依赖某个落选候选时展开会经过它但不输出它，下游挂在选中那支下面，那是选中口径自己的依赖。
+ * 不传 chosen、没有歧义或检索回退时一支不去，多跳段与没点选时逐字相同。chosen 在函数内部判（两个入口只检索一次，调用时还不知道有没有歧义），
+ * 入口对 chosen 的核对（stale）不变：重新检索后已经没有歧义时这里因 ambiguous 为 false 不过滤，与入口「忽略 chosen」一致。
  * 缺失判定与补检索（#1614）：主检索不回退时按词表认原话里缺的必备口径（missingTerms，只认这次放进上下文的条目与实体业务说明），
  * 缺了就用缺的词再检索一次（同一 scope、limit 10、不调聊天模型）单独放进 supplement；补到的词不再缺失，剩下的按定义它的条目
  * 是不是在多跳因预算整条舍弃（chain.dropped）里给 reason。投影回退时不判缺失、不补检索（missing / supplement 都为空）。
  */
 export async function knowledgeContext(actor: CurrentMember, query: string,
-  opts?: { limit?: number; spaceIds?: string[]; capabilities?: boolean; chain?: boolean }): Promise<KnowledgeContext> {
+  opts?: { limit?: number; spaceIds?: string[]; capabilities?: boolean; chain?: boolean; chosen?: string[] }): Promise<KnowledgeContext> {
   const cls = visibilityClass(actor.role);
   const limit = opts?.limit ?? 20;
   const catalog = visibleCatalog(await tenantCatalog(actor.tenant.id), cls);
@@ -57,8 +63,19 @@ export async function knowledgeContext(actor: CurrentMember, query: string,
     ? ranked.filter(r => !r.entry.id.startsWith('capability:')).slice(0, limit)
     : ranked;
   const hops = tenant?.knowledgeMaxHops ?? 0;
+  // 歧义判定提到多跳之前（#1666）：点选过的组里没被选中的候选不当起点。fallback 时 judgeAmbiguity 会一律判成歧义（见文件头），
+  // 那时不能拿 chosen 去滤（与入口回退时照常起草一致）；chosen 没传 / 为空时一支不去
+  const ambiguity = judgeAmbiguity(hits, catalog, query);
+  const dropStarts = new Set<string>();
+  const chosen = ambiguity.ambiguous && !fallback ? opts?.chosen : undefined;
+  if (chosen?.length) {
+    for (const g of ambiguity.groups) {
+      if (!g.candidates.some(id => chosen.includes(id))) continue;
+      for (const id of g.candidates) if (!chosen.includes(id)) dropStarts.add(id);
+    }
+  }
   const chain = opts?.chain && hops > 0
-    ? expandChain(catalog, chainStarts(hits), { hops, budget: knowledgeChainBudget(), exclude: new Set(hits.map(r => r.entry.id)) })
+    ? expandChain(catalog, chainStarts(hits).filter(s => !dropStarts.has(s.entry.id)), { hops, budget: knowledgeChainBudget(), exclude: new Set(hits.map(r => r.entry.id)) })
     : { text: '', entries: [] as ChainEntry[], dropped: [] as string[] };
   const notes = entityNotes(catalog);
   // 投影回退时不判缺失（票里的坑）；补检索只调一次、自己回退时 supplement 为空但缺的照样列出
@@ -74,7 +91,7 @@ export async function knowledgeContext(actor: CurrentMember, query: string,
       missing = missingReasons(terms, supplement.map(r => r.entry), droppedEntries);
     }
   }
-  return { catalog, ranked: hits, fallback, ambiguity: judgeAmbiguity(hits, catalog, query), notes, chain, missing, supplement };
+  return { catalog, ranked: hits, fallback, ambiguity, notes, chain, missing, supplement };
 }
 
 /** 实体条目的业务说明（#1569）：目录里带说明的实体条目，id → 说明原文 */
