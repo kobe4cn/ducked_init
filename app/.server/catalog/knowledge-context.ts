@@ -11,6 +11,7 @@ import { judgeAmbiguity, type Ambiguity } from './ambiguity';
 import { CAPABILITIES } from './capabilities';
 import type { Catalog } from './index';
 import { chainStarts, expandChain, knowledgeChainBudget, type ChainEntry } from './knowledge-chain';
+import { missingReasons, missingTerms, type MissingTerm } from './missing-concepts';
 import { tenantCatalog } from './load';
 import { rankedSearch, visibilityClass, visibleCatalog } from './projection';
 import type { Ranked } from './rank';
@@ -18,12 +19,17 @@ import type { Ranked } from './rank';
 /** 知识上下文（ADR-0063）：catalog 是按成员权限裁剪的目录；ranked 是检索结果（capabilities: false 时已去掉能力条目并截到 limit）；
  *  fallback 是检索投影不可用的回退标记（得分全为 0）；ambiguity 是 judgeAmbiguity 的原始结果；
  *  notes 是实体条目 id → 业务说明——现在只有实体与字段条目会带出所属实体的说明，指标、标签不带（扩大范围在工作台接入那张票）；
- *  chain 是多跳展开的一段（#1657）：text 拼块头与条目行、entries 是实际放进文字的条目与来路，只在 opts.chain 时做，否则 text 为 '' */
+ *  chain 是多跳展开的一段（#1657）：text 拼块头与条目行、entries 是实际放进文字的条目与来路，只在 opts.chain 时做，否则 text 为 ''；
+ *  missing 是缺的必备口径（#1614）：原话里的业务概念词在这次放进上下文的条目（ranked + chain.entries）与实体业务说明里都没有定义，
+ *  投影回退时不判、原话给了数字条件时不判，为空数组；supplement 是只用缺的词定向补检索的一次结果（#1614，limit 10）：
+ *  单独放、不并进 ranked、也不参与歧义判定，怎么用是后面票的事 */
 export interface KnowledgeContext {
   catalog: Catalog; ranked: Ranked[]; fallback: boolean;
   ambiguity: Ambiguity;
   notes: Map<string, string>;
   chain: { text: string; entries: ChainEntry[] };
+  missing: MissingTerm[];
+  supplement: Ranked[];
 }
 
 /**
@@ -33,6 +39,9 @@ export interface KnowledgeContext {
  * 截到 limit，**然后**才判歧义（与起草原来的顺序一致）；opts.spaceIds 是原话里点名的空间（助手按成员原话挑出来传进来，起草不传）；
  * opts.chain 为真时另做多跳展开（三个入口都传：助手 #1657、工作台与定义起草 #1613）：起点取检索结果的前几个非能力条目，按租户的 knowledge_max_hops 逐跳（跳数 0 就是关闭，text 为 ''），
  * 预算是 knowledgeChainBudget()，ranked 里已有的条目不重复输出（exclude 用整份 ranked）；多跳条目不并进 ranked，也不参与歧义判定（judgeAmbiguity 只吃 hits）。
+ * 缺失判定与补检索（#1614）：主检索不回退时按词表认原话里缺的必备口径（missingTerms，只认这次放进上下文的条目与实体业务说明），
+ * 缺了就用缺的词再检索一次（同一 scope、limit 10、不调聊天模型）单独放进 supplement；补到的词不再缺失，剩下的按定义它的条目
+ * 是不是在多跳因预算整条舍弃（chain.dropped）里给 reason。投影回退时不判缺失、不补检索（missing / supplement 都为空）。
  */
 export async function knowledgeContext(actor: CurrentMember, query: string,
   opts?: { limit?: number; spaceIds?: string[]; capabilities?: boolean; chain?: boolean }): Promise<KnowledgeContext> {
@@ -40,8 +49,8 @@ export async function knowledgeContext(actor: CurrentMember, query: string,
   const limit = opts?.limit ?? 20;
   const catalog = visibleCatalog(await tenantCatalog(actor.tenant.id), cls);
   const [tenant] = await getDb().select({ hybridSearch: tenants.hybridSearch, knowledgeMaxHops: tenants.knowledgeMaxHops }).from(tenants).where(eq(tenants.id, actor.tenant.id));
-  const { ranked, fallback } = await rankedSearch(actor.tenant.id, cls, catalog, query,
-    { memberSpaceId: actor.space.id, spaceIds: opts?.spaceIds },
+  const scope = { memberSpaceId: actor.space.id, spaceIds: opts?.spaceIds };
+  const { ranked, fallback } = await rankedSearch(actor.tenant.id, cls, catalog, query, scope,
     opts?.capabilities === false ? limit + CAPABILITIES.length : limit,
     { hybrid: tenant?.hybridSearch ?? false });
   const hits = opts?.capabilities === false
@@ -50,8 +59,20 @@ export async function knowledgeContext(actor: CurrentMember, query: string,
   const hops = tenant?.knowledgeMaxHops ?? 0;
   const chain = opts?.chain && hops > 0
     ? expandChain(catalog, chainStarts(hits), { hops, budget: knowledgeChainBudget(), exclude: new Set(hits.map(r => r.entry.id)) })
-    : { text: '', entries: [] as ChainEntry[] };
-  return { catalog, ranked: hits, fallback, ambiguity: judgeAmbiguity(hits, catalog, query), notes: entityNotes(catalog), chain };
+    : { text: '', entries: [] as ChainEntry[], dropped: [] as string[] };
+  const notes = entityNotes(catalog);
+  // 投影回退时不判缺失（票里的坑）；补检索只调一次、自己回退时 supplement 为空但缺的照样列出
+  let missing: MissingTerm[] = [];
+  let supplement: Ranked[] = [];
+  if (!fallback) {
+    const terms = missingTerms(query, [...hits, ...chain.entries].map(x => x.entry), notes.values());
+    if (terms.length) {
+      const found = await rankedSearch(actor.tenant.id, cls, catalog, terms.join(' '), scope, 10, { hybrid: tenant?.hybridSearch ?? false });
+      const droppedEntries = chain.dropped.flatMap(id => { const e = catalog.entries.find(x => x.id === id); return e ? [e] : []; });
+      missing = missingReasons(terms, supplement.map(r => r.entry), droppedEntries);
+    }
+  }
+  return { catalog, ranked: hits, fallback, ambiguity: judgeAmbiguity(hits, catalog, query), notes, chain, missing, supplement };
 }
 
 /** 实体条目的业务说明（#1569）：目录里带说明的实体条目，id → 说明原文 */

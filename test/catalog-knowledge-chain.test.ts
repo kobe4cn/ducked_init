@@ -105,7 +105,7 @@ describe('多跳展开 expandChain()', () => {
   });
 
   it('只给语义相近、没有关联的条目时不展开，返回空文字与空条目', () => {
-    expect(expandChain(catalog, ranked(entryOf(catalog, 'field:order.status')), { hops: 3, budget: CHAIN_BUDGET })).toEqual({ text: '', entries: [] });
+    expect(expandChain(catalog, ranked(entryOf(catalog, 'field:order.status')), { hops: 3, budget: CHAIN_BUDGET })).toEqual({ text: '', entries: [], dropped: [] });
   });
 
   it('指标 A 依赖 B、B 依赖 A 的环不重复', () => {
@@ -115,11 +115,11 @@ describe('多跳展开 expandChain()', () => {
   });
 
   it('hops=0 返回空文字与空条目', () => {
-    expect(expandChain(catalog, ranked(entryOf(catalog, 'tag:vip')), { hops: 0, budget: CHAIN_BUDGET })).toEqual({ text: '', entries: [] });
+    expect(expandChain(catalog, ranked(entryOf(catalog, 'tag:vip')), { hops: 0, budget: CHAIN_BUDGET })).toEqual({ text: '', entries: [], dropped: [] });
   });
 
   it('依赖 id 不在目录里时跳过（裁剪后的目录没有这条）', () => {
-    expect(expandChain(catalog, ranked(entryOf(catalog, 'metric:broken')), { hops: 2, budget: CHAIN_BUDGET })).toEqual({ text: '', entries: [] });
+    expect(expandChain(catalog, ranked(entryOf(catalog, 'metric:broken')), { hops: 2, budget: CHAIN_BUDGET })).toEqual({ text: '', entries: [], dropped: [] });
   });
 
   it('链按起点名次、再按叶子距离排；先到的起点占住的条目后到的起点不再重复', () => {
@@ -140,7 +140,7 @@ describe('多跳展开 expandChain()', () => {
     const r = expandChain(catalog, ranked(entryOf(catalog, 'tag:vip')), { hops: 2, budget: 10000 });
     expect(estimateTokens(r.text)).toBeLessThanOrEqual(10000);
     expect(r.text).toContain('- id: field:order.amount');
-    expect(expandChain(catalog, ranked(entryOf(catalog, 'tag:vip')), { hops: 2, budget: 3 })).toEqual({ text: '', entries: [] });
+    expect(expandChain(catalog, ranked(entryOf(catalog, 'tag:vip')), { hops: 2, budget: 3 })).toEqual({ text: '', entries: [], dropped: ['metric:revenue', 'field:order.amount', 'field:order.created_at'] });
   });
 
   it('预算放不下时整条舍弃，接着试下一条：短链放得下，长链整条不在', () => {
@@ -154,6 +154,8 @@ describe('多跳展开 expandChain()', () => {
     expect(ids(mixed)).toEqual(['field:order.status']);
     expect(mixed.text).not.toContain('metric:revenue');
     expect(estimateTokens(mixed.text)).toBeLessThanOrEqual(budget);
+    // 整条舍弃的长链节点 id 记进 dropped（#1614 用它认「预算放不下」），放进去的短链不在
+    expect(mixed.dropped).toEqual(['metric:revenue', 'field:order.amount', 'field:order.created_at']);
   });
 
   it('放不下先压缩中间节点（叶子保持完整格式）再试，压缩后的条目照常进 entries', () => {

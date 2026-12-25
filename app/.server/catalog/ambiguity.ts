@@ -71,8 +71,8 @@ function conditionValues(f: Condition): unknown[] {
   return Array.isArray(f.value) ? f.value : [f.value];
 }
 
-/** 查询里按最长匹配出现了的那些词（q 已小写）：长的先认，被已认的出现覆盖的不算 */
-function named(labels: Iterable<string>, q: string): Set<string> {
+/** 查询里按最长匹配出现了的那些词（q 已小写）：长的先认，被已认的出现覆盖的不算。缺失判定（missing-concepts）也用它认词表 */
+export function named(labels: Iterable<string>, q: string): Set<string> {
   const covered: [number, number][] = [];
   const out = new Set<string>();
   for (const label of [...new Set(labels)].filter(Boolean).sort((a, b) => b.length - a.length)) {

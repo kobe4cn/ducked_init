@@ -75,7 +75,7 @@ describe('知识上下文公共模块', () => {
     const { acme, author, reviewer, analyst } = await setup();
     await publishOrderAmount({ acme, author, reviewer });
     const plain = await knowledgeContext(analyst, '销售额');
-    expect(plain.chain).toEqual({ text: '', entries: [] });
+    expect(plain.chain).toEqual({ text: '', entries: [], dropped: [] });
     const withChain = await knowledgeContext(analyst, '销售额', { chain: true });
     expect(plain.ranked).toEqual(withChain.ranked);
     expect(plain.ambiguity).toEqual(withChain.ambiguity);
@@ -101,7 +101,7 @@ describe('知识上下文公共模块', () => {
     await publishOrderAmount({ acme, author, reviewer });
     await getDb().update(tenants).set({ knowledgeMaxHops: 0 }).where(eq(tenants.id, acme));
     const ctx = await knowledgeContext(analyst, '销售额', { chain: true });
-    expect(ctx.chain).toEqual({ text: '', entries: [] });
+    expect(ctx.chain).toEqual({ text: '', entries: [], dropped: [] });
     expect(ctx.ranked.some(r => r.entry.id === 'metric:order_amount')).toBe(true);
   });
 });

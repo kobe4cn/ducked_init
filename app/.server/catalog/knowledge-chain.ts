@@ -107,9 +107,10 @@ const HEADER = 'chain: entries reached from the candidates along definition depe
  * 多跳展开（ADR-0063 多跳一节）：从 starts 沿三种明确关联逐跳展开到 opts.hops 层，返回排好的一段文字与实际放进文字的条目。
  * 一条链是从起点到一个叶子（没有新的下一跳，或到了跳数上限）的路径；链按（起点名次升序，叶子距离升序）排，
  * 整条要么放进要么不放：完整格式放不下先压缩中间节点，还放不下整条舍弃。一条都没放进时 text 为 ''（不给块头）。
- * exclude 里的条目照常经过、照常展开，只是不输出。entries 只收实际放进 text 的条目，顺序与文字一致
+ * exclude 里的条目照常经过、照常展开，只是不输出。entries 只收实际放进 text 的条目，顺序与文字一致。
+ * dropped 是整条舍弃的链上的条目 id（去重、已放进的不算，#1614）：缺失判定拿它认「多跳预算放不下的必备口径」
  */
-export function expandChain(catalog: Catalog, starts: Ranked[], opts: { hops: number; budget: number; exclude?: Set<string> }): { text: string; entries: ChainEntry[] } {
+export function expandChain(catalog: Catalog, starts: Ranked[], opts: { hops: number; budget: number; exclude?: Set<string> }): { text: string; entries: ChainEntry[]; dropped: string[] } {
   const byId = new Map(catalog.entries.map(e => [e.id, e]));
   // 实体关系：relation 条目两端是字段 id，各记一笔「实体 → 另一端实体」
   const relations = new Map<string, string[]>();
@@ -171,6 +172,7 @@ export function expandChain(catalog: Catalog, starts: Ranked[], opts: { hops: nu
   const lines: string[] = [];
   const entries: ChainEntry[] = [];
   const placed = new Set<string>();
+  const dropped = new Set<string>();
   for (const chain of chains) {
     const leaf = chain[chain.length - 1];
     const todo = chain.filter(n => n.parent && !exclude.has(n.id) && !placed.has(n.id));
@@ -181,12 +183,16 @@ export function expandChain(catalog: Catalog, starts: Ranked[], opts: { hops: nu
       return estimateTokens([HEADER, ...merged].join('\n')) <= opts.budget ? candidate : null;
     };
     const candidate = attempt(false) ?? attempt(true);
-    if (!candidate) continue;
+    if (!candidate) {
+      // 整条舍弃：链上的条目（可能与前一条舍弃的链共享）记进 dropped，缺失判定要拿它们认「预算放不下」
+      for (const n of todo) dropped.add(n.id);
+      continue;
+    }
     lines.push(...candidate);
     for (const n of todo) {
       placed.add(n.id);
       entries.push({ entry: n.entry, via: n.via, edge: n.edge, depth: n.depth, start: n.start });
     }
   }
-  return { text: lines.length ? [HEADER, ...lines].join('\n') : '', entries };
+  return { text: lines.length ? [HEADER, ...lines].join('\n') : '', entries, dropped: [...dropped] };
 }
