@@ -175,9 +175,10 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
  * 需求里的词能对上多个口径不同的条目、又没有生效的默认指向时（#1626），不调模型，返回 { ambiguity }（待选的歧义组），也不写审计；
  * 此时带了 chosen（成员为歧义词点选的口径，#1627）就先核对：词集合必须与歧义组完全相同（同一个词出现两次也算无效）、
  * 每个标识都在该组的候选里，不通过按「过期」返回 { ambiguity, stale: true }（状态码 400 由调用方给），同样不调模型、不写审计；
- * 通过则按所选口径起草——提示里带「成员已选」行、没被选的候选条目不进知识段（knowledgeBlock），也不放多跳段（#1666 的收窄）。
+ * 通过则按所选口径起草——提示里带「成员已选」行、没被选的候选条目不进知识段（knowledgeBlock）；多跳段照常放，
+ * 只去掉从没被选中的候选出发的那几支（#1666，knowledgeContext 里滤）。
  * 提示里业务知识段（#1602）之后还有多跳段（#1613，ADR-0063）：knowledgeContext 按 knowledge_max_hops 展开的依赖条目，
- * 用自己的预算、不挤占表目录与知识段；没有命中、检索回退或点选过口径时没有。
+ * 用自己的预算、不挤占表目录与知识段；没有命中或检索回退时没有。
  * 重新检索后已经没有歧义（如期间设了默认指向、需求改得不再歧义）时忽略 chosen，照常起草；检索回退（投影不可用）或词有默认指向时也不打断。
  * chosen 只带词与标识：名称与同组其他候选由服务端从算出的候选里取，不信表单。
  * 需求为空或超过 MAX_REQUEST 字时 400；没配置模型服务时 409（都不发请求）；模型失败或 SQL 没通过校验时 422（没通过时审计 valid: false）；
@@ -205,7 +206,7 @@ export async function draftWorkbenchSql(
       // 只检索一次（#1626）：歧义判定与业务知识段共用这一次知识上下文（limit 是 workbench-knowledge 的 RANK_LIMIT，#1627 统一）。
       // 检索可能调 embedding，已在 withLlmContext 内、resolveProvider 之后。有歧义（没有回退、词没有生效的默认指向）就先停下：
       // 没传选择时返回待选组（不调模型、不写审计，#1626）；传了选择先核对（#1627），不通过按「过期」返回，同样不调模型、不写审计
-      const ctx = await knowledgeContext(actor, request, { limit: RANK_LIMIT, capabilities: false, chain: true });
+      const ctx = await knowledgeContext(actor, request, { limit: RANK_LIMIT, capabilities: false, chain: true, chosen: chosen?.map(c => c.entryId) });
       const ambiguity = draftAmbiguityOf(ctx);
       if (ambiguity) {
         if (!chosen?.length) return { ambiguity };
@@ -231,9 +232,9 @@ export async function draftWorkbenchSql(
       const knowledge = picked
         ? knowledgeBlock(ctx, tables, undefined, picked)
         : ctx.fallback || !ctx.ranked.length ? '' : knowledgeBlock(ctx, tables);
-      // 多跳段（#1613，ADR-0063）：接在知识段之后、用自己的预算（不挤占表目录与知识段）；成员点选过口径的那次起草不放
-      // （#1666 的收窄，见 issue 的 sandcastle:decided 评论），检索回退或没有命中时也没有；跳数为 0 时 ctx.chain.text 本来就是 ''
-      const chain = picked || ctx.fallback || !ctx.ranked.length ? '' : ctx.chain.text;
+      // 多跳段（#1613，ADR-0063）：接在知识段之后、用自己的预算（不挤占表目录与知识段）；点选过口径的那次照样放，
+      // 从没被选中的候选出发的那几支已在 knowledgeContext 里去掉（#1666），检索回退或没有命中时也没有；跳数为 0 时 ctx.chain.text 本来就是 ''
+      const chain = ctx.fallback || !ctx.ranked.length ? '' : ctx.chain.text;
       let output: { sql?: string; unsupported?: string; notes?: unknown[] };
       try {
         output = await chatJson<{ sql?: string; unsupported?: string; notes?: unknown[] }>(tenantId, 'workbench_draft', draftMessages(request, text, knowledge, chain), WORKBENCH_DRAFT_SCHEMA, { signal });

@@ -875,7 +875,7 @@ describe('起草提示里的业务知识段（#1602，ADR-0063）', () => {
 });
 
 // 工作台起草也带多跳段（#1613，ADR-0063）：knowledgeContext 传 chain: true，多跳段用自己的预算、接在知识段之后；
-// 成员点选过口径的那次起草不放（#1666 的收窄，见 issue 的 sandcastle:decided 评论），跳数为 0 时提示与改前一致。
+// 点选过口径的那次起草照样放，只去掉从没被选中的候选出发的那几支（#1666），跳数为 0 时提示与改前一致。
 // 库在 describe 之间共用：本 describe 种的标签（「会员等级」）与指标不影响前面用例（它们的检索词对不上），点选用例的别名（「流水」）也只在这里用
 describe('起草提示里的多跳段（#1613，ADR-0063）', () => {
   /** 第一次模型请求的 system 消息（与 #1602 describe 的同名 helper 各管各的） */
@@ -929,7 +929,7 @@ describe('起草提示里的多跳段（#1613，ADR-0063）', () => {
     for (const ref of (await listCatalog(await analyst())).silver.map(e => e.ref)) expect(system).toContain(ref);
   });
 
-  it('成员点选过口径的那次起草不放多跳段（#1666 收窄）：system 有「成员已选」行、没有 chain:（前提：这个需求本有多跳段）', async () => {
+  it('成员点选口径后照样带多跳段（#1666）：段里有选中指标的 paid_at，没有从落选候选出发的那支（它的 created_at 与来路都不在）', async () => {
     await publishFlowAmbiguity();
     const me = await analyst();
     // 前提：同一个需求不点选时确有多跳段（指标的依赖实体不在检索结果里）
@@ -942,7 +942,13 @@ describe('起草提示里的多跳段（#1613，ADR-0063）', () => {
       .toEqual({ sql, catalogTruncated: false });
     const system = systemOf(received);
     expect(system).toContain('成员已选：按 flow_paid（metric:flow_paid）理解『流水』');
-    expect(system).not.toContain('chain:');
+    // 多跳段照常在：选中那支的依赖字段在 chain: 一节里
+    const atChain = system.indexOf('chain:');
+    expect(atChain).toBeGreaterThan(0);
+    expect(system.indexOf('id: field:order.paid_at')).toBeGreaterThan(atChain);
+    // 从没被选中的候选（metric:flow_created）出发的那支不进段：它的依赖字段不在，也没有以它为来路的条目
+    expect(system).not.toContain('field:order.created_at');
+    expect(system).not.toContain('via: metric:flow_created');
   });
 
   it('租户的 knowledge_max_hops 为 0 时没有 chain: 段，system 与不传第 4 个参数的 draftMessages 逐字相同（提示与改前一致）', async () => {

@@ -212,7 +212,7 @@ export async function modelDraftForDefinition(actor: CurrentMember, kind: string
     const failed = (detail: Record<string, unknown>) => recordAudit(getDb(), {
       tenantId, actor, action: 'definition.model_draft_failed', targetType: 'definition', detail: { kind, ...detail },
     });
-    const { catalog, entries, ambiguity, notes, chain } = await draftSearch(actor, request, SEARCH_LIMIT);
+    const { catalog, entries, ambiguity, notes, chain } = await draftSearch(actor, request, SEARCH_LIMIT, chosen?.map(c => c.entryId));
     // 一词多义先停下（#1636，核对照 workbench-ai.ts 的 #1627）：候选待选就返回，不调模型、也不走下面的 failed 审计；
     // 选择由服务端核对：词集合与歧义组完全一致（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
     let picks: { term: string; entryId: string; name: string }[] | undefined;
@@ -234,8 +234,9 @@ export async function modelDraftForDefinition(actor: CurrentMember, kind: string
       }
       filtered = entries.filter(e => !others.has(e.id));
     }
-    // 多跳段（#1613）：没点选过口径时带上（chain 为空串时给 undefined，提示与原来逐字相同）；点选过的不放，收窄留给 #1666
-    const messages = definitionDraftMessages(kind, request, catalog, filtered, notes, picks, picks ? undefined : chain || undefined);
+    // 多跳段（#1613）：点选过口径的那次照样带上，从没被选中的候选出发的那几支已在 knowledgeContext 里去掉（#1666，draftSearch 透传 chosen）；
+    // chain 为空串时给 undefined，提示与原来逐字相同
+    const messages = definitionDraftMessages(kind, request, catalog, filtered, notes, picks, chain || undefined);
     if (!Array.isArray(messages)) throw new DslError(messages.unavailable);
     // 指标沿用一句话解析的输出形状（#1162）：宽松 Schema 放行平铺输出（llm_calls.schema_valid 记的是宽松校验的结果，与 #959 一致），
     // 收拢（normalizeParseOutput）后先判整条做不到（#1323：spec 为空对象且 unsupported 非空，否则严格校验会报缺 base / measure 的
