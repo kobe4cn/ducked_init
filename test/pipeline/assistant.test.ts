@@ -1189,6 +1189,26 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     expect(turn.plan?.selected[0].semanticHash).toBe(semanticHash(entry));
   });
 
+  it('ADR-0063 多跳段在候选块之后、prior_plan 之前：对话里带上一份计划时系统提示顺序是 candidates → chain → prior_plan', async () => {
+    const { analyst, entry } = await publishTierWithMetric();
+    const prior = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:member_count', version: entry.version, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:member_count'] }],
+      assumptions: [], questions: [],
+    };
+    const { received } = fakeLlm(setLlmFetch, () => text('好的', TEXT_USAGE));
+    await assistantTurn(analyst, [{ role: 'user', content: '按会员等级分层统计' }], PAGE, prior);
+    const system = received[0].body.messages[0].content as string;
+    // 三段都在（否则顺序断言是空断言），且多跳段夹在候选块与 prior_plan 之间
+    expect(system).toContain('candidates:');
+    expect(system).toContain('chain:');
+    expect(system).toContain('prior_plan:');
+    expect(system.indexOf('candidates:')).toBeLessThan(system.indexOf('chain:'));
+    expect(system.indexOf('chain:')).toBeLessThan(system.indexOf('prior_plan:'));
+  });
+
   it('租户的 knowledge_max_hops 为 0 时系统提示没有 chain: 段（助手提示与改前一致）', async () => {
     const { acme, analyst } = await publishTierWithMetric();
     await getDb().update(tenants).set({ knowledgeMaxHops: 0 }).where(eq(tenants.id, acme));
