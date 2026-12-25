@@ -264,7 +264,8 @@ describe('混合检索', () => {
     expect(onCalls.length).toBeGreaterThan(0);
     expect(onCalls.some(([ranked]) => ranked.some(r => r.entry.id === 'metric:churn_forecast')), JSON.stringify(onCalls.map(([ranked]) => ranked.map(r => r.entry.id))))
       .toBe(true);
-    expect(received.slice(callsBefore).map(r => r.body.input)).toEqual([[QUERY]]); // 原话检索为查询算了一次向量
+    // 原话检索为查询算了一次向量；「流失」是词表里的业务概念词、这次上下文里没有定义，缺失判定用它定向补检索一次（#1614），同样走混合、多一次查询 embedding
+    expect(received.slice(callsBefore).map(r => r.body.input)).toEqual([[QUERY], ['流失']]);
 
     // 关掉开关：memberAmbiguity 缓存在 ctx 上，换新 ctx 再跑——排序列表没有该条目、不再为原话发查询 embedding
     await getDb().update(tenants).set({ hybridSearch: false }).where(eq(tenants.id, acme));
