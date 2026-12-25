@@ -10,31 +10,37 @@ import { tenants } from '../db/schema';
 import { judgeAmbiguity, type Ambiguity } from './ambiguity';
 import { CAPABILITIES } from './capabilities';
 import type { Catalog } from './index';
+import { chainStarts, expandChain, knowledgeChainBudget, type ChainEntry } from './knowledge-chain';
 import { tenantCatalog } from './load';
 import { rankedSearch, visibilityClass, visibleCatalog } from './projection';
 import type { Ranked } from './rank';
 
 /** 知识上下文（ADR-0063）：catalog 是按成员权限裁剪的目录；ranked 是检索结果（capabilities: false 时已去掉能力条目并截到 limit）；
  *  fallback 是检索投影不可用的回退标记（得分全为 0）；ambiguity 是 judgeAmbiguity 的原始结果；
- *  notes 是实体条目 id → 业务说明——现在只有实体与字段条目会带出所属实体的说明，指标、标签不带（扩大范围在工作台接入那张票） */
+ *  notes 是实体条目 id → 业务说明——现在只有实体与字段条目会带出所属实体的说明，指标、标签不带（扩大范围在工作台接入那张票）；
+ *  chain 是多跳展开的一段（#1657）：text 拼块头与条目行、entries 是实际放进文字的条目与来路，只在 opts.chain 时做（AI 助手），起草和工作台不传、text 为 '' */
 export interface KnowledgeContext {
   catalog: Catalog; ranked: Ranked[]; fallback: boolean;
   ambiguity: Ambiguity;
   notes: Map<string, string>;
+  chain: { text: string; entries: ChainEntry[] };
 }
 
 /**
  * 取一份知识上下文：检索走 rankedSearch（与助手 catalog_search 同一条路），歧义判定走 judgeAmbiguity（词的默认指向 ADR-0056 生效），
  * embedding 超时或不可用由 vectorHits 自己吞掉，只少向量一路，不失败。opts.limit 不传默认 20（助手正好用的候选条数）；
  * opts.capabilities 为 false 时（起草的用法，能力说明已在起草的系统里，不占名额）多取 CAPABILITIES.length 条、去掉能力条目、
- * 截到 limit，**然后**才判歧义（与起草原来的顺序一致）；opts.spaceIds 是原话里点名的空间（助手按成员原话挑出来传进来，起草不传）
+ * 截到 limit，**然后**才判歧义（与起草原来的顺序一致）；opts.spaceIds 是原话里点名的空间（助手按成员原话挑出来传进来，起草不传）；
+ * opts.chain 为真时（助手的用法）另做多跳展开：起点取检索结果的前几个非能力条目，按租户的 knowledge_max_hops 逐跳（跳数 0 就是关闭，text 为 ''），
+ * 预算是 knowledgeChainBudget()，ranked 里已有的条目不重复输出（exclude 用整份 ranked）；多跳条目不并进 ranked，也不参与歧义判定（judgeAmbiguity 只吃 hits）。
+ * 起草与工作台不传 opts.chain，多跳只在 AI 助手（#1657）那边
  */
 export async function knowledgeContext(actor: CurrentMember, query: string,
-  opts?: { limit?: number; spaceIds?: string[]; capabilities?: boolean }): Promise<KnowledgeContext> {
+  opts?: { limit?: number; spaceIds?: string[]; capabilities?: boolean; chain?: boolean }): Promise<KnowledgeContext> {
   const cls = visibilityClass(actor.role);
   const limit = opts?.limit ?? 20;
   const catalog = visibleCatalog(await tenantCatalog(actor.tenant.id), cls);
-  const [tenant] = await getDb().select({ hybridSearch: tenants.hybridSearch }).from(tenants).where(eq(tenants.id, actor.tenant.id));
+  const [tenant] = await getDb().select({ hybridSearch: tenants.hybridSearch, knowledgeMaxHops: tenants.knowledgeMaxHops }).from(tenants).where(eq(tenants.id, actor.tenant.id));
   const { ranked, fallback } = await rankedSearch(actor.tenant.id, cls, catalog, query,
     { memberSpaceId: actor.space.id, spaceIds: opts?.spaceIds },
     opts?.capabilities === false ? limit + CAPABILITIES.length : limit,
@@ -42,7 +48,11 @@ export async function knowledgeContext(actor: CurrentMember, query: string,
   const hits = opts?.capabilities === false
     ? ranked.filter(r => !r.entry.id.startsWith('capability:')).slice(0, limit)
     : ranked;
-  return { catalog, ranked: hits, fallback, ambiguity: judgeAmbiguity(hits, catalog, query), notes: entityNotes(catalog) };
+  const hops = tenant?.knowledgeMaxHops ?? 0;
+  const chain = opts?.chain && hops > 0
+    ? expandChain(catalog, chainStarts(hits), { hops, budget: knowledgeChainBudget(), exclude: new Set(hits.map(r => r.entry.id)) })
+    : { text: '', entries: [] as ChainEntry[] };
+  return { catalog, ranked: hits, fallback, ambiguity: judgeAmbiguity(hits, catalog, query), notes: entityNotes(catalog), chain };
 }
 
 /** 实体条目的业务说明（#1569）：目录里带说明的实体条目，id → 说明原文 */

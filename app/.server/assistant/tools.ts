@@ -127,7 +127,7 @@ export const memberSearch = async (actor: CurrentMember, ctx?: ToolCtx): Promise
   if (!ctx.memberRanked) {
     const spaceIds = (await getDb().select({ id: spaces.id, name: spaces.name }).from(spaces).where(eq(spaces.tenantId, actor.tenant.id)))
       .filter(s => memberText.includes(s.name)).map(s => s.id);
-    ctx.memberRanked = await knowledgeContext(actor, memberText, { spaceIds });
+    ctx.memberRanked = await knowledgeContext(actor, memberText, { spaceIds, chain: true });
   }
   return ctx.memberRanked;
 };

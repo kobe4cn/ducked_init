@@ -16,6 +16,7 @@ import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } f
 import { saveClaim } from '../../app/.server/knowledge/claims';
 import { ABORTED, LlmError, setLlmFetch } from '../../app/.server/llm';
 import { saveBusinessNote } from '../../app/.server/business-notes';
+import { addAlias } from '../../app/.server/knowledge/aliases';
 import { resetDb } from '../http/harness';
 import { memberOf, newTenant } from './fixtures';
 import { embeddings, fakeLlm, platformDefault, platformEmbedding, platformTier, text, toolCalls } from './llm-fixtures';
@@ -1126,6 +1127,62 @@ describe('计划随对话，存草稿 / 填工作台前重新校验（ADR-0050�
     // 候选算预填（preloaded），这轮没有新检索；一次通过也没有退回
     expect(turn).not.toHaveProperty('searched');
     expect(turn).not.toHaveProperty('retried');
+  });
+
+  /** 发布 member_count 与依赖它的标签 member_tier，标签挂别名「会员等级」：原话命中标签（候选），
+   *  指标本身不进候选（口径说的是「消费者数」，原话里没有），只随多跳段进系统提示 */
+  async function publishTierWithMetric() {
+    const { acme, author, reviewer } = await publishedIdentitySources();
+    const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
+    platformDefault();
+    await createDefinition(author, 'metric', 'member_count', COUNT_MEMBERS);
+    await publishDefinition(reviewer, 'metric', 'member_count', 1);
+    await createDefinition(author, 'tag', 'member_tier', TIER);
+    await publishDefinition(reviewer, 'tag', 'member_tier', 1);
+    await addAlias(author, { targetId: 'tag:member_tier', alias: '会员等级' });
+    const entry = (await catalogFor(analyst)).entries.find(e => e.id === 'metric:member_count')!;
+    if (entry.kind !== 'metric') throw new Error('member_count 发布后不在目录里');
+    return { acme, author, reviewer, analyst, entry };
+  }
+
+  it('ADR-0063 多跳正例：候选标签依赖的指标只在多跳段里，模型不检索、直接 validate_plan 引用它照样有效；chain: 段单独成节、在候选块之后', async () => {
+    const { analyst, entry } = await publishTierWithMetric();
+    const plan = {
+      schemaVersion: 1 as const, mode: 'reuse_result' as const,
+      selected: [{ id: 'metric:member_count', version: entry.version, semanticHash: semanticHash(entry) }],
+      request: { dimensions: [] },
+      steps: [{ id: 's1', action: 'answer' as const, inputs: ['metric:member_count'] }],
+      assumptions: [], questions: [],
+    };
+    const { received } = fakeLlm(setLlmFetch, n => n === 1
+      ? toolCalls({ name: 'validate_plan', args: { plan } }, TOOL_USAGE)
+      : text('计划可用', TEXT_USAGE));
+    const turn = await assistantTurn(analyst, [{ role: 'user', content: '按会员等级分层统计' }], PAGE);
+    // 多跳段里的条目记进了 retrieved / shown：validate_plan 判 valid（version / semanticHash 照抄多跳段），没有退回
+    expect(turn).toEqual({ reply: '计划可用', toolsUsed: ['validate_plan'], plan, planStatus: 'valid' });
+    const system = received[0].body.messages[0].content as string;
+    // 多跳段单独成节：块头 + 依赖指标的完整条目行（来路是候选标签，第一跳）；候选块没有被它挤占
+    expect(system).toContain('chain:');
+    expect(system).toContain(
+      `id: metric:member_count | name: member_count | kind: metric | version: ${entry.version} | semanticHash: ${semanticHash(entry)} | via: tag:member_tier (dependency)`);
+    expect(system.indexOf('chain:')).toBeGreaterThan(system.indexOf('candidates:'));
+    expect(system).toContain('candidates:');
+    // 这轮没有调检索工具、指标也不在候选里，计划却 valid：只有多跳段记进 retrieved 能解释
+    expect(system.indexOf(`id: metric:member_count`) ).toBeGreaterThan(system.indexOf('chain:'));
+  });
+
+  it('租户的 knowledge_max_hops 为 0 时系统提示没有 chain: 段（助手提示与改前一致）', async () => {
+    const { acme, analyst } = await publishTierWithMetric();
+    await getDb().update(tenants).set({ knowledgeMaxHops: 0 }).where(eq(tenants.id, acme));
+    const { received } = fakeLlm(setLlmFetch, n => n === 1
+      ? toolCalls({ name: 'catalog_search', args: { query: '会员等级' } }, TOOL_USAGE)
+      : text('好的', TEXT_USAGE));
+    await assistantTurn(analyst, [{ role: 'user', content: '按会员等级分层统计' }], PAGE);
+    const system = received[0].body.messages[0].content as string;
+    // 关闭多跳：候选块照常在，多跳段整个不出现
+    expect(system).toContain('candidates:');
+    expect(system).toContain('tag:member_tier');
+    expect(system).not.toContain('chain:');
   });
 
   /** 第二轮：模型沿用对话里的计划，不检索，先 validate_plan 再 prefill_workbench（#1179） */
