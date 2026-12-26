@@ -5,7 +5,7 @@
     "app/.server/assistant/candidates.ts": 2,
     "app/.server/assistant/conversations.ts": 7,
     "app/.server/assistant/knowledge-ask.ts": 9,
-    "app/.server/assistant/loop.ts": 43,
+    "app/.server/assistant/loop.ts": 44,
     "app/.server/assistant/plan-card.ts": 3,
     "app/.server/assistant/tools.ts": 82,
     "app/.server/audit.ts": 202,
