@@ -953,10 +953,10 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       const e = entryOf(RETRIEVAL_CATALOG, id);
       return { id, ...(e.kind === 'metric' || e.kind === 'tag' ? { version: e.version } : {}), semanticHash: semanticHash(e) };
     };
-    /** 只选不排：剩下的组内候选交给度量限定的判定 */
-    const fieldPlan = (selected: string[]): AnalysisPlan => ({
+    /** 只选不排：剩下的组内候选交给度量限定的判定；mode 缺省 draft_definition，draft_query 用例传 'draft_query' */
+    const fieldPlan = (selected: string[], mode: AnalysisPlan['mode'] = 'draft_definition'): AnalysisPlan => ({
       schemaVersion: 1,
-      mode: 'draft_definition',
+      mode,
       selected: selected.map(ref),
       request: { dimensions: [] },
       steps: [],
@@ -964,8 +964,8 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       questions: [],
       excluded: [],
     });
-    const run = (selected: string[]) =>
-      validatePlan(fieldPlan(selected), { catalog: RETRIEVAL_CATALOG, retrieved: new Set([...CHANNELS, 'field:order.amount', 'field:touch.sent_at', 'entity:order', 'entity:touch']), ambiguity: channelAmbiguity });
+    const run = (selected: string[], mode: AnalysisPlan['mode'] = 'draft_definition') =>
+      validatePlan(fieldPlan(selected, mode), { catalog: RETRIEVAL_CATALOG, retrieved: new Set([...CHANNELS, 'field:order.amount', 'field:touch.sent_at', 'entity:order', 'entity:touch', 'entity:consent']), ambiguity: channelAmbiguity });
 
     it('正例（pl2）：选 order.channel 与同实体的度量 order.amount，不排除另外两个 → 不追问，补一条未确认假设，excluded 自动补 touch / consent 的渠道', () => {
       const r = run(['field:order.channel', 'field:order.amount']);
@@ -1004,6 +1004,37 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       expect(r.status).toBe('valid');
       expect(r.clarifyNeeded).toBe(false);
       expect(r.plan!.excluded?.map(x => x.id)).toEqual(['field:consent.channel', 'field:touch.channel']);
+    });
+
+    // #1685：度量限定放行扩到 draft_query——「各渠道的大单金额」题面没点实体，金额本身就在订单上，渠道显然指订单渠道
+    it('正例（draft_query）：选 order.channel 与同实体的度量 order.amount → 不追问，补带实体的假设，excluded 自动补 consent / touch 的渠道', () => {
+      const r = run(['field:order.channel', 'field:order.amount'], 'draft_query');
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      expect(r.plan!.assumptions).toContainEqual({ text: '按 订单 的 渠道 理解『渠道』', confirmed: false });
+      expect(r.plan!.excluded?.map(x => x.id)).toEqual(['field:consent.channel', 'field:touch.channel']);
+    });
+
+    it('反例（draft_query）：只选 order.channel，计划里没有同实体的其他字段 → 照旧追问（#1499 全排除那支才不放宽）', () => {
+      const r = run(['field:order.channel'], 'draft_query');
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.assumptions.filter(a => a.text.includes('理解『'))).toEqual([]);
+    });
+
+    it('反例（draft_query）：另外还选了 consent 的实体条目 entity:consent → 照旧追问（候选所在实体上有已选条目）', () => {
+      const r = run(['field:order.channel', 'field:order.amount', 'entity:consent'], 'draft_query');
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.assumptions.filter(a => a.text.includes('理解『'))).toEqual([]);
+    });
+
+    it('放行后的输出计划照 prefill_workbench 的参数（不传 ambiguity、retrieved 用 planRetrievedIds）重新校验仍 valid（#1685）', () => {
+      const r = run(['field:order.channel', 'field:order.amount'], 'draft_query');
+      expect(r.status).toBe('valid');
+      const r2 = validatePlan(r.plan!, { catalog: RETRIEVAL_CATALOG, retrieved: planRetrievedIds(r.plan!) });
+      expect(r2.status).toBe('valid');
+      expect(r2.clarifyNeeded).toBe(false);
     });
   });
 

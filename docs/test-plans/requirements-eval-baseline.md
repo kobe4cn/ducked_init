@@ -374,12 +374,14 @@ qwen4-max 每题 3 次，跑前已重导业务说明（`setup.ts --step knowledg
 
 **已知限制**（本票不改）：计划里直接选 `concept:` 条目会判 invalid（`app/.server/catalog/plan.ts:351-363`），只关联字段的概念会被引导「先用 draft_definition 做成指标或标签」，模型照做就出不了 SQL。概念题基线分低时先看是不是这个原因。
 
-**首版基线**（由人在宿主机跑 qwen4-max，每题 3 次）：
+**首版基线**（2026-12-26 由人在宿主机跑 qwen4-max，每题 3 次；报告（不提交）：`scripts/eval-requirements/out/2026-12-26T20-05-14-769Z-concept.json`）：
 
 | 题 | 选对条目 | SQL 能执行 | 结果与真值一致 |
 |---|---|---|---|
-| concept-bigorder-count-2609 | — / 3 | — / 3 | — / 3 |
-| concept-bigorder-channel-amount-2609 | — / 3 | — / 3 | — / 3 |
+| concept-bigorder-count-2609 | 3 / 3 | 3 / 3 | 3 / 3 |
+| concept-bigorder-channel-amount-2609 | 3 / 3 | 0 / 3 | 0 / 3 |
+
+channel-amount 三次都是 `no_sql`：助手选的条目是对的（`field:order.channel / order.amount / order.status / order.created_at`，金标 `field:order.amount` 在里面），但 draft_query 计划里「渠道」字段组（order.channel / consent.channel）照旧追问「按订单还是营销同意统计」，出不了可执行的 SQL，#1685 修复。
 
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 

@@ -473,8 +473,10 @@ export function validatePlan(input: unknown, ctx: {
   // needs_clarification（有更严重的问题仍取更严重的），问题换成检索给出的候选对比，不用模型自己写的问题；检索里其他
   // 没用到的歧义词不算。默认指向的组不追问，计划按默认条目作答（selected 里有 defaults 里的条目）时补一条「按默认口径 …」的假设。
   // 字段组豁免（#1499，ADR-0047 修订）：组内全是字段、只差粒度、原话没点实体时点名排除用不上，成员已显式排除组内其余
-  // 候选、按选中的字段起草新定义（draft_definition）就不追问，补一条未确认假设；指标组与标签组照旧追问（口径不同的
-  // 同名指标必须先问，#1430 / ADR-0047），豁免条件里不放宽「组内全是字段」以外的类型。
+  // 候选、按选中的字段起草新定义（draft_definition）就不追问，补一条未确认假设；度量限定这一支（选中字段与度量同实体，
+  // #1675）在普通查询（draft_query）下也生效（#1685——「各渠道的大单金额」金额就在订单上，渠道显然指订单渠道），「其余
+  // 候选全排除」那支仍只限 draft_definition；指标组与标签组照旧追问（口径不同的同名指标必须先问，#1430 / ADR-0047），
+  // 豁免条件里不放宽「组内全是字段」以外的类型。
   // 问过的组放行（#1513）：成员回答过上一轮的追问（文字回答，或点候选按钮）后，下一轮对这个组选一排余（组内只选一条、
   // 其余候选全在 selected 或 excluded）就不再追问，补「按成员回答的 … 理解『…』」的未确认假设；没问过的组、选多条或
   // 没排除干净的照旧追问。问过与否由 ctx.answered（上一份计划问过的组的候选 id）与组候选的交集判定，不限 mode 与种类。
@@ -486,17 +488,18 @@ export function validatePlan(input: unknown, ctx: {
   // 问题用 NAMED_METRIC_QUESTION 生成
   const picked = new Set(plan.selected.map(s => s.id));
   const excludedIds = new Set(plan.excluded?.map(x => x.id) ?? []);
-  /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined。前三个条件（draft_definition、组内全是
-   *  字段、组内只选一条）不放宽，只放宽「其余候选全排除」：组内没选也没排除的候选都在别的实体上（计划里没有任何已选条目
-   *  落在它的实体上）、选中那条的实体上还有另一条已选字段（度量就在这个实体上，pl2 的 order.channel 与 order.amount）时，
-   *  度量所在实体已经限定了这些候选的粒度，当作已排除（#1675——「天猫渠道」与消费金额连在一起，指的是订单渠道，成组的
-   *  touch / consent 渠道不用逐条排除也不再追问；放行的组照 #1499 补未确认假设，自动排除的候选进输出计划的 excluded） */
+  /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined。mode 不再一刀切：「其余候选全排除」那支
+   *  仍只限 draft_definition，度量限定那支（#1675）在 draft_definition 与 draft_query 下都生效（#1685）。其余条件（组内全是
+   *  字段、组内只选一条）不放宽。度量限定：组内没选也没排除的候选都在别的实体上（计划里没有任何已选条目落在它的实体上）、
+   *  选中那条的实体上还有另一条已选字段（度量就在这个实体上，pl2 的 order.channel 与 order.amount）时，度量所在实体已经
+   *  限定了这些候选的粒度，当作已排除（#1675——「天猫渠道」与消费金额连在一起，指的是订单渠道，成组的 touch / consent
+   *  渠道不用逐条排除也不再追问；放行的组照 #1499 补未确认假设，自动排除的候选进输出计划的 excluded） */
   const waivedFieldPick = (g: AmbiguityGroup): string | undefined => {
-    if (plan.mode !== 'draft_definition') return undefined;
     if (!g.candidates.every(id => expand(ctx.catalog, id)?.kind === 'field')) return undefined;
     const pickedInGroup = g.candidates.filter(id => picked.has(id));
     if (pickedInGroup.length !== 1) return undefined;
-    if (g.candidates.every(id => picked.has(id) || excludedIds.has(id))) return pickedInGroup[0];
+    if (plan.mode === 'draft_definition' && g.candidates.every(id => picked.has(id) || excludedIds.has(id))) return pickedInGroup[0];
+    if (plan.mode !== 'draft_definition' && plan.mode !== 'draft_query') return undefined;
     const pickId = pickedInGroup[0]!;
     const pickEntry = expand(ctx.catalog, pickId);
     if (pickEntry?.kind !== 'field') return undefined;
