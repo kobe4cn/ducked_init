@@ -239,8 +239,9 @@ export interface ConversationRun {
   selected: string[];
   /** 计划步骤里被 sum / avg 的条目 id（#1503）：沿 aggregate(sum / avg) 步骤的 inputs 追到的条目（追不到步骤的 id 就是条目）；没出计划为空 */
   aggregated: string[];
-  /** 本轮计划里模型自己写的问题原文（#1675）：validate_plan 收到的最后一份结构合法计划带的 questions——#1501 的收口把
-   *  「status 判 valid 却带着问题」收成 needs_clarification，报告里凭它看模型多写了什么问题；没出计划为空 */
+  /** 本轮计划的 questions（#1675）：validate_plan 输出的计划（planOut）里的问题——代码判了追问时换成代码出的问题，否则是模型
+   *  自己写的（去掉已答的）。#1501 的收口把「status 判 valid 却带着问题」收成 needs_clarification，报告里凭它看模型多写了什么问题；
+   *  没出计划为空 */
   questions: string[];
   /** 本轮的退回原因（#1466）：no_plan 是没出计划卡、extra_ask 是多余追问，没退回过为 null */
   retryReason: 'no_plan' | 'extra_ask' | null;
@@ -310,7 +311,7 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
             excluded: (turn.plan.excluded ?? []).map(x => x.id),
             selected: turn.plan.selected.map(s => s.id),
             aggregated: aggregatedOf(turn.plan.steps),
-            // turn.plan 是 validate_plan 收到的计划（补齐展示值之后、收口之前），questions 就是模型自己写的原文（#1675）
+            // turn.plan 是 validate_plan 输出的 planOut：代码没判追问时 questions 就是模型自己写的（#1675）
             questions: turn.plan.questions,
           };
       // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：不管本轮有没有拿到计划，都记 infraError 交给驱动重跑，
