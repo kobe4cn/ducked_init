@@ -15,7 +15,7 @@ import { useMemo, useRef } from 'react';
 import { data, Form, Link, useNavigation } from 'react-router';
 import { AlertTriangle, CheckCircle2, ChevronRight, CircleAlert, Database, Sparkles, Table2 } from 'lucide-react';
 import type { Route } from './+types/workbench';
-import { requirePermission } from '~/.server/access';
+import { can, requirePermission } from '~/.server/access';
 import { ConversationError } from '~/.server/assistant/conversations';
 import type { CurrentMember } from '~/.server/auth';
 import { errorText, errorTextFor, formatServer } from '~/.server/i18n';
@@ -67,6 +67,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     email: member.email, nav: navFor(member), maxRows: WORKBENCH_ROWS, timeoutSeconds: WORKBENCH_TIMEOUT_MS / 1000,
     sandbox: sandboxSchema(member.memberId), sandboxTables: await listSandboxTables(member), sharedWithMe: await listSharedWithMe(member),
     ttlDays: SANDBOX_TTL_DAYS, maxRequest: MAX_REQUEST,
+    // 缺定义的词旁的「新建业务概念」链接（#1672）只给有起草权限的成员（现在的角色矩阵里能打开工作台的都有，链接跟着组件的 props 走）
+    canDraft: can(member.role, 'definitions:draft'),
   };
 }
 
@@ -88,13 +90,16 @@ export async function action({ request }: Route.ActionArgs) {
       const picked = new Map<string, string>();
       for (const [k, v] of form.entries()) if (k.startsWith('choice:')) picked.set(k.slice('choice:'.length), String(v));
       const chosen = [...picked].map(([term, entryId]) => ({ term, entryId }));
-      const draft = await draftWorkbenchSql(member, need, request.signal, chosen);
-      // 一词多义先停下（#1626）：不调模型，带表单里原来的 sql 回去让编辑框内容不变，也不带 draftId，编辑框的 key 不换；
+      // 缺定义的补充（#1672）：照 choice: 的写法收 supply:<词> 字段（每个词取最后提交的一个），空串（还没补）去掉
+      const supplyText = new Map<string, string>();
+      for (const [k, v] of form.entries()) if (k.startsWith('supply:')) supplyText.set(k.slice('supply:'.length), String(v).trim());
+      const supplies = [...supplyText].filter(([, text]) => text).map(([term, text]) => ({ term, text }));
+      const draft = await draftWorkbenchSql(member, need, request.signal, chosen, supplies);
+      // 一词多义先停下（#1626）或缺必备口径（#1672）：不调模型，带表单里原来的 sql 回去让编辑框内容不变，也不带 draftId，编辑框的 key 不换；
       // 点选的口径伪造或过期（#1627）时 400：页面提示重新选择，候选重新列出
-      if ('ambiguity' in draft) {
-        return draft.stale
-          ? data({ sql, name, intent, request: need, ambiguity: draft.ambiguity, stale: true }, { status: 400 })
-          : { sql, name, intent, request: need, ambiguity: draft.ambiguity };
+      if (!('sql' in draft)) {
+        const hold = { sql, name, intent, request: need, ambiguity: draft.ambiguity, missing: draft.missing };
+        return draft.stale ? data({ ...hold, stale: true }, { status: 400 }) : hold;
       }
       return { ...draft, name, intent, request: need, draftId: crypto.randomUUID() };
     }
@@ -251,7 +256,7 @@ function CatalogTableItem({ table, onInsert }: { table: CatalogEntry | RawCatalo
 const cell = (v: unknown) => (v === null || v === undefined ? 'NULL' : typeof v === 'object' ? JSON.stringify(v) : String(v));
 
 export default function Workbench({ loaderData, actionData }: Route.ComponentProps) {
-  const { email, nav, maxRows, timeoutSeconds, sandbox, sandboxTables, sharedWithMe, ttlDays, maxRequest, catalog, catalogError, initialSql } = loaderData;
+  const { email, nav, maxRows, timeoutSeconds, sandbox, sandboxTables, sharedWithMe, ttlDays, maxRequest, catalog, catalogError, initialSql, canDraft } = loaderData;
   const sqlBox = useRef<SqlEditorHandle>(null);
   /** 在光标处插入表的引用（替换选中的文字） */
   const insertRef = (ref: string) => sqlBox.current?.insert(ref);
@@ -264,8 +269,10 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
   const saved = actionData && 'saved' in actionData ? actionData.saved : null;
   const notice = actionData && 'notice' in actionData ? actionData.notice : null;
   const draftId = actionData && 'draftId' in actionData ? actionData.draftId : null;
-  /** 一词多义先停下（#1626）时待选的歧义词与候选，起草区下方列出；stale（#1627）是点选的口径伪造或过期，400 时与候选一起回来 */
+  /** 一词多义先停下（#1626）时待选的歧义词与候选，起草区下方列出；缺必备口径（#1672）时待补的词与原因一起回来；
+   *  stale（#1627）是点选的口径伪造或过期，400 时与候选一起回来 */
   const ambiguity = actionData && 'ambiguity' in actionData ? actionData.ambiguity : null;
+  const missing = actionData && 'missing' in actionData ? actionData.missing ?? null : null;
   const stale = actionData && 'stale' in actionData ? actionData.stale : null;
   const shareId = actionData && 'shareId' in actionData ? actionData.shareId : null;
   const preview = actionData && 'preview' in actionData ? actionData.preview : null;
@@ -322,7 +329,13 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
                 <span className="text-sm text-slate-400">会把需求与你能读的表名、字段名发给模型服务（不发数据）；起草的 SQL 替换编辑框里的内容，不会执行。</span>
               </div>
               {stale && <p className="flex items-center gap-1 text-sm text-red-600" data-stale><CircleAlert className="size-4" />{t('所选口径已失效或不在候选里，请重新选择')}</p>}
-              {ambiguity && <DraftAmbiguity ambiguity={ambiguity} select hint={t('选好每个词的口径后再点「AI 起草」')} />}
+              {/* 歧义或缺定义任一存在就列出（#1672）：缺定义只有输入框时也渲染同一个提示块 */}
+              {(ambiguity || missing) && (
+                <DraftAmbiguity
+                  ambiguity={ambiguity} missing={missing ?? undefined} canDraft={canDraft} select
+                  hint={ambiguity && missing ? t('选好每个词的口径、补上缺的定义后再点「AI 起草」') : missing ? t('补上缺的定义后再点「AI 起草」') : t('选好每个词的口径后再点「AI 起草」')}
+                />
+              )}
               {draftId && <p className="flex items-center gap-1 text-sm text-amber-600" data-drafted><Sparkles className="size-4" />已填入 AI 起草的 SQL，请核对后点「执行」。</p>}
             </div>
             <div className="flex flex-wrap items-center gap-3 border-t pt-3">
