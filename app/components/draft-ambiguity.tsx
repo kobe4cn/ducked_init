@@ -12,9 +12,7 @@
 import { Fragment, useState } from 'react';
 import { useT } from '~/lib/i18n';
 import type { DraftAmbiguity as Ambiguity } from '~/.server/catalog/draft-search';
-
-/** 缺的必备口径（#1672）：与 .server/catalog/missing-concepts 的 MissingTerm 同形——客户端组件不能引 .server 模块，这里自己写一份 */
-export interface MissingTermView { term: string; reason: 'undefined' | 'budget' }
+import type { MissingTerm } from '~/.server/catalog/missing-concepts';
 
 /** 一个缺定义的词：一行说明加补充输入框（supply:<词>），有起草权限时带「新建业务概念」链接（definition 带上已填内容，没填只带 name） */
 function SupplyRow({ term, initial, canDraft }: { term: string; initial?: string; canDraft?: boolean }) {
@@ -45,7 +43,7 @@ function SupplyRow({ term, initial, canDraft }: { term: string; initial?: string
 
 /** 歧义与缺定义提示块：ambiguity 的词与候选（链接到 /knowledge?item=<id>），missing 的词各一个补充输入框；select 时每组是单选 */
 export function DraftAmbiguity({ ambiguity, missing, supplies, canDraft, hint, select }: {
-  ambiguity?: Ambiguity | null; missing?: MissingTermView[]; supplies?: Record<string, string>; canDraft?: boolean; hint: string; select?: boolean;
+  ambiguity?: Ambiguity | null; missing?: MissingTerm[]; supplies?: Record<string, string>; canDraft?: boolean; hint: string; select?: boolean;
 }) {
   const t = useT();
   return (
