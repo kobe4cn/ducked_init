@@ -965,7 +965,7 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       excluded: [],
     });
     const run = (selected: string[]) =>
-      validatePlan(fieldPlan(selected), { catalog: RETRIEVAL_CATALOG, retrieved: new Set([...CHANNELS, 'field:order.amount', 'field:touch.sent_at']), ambiguity: channelAmbiguity });
+      validatePlan(fieldPlan(selected), { catalog: RETRIEVAL_CATALOG, retrieved: new Set([...CHANNELS, 'field:order.amount', 'field:touch.sent_at', 'entity:order', 'entity:touch']), ambiguity: channelAmbiguity });
 
     it('正例（pl2）：选 order.channel 与同实体的度量 order.amount，不排除另外两个 → 不追问，补一条未确认假设，excluded 自动补 touch / consent 的渠道', () => {
       const r = run(['field:order.channel', 'field:order.amount']);
@@ -990,6 +990,20 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       expect(r.status).toBe('needs_clarification');
       expect(r.clarifyNeeded).toBe(true);
       expect(r.plan!.assumptions.filter(a => a.text.includes('理解『'))).toEqual([]);
+    });
+
+    it('反例 3：另外还选了 touch 的实体条目 entity:touch → 照旧追问（实体条目按自己的 id 算所在实体）', () => {
+      const r = run(['field:order.channel', 'field:order.amount', 'entity:touch']);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.assumptions.filter(a => a.text.includes('理解『'))).toEqual([]);
+    });
+
+    it('正例（pl2 真实 selected）：带上 entity:order 仍不追问，excluded 自动补 touch / consent 的渠道', () => {
+      const r = run(['entity:order', 'field:order.channel', 'field:order.amount']);
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      expect(r.plan!.excluded?.map(x => x.id)).toEqual(['field:consent.channel', 'field:touch.channel']);
     });
   });
 
