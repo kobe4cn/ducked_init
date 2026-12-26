@@ -16,6 +16,7 @@
 // 本轮 prefill_workbench 通过校验的 SQL（ToolCtx.workbenchSql）随答复返回；本轮最后一次 catalog_search 判为歧义的追问候选（ToolCtx.choices，⑥-3）也随答复返回；
 // 返回给前端的只有文字答复、用过的工具名、本轮的计划、这份 SQL 与歧义候选，不回传工具原文；
 // 工具调用次数到 maxToolCalls()（默认 MAX_TOOL_CALLS，可用 ASSISTANT_MAX_TOOL_CALLS 调）时不带工具再请求一次，让模型总结本轮进展与下一步（#1180，失败时退回 LIMIT_REPLY）；本轮已有 valid 计划后 prefill_workbench 最多免计 2 次；
+// 还没出计划时（#1686）：剩余次数降到 2 以内就在本批工具结果后追加一条提醒交计划的 system 提示（每轮最多一次，不进对话历史），正好撞上限的那次 validate_plan 免计执行（每轮最多 1 次）；
 // 本该出计划卡却没出（#1467：没拿到结构合格的计划，且检索过 / 只看了目录 / 试过校验）或多问了一轮（validate_plan 判定不必追问）时退回去重来一次（#1441，决议 #1431），
 // 退回提示不进对话历史、不算工具次数；仍没出计划卡时答复末尾加提示并打 assistant_no_plan 日志（reason: retried）；撞上限的总结出口没出计划卡时同样加提示（reason: limit）、
 // 一个工具都没调的闲聊不退回不加提示只打日志（reason: chat）；
@@ -67,12 +68,16 @@ export function maxFixes(env: Record<string, string | undefined> = process.env):
 }
 /** 本轮已有 valid 计划后，不计入工具调用上限（maxToolCalls()）的 prefill_workbench 最多几次（#1180） */
 const MAX_FREE_PREFILLS = 2;
+/** 本轮还没有计划时，正好撞上限的那次 validate_plan 不计入上限（#1686），最多免 1 次：交计划不能被上限吃掉 */
+const MAX_FREE_VALIDATES = 1;
 /** 超限后的总结请求失败时的答复 */
 const LIMIT_REPLY = '本轮工具调用次数用完，已保存目前的进展；回复『继续』可以接着做';
 /** 本轮已调用过工具后请求模型出错时的答复（#1209）：本轮的 plan / workbenchSql / choices 照常带回 */
 export const ERROR_REPLY = '模型服务出错，本轮已保存目前的进展；回复『继续』可以重试';
 /** 超限后追加在消息末尾的 system 提示：总结进展与下一步，不编造 */
 const LIMIT_PROMPT = '本轮工具调用次数已用完，不能再调用工具。请用中文简短总结：这一轮查到了什么；计划是否已通过 validate_plan 校验；成员下一步该怎么说（例如「回复『填入工作台』」或「回复『继续』」）。不要编造没查到的结果，不要声称已执行查询或已填入工作台（除非 prefill_workbench 确实返回了已准备好）。';
+/** 快到上限时追加在本批工具结果后面的 system 提示（#1686）：提醒模型收手交计划；给模型看的中文，按 ADR-0060 不接翻译 */
+export const NEAR_LIMIT_PROMPT = '工具次数快用完了：请用已查到的条目调用 validate_plan 交计划；拿不准的词写进未确认假设，或改用 clarify 模式向成员提问';
 /** 超限时没执行的调用回填的 tool 消息：assistant 消息里的每个 tool_call 都要有对应回复，否则服务商拒绝下一次请求 */
 const SKIPPED = '未执行：本轮工具调用次数已用完';
 
@@ -301,6 +306,8 @@ async function finishAtLimit(tenantId: string, route: LlmRoute, messages: LlmMes
  * 对话评测据此把模型服务的瞬时错误（transient）记成基础设施错误原样重跑，不算模型判错。
  * 工具调用次数到本轮上限（maxToolCalls()，默认 MAX_TOOL_CALLS）之后模型还要调用工具时，没执行的调用回填「未执行」，再不带工具请求一次、用模型对进展与下一步的总结作答复
  * （#1180，这次请求失败时用 LIMIT_REPLY），plan / workbenchSql 照常返回；本轮 validate_plan 返回过 valid 后 prefill_workbench 最多免计 MAX_FREE_PREFILLS 次。
+ * 快到上限先提醒、交计划不被上限吃掉（#1686）：本轮还没有计划（!ctx.plan）时，整批工具执行完剩余次数在 1~2 之间就在本批工具结果后追加一条
+ * NEAR_LIMIT_PROMPT（每轮最多一次，只进本轮 messages、不进对话历史）；正好撞上限（counted === toolLimit）的那次调用如果是 validate_plan 则免计照常执行，每轮最多 MAX_FREE_VALIDATES 次。
  * priorPlan 是对话里最近一份计划（ADR-0050）：不带进发给模型的历史，摘要拼在系统提示末尾、它的条目预先算作本轮已检索（#1179），
  * 并经 ToolCtx 给存草稿 / 填工作台前的重新校验兜底；平台候选（ADR-0062）在调模型前由 memberSearch 按成员原话检索一次，
  * 前 20 个排成候选块拼进系统提示（prior_plan 之前），块里实际展示的条目算作预填、记进 retrieved / shown；
@@ -390,6 +397,10 @@ export async function assistantTurn(
     // 不用 ctx.plan 判断：status 不是 valid 时 validate_plan 也会写它
     let planValid = false;
     let freePrefills = 0;
+    // 快到上限先提醒、交计划不被上限吃掉（#1686）：还没出计划时正好撞上限的那次 validate_plan 免计（每轮最多 1 次），
+    // 剩余次数降到 2 以内时提醒交计划（每轮最多加一次）；与 prefill 免计不同，validate_plan 只免「正好撞上限」的那一次
+    let freeValidates = 0;
+    let hinted = false;
     for (;;) {
       // 客户端中止（#1248）：不再发后续模型请求（chatToolsWith 里也会先查一次，这里在工具执行完的间隙也拦下）
       if (signal?.aborted) throw new AssistantError(ABORTED, 400);
@@ -436,13 +447,18 @@ export async function assistantTurn(
         // 客户端中止（#1248）：这批以及后面的工具不再执行（超限时的总结也不再请求）
         if (signal?.aborted) throw new AssistantError(ABORTED, 400);
         const free = c.name === 'prefill_workbench' && planValid && freePrefills < MAX_FREE_PREFILLS;
-        if (!free && toolsUsed.length - freePrefills === toolLimit) {
+        // 还没出计划时（!ctx.plan）正好撞上限的那次 validate_plan 免计执行（#1686，每轮最多 MAX_FREE_VALIDATES 次）：
+        // 只免 counted === toolLimit 的这一次（prefill 免计不看上限，两者口径不同）
+        const counted = toolsUsed.length - freePrefills - freeValidates;
+        const freeValidate = c.name === 'validate_plan' && !ctx.plan && freeValidates < MAX_FREE_VALIDATES && counted === toolLimit;
+        if (!free && !freeValidate && counted === toolLimit) {
           for (const skipped of response.toolCalls.slice(i)) messages.push({ role: 'tool', tool_call_id: skipped.id, content: wrapToolResult(skipped.name, SKIPPED) });
           // 撞上限且没出计划卡（#1467）：只能用 !!ctx.plan 判——上限前的 validate_plan 可能已把计划写进 ctx（哪怕 status 不是 valid）
           return finishAtLimit(tenantId, route, messages, toolsUsed, ctx, signal,
             missedPlan({ toolsUsed, searched: ctx.retrieved.size > preloaded, planned: !!ctx.plan }), retried);
         }
         if (free) freePrefills++;
+        if (freeValidate) freeValidates++;
         toolsUsed.push(c.name);
         const result = await callTool(via, c.name, c.arguments, ctx);
         // 本轮新检索过条目（#1466）：retrieved 只在目录工具里长，每次工具调完查一次；一旦超过预填数就不再回去
@@ -455,6 +471,15 @@ export async function assistantTurn(
         // 保存成功后再起草下一份，重新计修正次数与通过的那版
         if (result.saved) { failures = 0; lastValid = undefined; }
         messages.push({ role: 'tool', tool_call_id: c.id, content: wrapToolResult(c.name, result.text) });
+      }
+      // 快到上限先提醒交计划（#1686）：整批执行完后，本轮还没有计划、剩余次数降到 2 以内（一批并行调用可能从 3 直接跳到 1，用区间不用等值）
+      // 时，在本批全部 tool 消息之后追加一条 system 提示；只放进本轮 messages（不进对话历史，与退回提示一致），每轮最多一次，有计划后不再加
+      if (!ctx.plan && !hinted) {
+        const remaining = toolLimit - (toolsUsed.length - freePrefills - freeValidates);
+        if (remaining > 0 && remaining <= 2) {
+          messages.push({ role: 'system', content: NEAR_LIMIT_PROMPT });
+          hinted = true;
+        }
       }
     }
   });

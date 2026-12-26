@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import type { CurrentMember } from '../../app/.server/auth';
 import { closeDb, getDb } from '../../app/.server/db/client';
 import { auditLogs, dslVersions, knowledgeAliases, llmCalls, mappingVersions, tenants } from '../../app/.server/db/schema';
-import { assistantTurn, AssistantError, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
+import { assistantTurn, AssistantError, CLARIFY_PROMPT, ERROR_REPLY, MAX_FIXES, MAX_PLAN_SUMMARY, MAX_TOOL_CALLS, maxFixes, maxToolCalls, NEAR_LIMIT_PROMPT, NO_PLAN_PROMPT, NO_PLAN_SUFFIX } from '../../app/.server/assistant/loop';
 import { catalogFor, PLAN_MODE_RULE, planPromptVersion, runTool, TOOLS, toolsFor } from '../../app/.server/assistant/tools';
 import { semanticHash, type AnalysisPlan } from '../../app/.server/catalog/plan';
 import { createDefinition, deleteDefinition, publishDefinition, saveDslDraft } from '../../app/.server/dsl-definitions';
@@ -518,6 +518,100 @@ describe('没出计划卡或多余追问时退回一次（#1441）', () => {
       // 撞上限走的是 finishAtLimit 的出口：不退回，但没出计划卡照样加提示、打日志（reason 区分路径）
       expect(JSON.parse(info.mock.calls[0]![0] as string)).toEqual({ event: 'assistant_no_plan', tenantId: acme, retried: false, toolsUsed: ['catalog_search'], reason: 'limit' });
       expect(JSON.parse(info.mock.calls[1]![0] as string)).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 1 });
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('还没出计划时撞上限的那次是 validate_plan：免计照常执行，turn 带计划，不走 reason: limit 的总结出口（#1686）', async () => {
+    vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '4');
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const steps = [
+      toolCalls({ name: 'catalog_search', args: { query: 'customer' } }, TOOL_USAGE),
+      toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE),
+      toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE),
+      toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE),
+      // 计数满 4 之后来的这次 validate_plan：正是会被上限吃掉的那次，免计照常执行
+      toolCalls({ name: 'validate_plan', args: { plan: emptyPlan } }, TOOL_USAGE),
+    ];
+    const { received } = fakeLlm(setLlmFetch, n => steps[n - 1] ?? text('计划已出', TEXT_USAGE));
+    try {
+      const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+      expect(turn).toEqual({ reply: '计划已出', toolsUsed: ['catalog_search', 'catalog_overview', 'catalog_overview', 'catalog_overview', 'validate_plan'], plan: emptyPlan, planStatus: 'valid', searched: true });
+      expect(received).toHaveLength(6);
+      // 撞上限的那次 validate_plan 照常执行：tool 消息是校验结果，不是「未执行」
+      const validate = received[5].body.messages.filter((m: { role: string }) => m.role === 'tool').at(-1) as { content: string };
+      expect(unwrap(validate.content)).toContain('status: valid');
+      expect(unwrap(validate.content)).not.toContain('未执行');
+      // 没走 finishAtLimit：只有本轮结束的 assistant_turn 一条日志，没有 reason: limit 的 assistant_no_plan
+      const lines = info.mock.calls.map(([l]) => JSON.parse(l as string) as { event: string });
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ event: 'assistant_turn', tenantId: acme, tools: 5, planMode: 'reuse_result' });
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('剩 2 次时在本批工具结果后追加一条提醒交计划的 system 提示：只追加一次，之后的请求体里最多 1 条（#1686）', async () => {
+    vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '4');
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const steps = [
+      toolCalls({ name: 'catalog_search', args: { query: 'customer' } }, TOOL_USAGE),
+      ...Array.from({ length: 4 }, () => toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE)),
+    ];
+    const { received } = fakeLlm(setLlmFetch, n => steps[n - 1] ?? text('还没查完', TEXT_USAGE));
+    const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+    expect(turn).toEqual({ reply: `还没查完\n${NO_PLAN_SUFFIX}`, toolsUsed: ['catalog_search', 'catalog_overview', 'catalog_overview', 'catalog_overview'], searched: true });
+    // 提示跟着本轮 messages 走：第 1、2 次请求（剩 3 次及更多）没有；执行完第 2 次（剩 2）之后的那次开始有，此后每次请求体里最多 1 条
+    const hints = (i: number) => received[i].body.messages.filter((m: { role: string; content: string }) => m.role === 'system' && m.content === NEAR_LIMIT_PROMPT);
+    expect(hints(0)).toHaveLength(0);
+    expect(hints(1)).toHaveLength(0);
+    expect(hints(2)).toHaveLength(1);
+    expect(hints(3)).toHaveLength(1);
+    expect(hints(4)).toHaveLength(1);
+    expect(hints(5)).toHaveLength(1);
+    // 提示单独一条 system 消息，放在本批全部 tool 消息之后
+    const third = received[2].body.messages;
+    expect(third.at(-2)!.role).toBe('tool');
+    expect(third.at(-1)).toEqual({ role: 'system', content: NEAR_LIMIT_PROMPT });
+  });
+
+  it('已经有计划后不再提醒、不再免计 validate_plan：用满上限后再交计划被回填「未执行」并走总结出口（#1686）', async () => {
+    vi.stubEnv('ASSISTANT_MAX_TOOL_CALLS', '4');
+    platformDefault();
+    const acme = await newTenant('acme');
+    const viewer = await memberOf(acme, 'viewer@acme.com', 'viewer');
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const steps = [
+      toolCalls({ name: 'catalog_search', args: { query: 'customer' } }, TOOL_USAGE),
+      toolCalls({ name: 'validate_plan', args: { plan: emptyPlan } }, TOOL_USAGE),
+      toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE),
+      toolCalls({ name: 'catalog_overview', args: {} }, TOOL_USAGE),
+      // 计数已满、本轮已有计划：这次 validate_plan 不免计，回填「未执行」
+      toolCalls({ name: 'validate_plan', args: { plan: emptyPlan } }, TOOL_USAGE),
+    ];
+    const { received } = fakeLlm(setLlmFetch, n => steps[n - 1] ?? text('计划已通过校验；回复「填入工作台」', TEXT_USAGE));
+    try {
+      const turn = await assistantTurn(viewer, [{ role: 'user', content: QUESTION }], PAGE);
+      expect(turn).toEqual({ reply: '计划已通过校验；回复「填入工作台」', toolsUsed: ['catalog_search', 'validate_plan', 'catalog_overview', 'catalog_overview'], plan: emptyPlan, planStatus: 'valid', searched: true });
+      expect(received).toHaveLength(6);
+      // 本轮已有计划：任何请求体里都没有提醒
+      for (const { body } of received) {
+        expect(body.messages.filter((m: { role: string; content: string }) => m.role === 'system' && m.content === NEAR_LIMIT_PROMPT)).toHaveLength(0);
+      }
+      // 第 5 次的 validate_plan 被回填「未执行」，走 finishAtLimit 的总结出口（最后一次请求不带工具）
+      const skipped = received[5].body.messages.filter((m: { role: string }) => m.role === 'tool').at(-1) as { content: string };
+      expect(unwrap(skipped.content)).toContain('未执行');
+      expect(received[5].body).not.toHaveProperty('tools');
+      // 计划已出：总结出口不打 reason: limit 日志、答复不加没出计划卡的提示
+      expect(turn.reply).not.toContain(NO_PLAN_SUFFIX);
+      const events = info.mock.calls.map(([l]) => (JSON.parse(l as string) as { event: string }).event);
+      expect(events).toEqual(['assistant_turn']);
     } finally {
       info.mockRestore();
     }
