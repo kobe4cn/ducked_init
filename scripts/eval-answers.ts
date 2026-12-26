@@ -7,7 +7,10 @@
 // --suite=knowledge（#1598，ADR-0063）换跑知识题（KNOWLEDGE_CASES 的 8 道，scripts/eval-answers/knowledge-cases.ts）：在
 // fmcglab 上单轮提问、只看计划不执行 SQL——建标签题判「计划是 draft_definition 且每组条目至少选中一个」、追问题判「该问 / 不该问」
 // （判定是 scripts/eval-answers/knowledge-judge.ts 的纯函数），不查真值库、不建 DuckDB；与 --entry=workbench 互斥（工作台入口没有计划）。
-// 用法：pnpm eval:answers [--entry=assistant|workbench] [--suite=knowledge] --models=qwen4-max [--cases=id1,id2]。
+// --suite=concept（#1683，ADR-0063）换跑概念题（CONCEPT_CASES 的 2 道，scripts/eval-answers/concept-cases.ts）：只走助手入口
+// （与 --entry=workbench 互斥），照常执行 SQL 与真值比；开始前给 fmcglab 存 EVAL_CONCEPTS 的概念、结束（包括出错）后撤掉
+// （withEvalConcepts，scripts/eval-answers/concepts.ts），已有同名生效概念时先报错不存。
+// 用法：pnpm eval:answers [--entry=assistant|workbench] [--suite=answers|knowledge|concept] --models=qwen4-max [--cases=id1,id2]。
 // 缺模型环境变量、真值库或租户时打一句提示后退出（退出码 0）。
 // 每题每次的步骤（助手入口）：assistantTurn 提问 → 本轮出了 valid 的 draft_query 计划但没调 prefill_workbench 时，像成员那样追一句
 // 「填入工作台」（priorPlan 带上，最多 1 次，报告记 followUp）→ runQuery 在湖上执行 → compareResult 与真值比 → goldHit 判选对条目；
@@ -28,7 +31,9 @@ import { draftWorkbenchSql, WorkbenchAiError } from '../app/.server/workbench-ai
 import { memberOf } from '../test/pipeline/fixtures';
 import { parseArgs } from './eval-answers/args';
 import { ANSWER_CASES, WORKBENCH_CASE_IDS, type AnswerCase } from './eval-answers/cases';
+import { CONCEPT_CASES, EVAL_CONCEPTS } from './eval-answers/concept-cases';
 import { compareResult } from './eval-answers/compare';
+import { withEvalConcepts } from './eval-answers/concepts';
 import { KNOWLEDGE_CASES, type KnowledgeCase } from './eval-answers/knowledge-cases';
 import { judgeKnowledge } from './eval-answers/knowledge-judge';
 import { goldHit } from './eval-requirements/gold';
@@ -235,10 +240,21 @@ async function main(): Promise<void> {
   const started = Date.now();
   // 参数先解析（纯函数，#1597）：--entry / --suite 不认的值直接报错，不等到连了库才失败
   const { entry, suite, models: wantedModels, caseIds } = parseArgs(ARGS);
-  const known = suite === 'knowledge' ? KNOWLEDGE_CASES : ANSWER_CASES;
+  let known: { id: string }[] = ANSWER_CASES;
+  let unknownLabel = '结果评测题';
+  let label = '结果评测';
+  if (suite === 'knowledge') {
+    known = KNOWLEDGE_CASES;
+    unknownLabel = '知识题';
+    label = '知识题评测';
+  }
+  if (suite === 'concept') {
+    known = CONCEPT_CASES;
+    unknownLabel = '概念题';
+    label = '概念题评测';
+  }
   const unknown = caseIds.filter(id => !known.some(c => c.id === id));
-  if (unknown.length) throw new Error(`没有这些${suite === 'knowledge' ? '知识题' : '结果评测题'}：${unknown.join('、')}`);
-  const label = suite === 'knowledge' ? '知识题评测' : '结果评测';
+  if (unknown.length) throw new Error(`没有这些${unknownLabel}：${unknown.join('、')}`);
   // 前置检查：缺哪样都打一句提示后退出，不报错（退出码保持 0）；知识题不执行 SQL，不看真值库（#1598）
   const missing = ['LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY'].filter(k => !process.env[k]);
   if (missing.length) {
@@ -246,7 +262,7 @@ async function main(): Promise<void> {
     return;
   }
   if (suite !== 'knowledge' && !existsSync(TRUTH)) {
-    console.log(`结果评测：跳过（找不到真值库 ${TRUTH}，先跑 scripts/fmcg-seed/seed.ts 生成）`);
+    console.log(`${label}：跳过（找不到真值库 ${TRUTH}，先跑 scripts/fmcg-seed/seed.ts 生成）`);
     return;
   }
   const tenantId = await tenantIdBySlug(TENANT).catch(() => null);
@@ -263,69 +279,83 @@ async function main(): Promise<void> {
     await knowledgeMain({ startedAt, started, models, caseIds, actor });
     return;
   }
-  // 工作台入口默认只跑 WORKBENCH_CASE_IDS 的 4 道（#1597），助手入口照旧全部
-  const pool = entry === 'workbench' ? WORKBENCH_CASE_IDS : ANSWER_CASES.map(c => c.id);
-  const cases = (caseIds.length ? caseIds : [...pool]).map(id => ANSWER_CASES.find(c => c.id === id)!);
-  const runOnce = entry === 'workbench' ? runOnceWorkbench : runOnceAssistant;
-
-  let instance: InstanceType<typeof DuckDBInstance> | null = null;
-  let con: DuckDBConnection | null = null;
-  try {
-    // 真值只算一次：只读真值库，不 ATTACH 湖（湖走 runQuery），同一轮造数才可比
-    instance = await DuckDBInstance.create(':memory:');
-    con = await instance.connect();
-    await con.run(`ATTACH ${lit(TRUTH)} AS t (READ_ONLY)`);
-    const truth = new Map<string, Record<string, unknown>[]>();
-    for (const c of cases) truth.set(c.id, (await con.runAndReadAll(c.truthSql)).getRowObjectsJson() as Record<string, unknown>[]);
-
-    const report = { startedAt: startedAt.toISOString(), entry, tenant: TENANT, models: [] as { model: string; cases: { id: string; question: string; runs: RunRecord[] }[] }[] };
-    for (const model of models) {
-      // assistant 与 workbench_draft 两个用途都走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
-      process.env.LLM_REASONING_MODEL = model;
-      console.log(`\n结果评测${entry === 'workbench' ? '（工作台入口，#1597）' : ''}：模型 ${model}，${cases.length} 题 × 每题 ${RUNS} 次`);
-      const byCase: { id: string; question: string; runs: RunRecord[] }[] = [];
-      let totHits = 0, totExecs = 0, totMatches = 0, totValid = 0;
-      for (const c of cases) {
-        const runs: RunRecord[] = [];
-        // 串行执行：同一租户同时只能有一个工作台查询，否则 429
-        for (let i = 1; i <= RUNS; i++) {
-          let r = await runOnce(c, actor, truth.get(c.id)!);
-          for (let redo = 1; r.infraError && redo <= INFRA_RETRIES; redo++) {
-            console.log(`[${model}] ${c.id} 第 ${i} 次（基础设施错误重跑 ${redo}）：${r.infraError}`);
-            r = await runOnce(c, actor, truth.get(c.id)!);
-          }
-          runs.push(r);
-          const hitPrefix = entry === 'assistant' ? `选对 ${goldHit(r.selected ?? [], c.gold)} · ` : '';
-          console.log(`[${model}] ${c.id} 第 ${i} 次：${hitPrefix}${statusOf(r)}${r.followUp ? ' · 追问过「填入工作台」' : ''}`);
-        }
-        const valid = runs.filter(r => !r.infraError);
-        const hits = entry === 'assistant' ? valid.filter(r => goldHit(r.selected ?? [], c.gold)).length : 0;
-        const execs = valid.filter(r => r.executed).length;
-        const matches = valid.filter(r => r.matched).length;
-        const infra = runs.length - valid.length;
-        const hitPrefix = entry === 'assistant' ? `选对 ${hits} / ${valid.length} · ` : '';
-        console.log(`[${model}] ${c.id}：${hitPrefix}能执行 ${execs} / ${valid.length} · 一致 ${matches} / ${valid.length}${infra ? `（基础设施错误 ${infra} 次，未判定）` : ''}`);
-        for (const r of valid.filter(r => !r.matched)) {
-          console.log(`[${model}] ${c.id} 不一致：${r.reason ?? r.error ?? '—'}${r.sql ? `；SQL：${r.sql.slice(0, 200)}` : ''}`);
-        }
-        byCase.push({ id: c.id, question: c.question, runs });
-        totHits += hits; totExecs += execs; totMatches += matches; totValid += valid.length;
-      }
-      const hitPrefix = entry === 'assistant' ? `选对 ${totHits} / ${totValid} · ` : '';
-      console.log(`[${model}] 合计：${hitPrefix}能执行 ${totExecs} / ${totValid} · 一致 ${totMatches} / ${totValid}`);
-      report.models.push({ model, cases: byCase });
-    }
-
-    const outDir = join(import.meta.dirname, 'eval-requirements', 'out');
-    mkdirSync(outDir, { recursive: true });
-    const file = join(outDir, `${startedAt.toISOString().replace(/[:.]/g, '-')}-answers.json`);
-    writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
-    console.log(`\n结果已写入 ${file}（用时 ${((Date.now() - started) / 60000).toFixed(1)} 分）`);
-  } finally {
-    // 不关 DuckDB 进程不会退出（写法照 scripts/fmcg-seed/verify.ts 末尾）；连接池在文件末尾关
-    con?.closeSync();
-    instance?.closeSync();
+  // 题目池：概念题（#1683）固定 CONCEPT_CASES 且只走助手入口；工作台入口默认只跑 WORKBENCH_CASE_IDS 的 4 道（#1597），助手入口照旧全部
+  let cases: AnswerCase[];
+  let runOnce: (c: AnswerCase, actor: CurrentMember, truthRows: Record<string, unknown>[]) => Promise<RunRecord>;
+  if (suite === 'concept') {
+    cases = (caseIds.length ? caseIds : CONCEPT_CASES.map(c => c.id)).map(id => CONCEPT_CASES.find(c => c.id === id)!);
+    runOnce = runOnceAssistant;
+  } else {
+    const pool = entry === 'workbench' ? WORKBENCH_CASE_IDS : ANSWER_CASES.map(c => c.id);
+    cases = (caseIds.length ? caseIds : [...pool]).map(id => ANSWER_CASES.find(c => c.id === id)!);
+    runOnce = entry === 'workbench' ? runOnceWorkbench : runOnceAssistant;
   }
+
+  const answersBody = async (): Promise<void> => {
+    let instance: InstanceType<typeof DuckDBInstance> | null = null;
+    let con: DuckDBConnection | null = null;
+    try {
+      // 真值只算一次：只读真值库，不 ATTACH 湖（湖走 runQuery），同一轮造数才可比
+      instance = await DuckDBInstance.create(':memory:');
+      con = await instance.connect();
+      await con.run(`ATTACH ${lit(TRUTH)} AS t (READ_ONLY)`);
+      const truth = new Map<string, Record<string, unknown>[]>();
+      for (const c of cases) truth.set(c.id, (await con.runAndReadAll(c.truthSql)).getRowObjectsJson() as Record<string, unknown>[]);
+
+      // 报告与打印格式照结果题集（#1683）；只有概念题的报告多一个 suite: 'concept'（知识题在 knowledgeMain 里标）
+      const report = { startedAt: startedAt.toISOString(), entry, ...(suite === 'concept' ? { suite: 'concept' } : {}), tenant: TENANT, models: [] as { model: string; cases: { id: string; question: string; runs: RunRecord[] }[] }[] };
+      for (const model of models) {
+        // assistant 与 workbench_draft 两个用途都走 reasoning 档（ADR-0055）：按模型轮流设置 LLM_REASONING_MODEL，resolveRoute 每轮重新读
+        process.env.LLM_REASONING_MODEL = model;
+        console.log(`\n${label}${entry === 'workbench' ? '（工作台入口，#1597）' : ''}：模型 ${model}，${cases.length} 题 × 每题 ${RUNS} 次`);
+        const byCase: { id: string; question: string; runs: RunRecord[] }[] = [];
+        let totHits = 0, totExecs = 0, totMatches = 0, totValid = 0;
+        for (const c of cases) {
+          const runs: RunRecord[] = [];
+          // 串行执行：同一租户同时只能有一个工作台查询，否则 429
+          for (let i = 1; i <= RUNS; i++) {
+            let r = await runOnce(c, actor, truth.get(c.id)!);
+            for (let redo = 1; r.infraError && redo <= INFRA_RETRIES; redo++) {
+              console.log(`[${model}] ${c.id} 第 ${i} 次（基础设施错误重跑 ${redo}）：${r.infraError}`);
+              r = await runOnce(c, actor, truth.get(c.id)!);
+            }
+            runs.push(r);
+            const hitPrefix = entry === 'assistant' ? `选对 ${goldHit(r.selected ?? [], c.gold)} · ` : '';
+            console.log(`[${model}] ${c.id} 第 ${i} 次：${hitPrefix}${statusOf(r)}${r.followUp ? ' · 追问过「填入工作台」' : ''}`);
+          }
+          const valid = runs.filter(r => !r.infraError);
+          const hits = entry === 'assistant' ? valid.filter(r => goldHit(r.selected ?? [], c.gold)).length : 0;
+          const execs = valid.filter(r => r.executed).length;
+          const matches = valid.filter(r => r.matched).length;
+          const infra = runs.length - valid.length;
+          const hitPrefix = entry === 'assistant' ? `选对 ${hits} / ${valid.length} · ` : '';
+          console.log(`[${model}] ${c.id}：${hitPrefix}能执行 ${execs} / ${valid.length} · 一致 ${matches} / ${valid.length}${infra ? `（基础设施错误 ${infra} 次，未判定）` : ''}`);
+          for (const r of valid.filter(r => !r.matched)) {
+            console.log(`[${model}] ${c.id} 不一致：${r.reason ?? r.error ?? '—'}${r.sql ? `；SQL：${r.sql.slice(0, 200)}` : ''}`);
+          }
+          byCase.push({ id: c.id, question: c.question, runs });
+          totHits += hits; totExecs += execs; totMatches += matches; totValid += valid.length;
+        }
+        const hitPrefix = entry === 'assistant' ? `选对 ${totHits} / ${totValid} · ` : '';
+        console.log(`[${model}] 合计：${hitPrefix}能执行 ${totExecs} / ${totValid} · 一致 ${totMatches} / ${totValid}`);
+        report.models.push({ model, cases: byCase });
+      }
+
+      const outDir = join(import.meta.dirname, 'eval-requirements', 'out');
+      mkdirSync(outDir, { recursive: true });
+      // 概念题另写一份（#1683），不和结果题集的报告混在同一个文件名下
+      const file = join(outDir, `${startedAt.toISOString().replace(/[:.]/g, '-')}-${suite === 'concept' ? 'concept' : 'answers'}.json`);
+      writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
+      console.log(`\n结果已写入 ${file}（用时 ${((Date.now() - started) / 60000).toFixed(1)} 分）`);
+    } finally {
+      // 不关 DuckDB 进程不会退出（写法照 scripts/fmcg-seed/verify.ts 末尾）；连接池在文件末尾关
+      con?.closeSync();
+      instance?.closeSync();
+    }
+  };
+  // 概念题（#1683）：存概念再跑，结束（包括出错）后撤掉；其他题集直接跑，不碰概念
+  if (suite === 'concept') await withEvalConcepts(actor, EVAL_CONCEPTS, answersBody);
+  else await answersBody();
 }
 
 // 缺租户的提前退出与未知题 id 也要关连接池（tenantIdBySlug 已经建了池），否则进程要等空闲连接超时才退出

@@ -4,14 +4,18 @@
 // 线上单（store_id 为 null）都被口径排除。工作台入口（#1597）：WORKBENCH_CASE_IDS 的 4 道都在题集里；参数解析 parseArgs
 // （scripts/eval-answers/args.ts 纯函数）默认 assistant、--entry=workbench 解析、其他值抛错。知识题（#1598）：KNOWLEDGE_CASES
 // 正好 8 道（5 建标签 + 3 追问）、每组至少一个种子条目兜底，judgeKnowledge 判定（建标签要 draft_definition 且每组有交集、
-// 追问按该问 / 不该问）、--suite 只认 knowledge 且与 --entry=workbench 互斥。不连 PG、不调模型、不读
-// scripts/fmcg-seed/out/（真值库不进仓库）
+// 追问按该问 / 不该问）、--suite 只认 knowledge 与 concept 且都与 --entry=workbench 互斥（#1683 概念题：只走助手入口）。
+// 概念题（#1683）：CONCEPT_CASES 正好 2 道、真值按「大单」定义（已付款、非测试门店、单笔满 300 元、按下单时间归月）算，
+// 门槛边界（正好 300 算、299 不算）与测试门店单在夹具上断言具体数；本机有真值库（scripts/fmcg-seed/out/truth.duckdb，
+// 不进仓库）时再在真值上跑一遍，没有就跳过。不连 PG、不调模型
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { CONCEPT_TERMS } from '../app/.server/catalog/missing-concepts';
 import { parseArgs } from '../scripts/eval-answers/args';
 import { ANSWER_CASES, WORKBENCH_CASE_IDS, type AnswerCase } from '../scripts/eval-answers/cases';
+import { CONCEPT_CASES, EVAL_CONCEPTS } from '../scripts/eval-answers/concept-cases';
 import { compareResult } from '../scripts/eval-answers/compare';
 import { KNOWLEDGE_CASES, type KnowledgeCase } from '../scripts/eval-answers/knowledge-cases';
 import { judgeKnowledge } from '../scripts/eval-answers/knowledge-judge';
@@ -126,20 +130,26 @@ describe('参数解析 parseArgs（#1597 验收标准 1）', () => {
   });
 });
 
-describe('参数解析 --suite（#1598 验收标准 1）', () => {
-  it('不传 --suite 时是 answers；--suite=knowledge 解析', () => {
+describe('参数解析 --suite（#1598 验收标准 1、#1683）', () => {
+  it('不传 --suite 时是 answers；--suite=knowledge、--suite=concept 都解析', () => {
     expect(parseArgs([]).suite).toBe('answers');
     expect(parseArgs(['--suite=knowledge'])).toEqual({ entry: 'assistant', suite: 'knowledge', models: [], caseIds: [] });
+    expect(parseArgs(['--suite=concept'])).toEqual({ entry: 'assistant', suite: 'concept', models: [], caseIds: [] });
   });
 
-  it('--suite 是其他值时抛错，报错里写明只认 knowledge', () => {
-    expect(() => parseArgs(['--suite=chat'])).toThrow(/knowledge/);
+  it('--suite 是其他值时抛错，报错里写明只认 knowledge、concept', () => {
+    expect(() => parseArgs(['--suite=chat'])).toThrow(/knowledge、concept/);
   });
 
   it('--suite=knowledge 与 --entry=workbench 同给时抛错，报错写明工作台入口没有计划', () => {
     expect(() => parseArgs(['--suite=knowledge', '--entry=workbench'])).toThrow(/工作台入口没有计划/);
     // 顺序反过来也一样
     expect(() => parseArgs(['--entry=workbench', '--suite=knowledge'])).toThrow(/工作台入口没有计划/);
+  });
+
+  it('--suite=concept 与 --entry=workbench 同给时抛错，报错写明概念题只走助手入口', () => {
+    expect(() => parseArgs(['--suite=concept', '--entry=workbench'])).toThrow(/概念题只走助手入口/);
+    expect(() => parseArgs(['--entry=workbench', '--suite=concept'])).toThrow(/概念题只走助手入口/);
   });
 });
 
@@ -245,7 +255,8 @@ beforeAll(async () => {
   await con.run(`CREATE TABLE t.ord (status VARCHAR, amount DECIMAL(12,2), created_utc TIMESTAMP, channel VARCHAR, store_id VARCHAR, test_store BOOLEAN)`);
   await con.run(`INSERT INTO t.region VALUES ('R1', '华东'), ('R2', '华北')`);
   await con.run(`INSERT INTO t.station VALUES ('ST01', 'R1'), ('ST02', 'R2'), ('ST999', 'R1')`);
-  // 覆盖：已付款三态、退款单（jd，排除）、测试门店单（ST999，排除）、范围外月份（3 月与 10 月，排除）、线上单（store_id 为 null）
+  // 覆盖：已付款三态、退款单（jd，排除）、测试门店单（ST999，排除）、范围外月份（3 月与 10 月，排除）、线上单（store_id 为 null）、
+  // 大单门槛（#1683）：320 与正好 300 的已付款单算大单、299 的差 1 元不算、测试门店的 500 不算
   await con.run(`INSERT INTO t.ord VALUES
     ('paid', 100.00, TIMESTAMP '2026-09-01 10:00:00', 'miniapp', NULL, false),
     ('completed', 50.50, TIMESTAMP '2026-09-15 08:30:00', 'miniapp', NULL, false),
@@ -259,7 +270,11 @@ beforeAll(async () => {
     ('shipped', 25.00, TIMESTAMP '2026-07-04 07:00:00', 'station', 'ST01', false),
     ('paid', 15.00, TIMESTAMP '2026-05-06 09:30:00', 'miniapp', NULL, false),
     ('completed', 10.00, TIMESTAMP '2026-08-08 10:00:00', 'station', 'ST02', false),
-    ('paid', 20.00, TIMESTAMP '2026-04-10 12:00:00', 'douyin', NULL, false)`);
+    ('paid', 20.00, TIMESTAMP '2026-04-10 12:00:00', 'douyin', NULL, false),
+    ('paid', 320.00, TIMESTAMP '2026-09-08 12:00:00', 'miniapp', NULL, false),
+    ('paid', 300.00, TIMESTAMP '2026-09-11 09:00:00', 'tmall', NULL, false),
+    ('paid', 299.00, TIMESTAMP '2026-09-19 12:00:00', 'douyin', NULL, false),
+    ('shipped', 500.00, TIMESTAMP '2026-09-22 10:00:00', 'station', 'ST999', true)`);
 });
 afterAll(() => { con.closeSync(); });
 
@@ -291,10 +306,11 @@ describe('真值 SQL 在夹具上能跑通（#1557 验收标准 2）', () => {
   it('渠道金额：2026-09 已付款按渠道，退款单与测试门店单被排除', async () => {
     const rows = await runTruth(caseById('channel-amount-2609'));
     const by = new Map(rows.map(r => [String(r.channel), Number(r.amount)]));
-    expect(rows.length).toBe(3);
-    expect(by.get('miniapp')).toBe(150.5);
-    expect(by.get('tmall')).toBe(200);
-    expect(by.get('station')).toBe(140); // ST999 的 70 不算（测试门店）
+    expect(rows.length).toBe(4);
+    expect(by.get('miniapp')).toBe(470.5); // 100 + 50.50 + 320（#1683 的大单）
+    expect(by.get('tmall')).toBe(500); // 200 + 300
+    expect(by.get('douyin')).toBe(299);
+    expect(by.get('station')).toBe(140); // ST999 的 70 与 500 都不算（测试门店）
     expect(by.has('jd')).toBe(false); // 退款单不算
   });
 
@@ -315,8 +331,70 @@ describe('真值 SQL 在夹具上能跑通（#1557 验收标准 2）', () => {
     expect(by.get('2026-05')).toBe(15);
     expect(by.get('2026-07')).toBe(25);
     expect(by.get('2026-08')).toBe(10);
-    expect(by.get('2026-09')).toBe(490.5);
+    expect(by.get('2026-09')).toBe(1409.5); // 490.5 + 320 + 300 + 299（#1683 的大单夹具行）
     expect(by.has('2026-03')).toBe(false);
     expect(by.has('2026-10')).toBe(false);
+  });
+});
+
+// ---------- 概念题（#1683）：题集与真值 SQL ----------
+describe('概念题题集 CONCEPT_CASES（#1683）', () => {
+  it('正好 2 道、id 不重复、gold 非空；题面只写概念名，不带概念词表里的词与金额门槛', () => {
+    expect(CONCEPT_CASES.length).toBe(2);
+    expect(new Set(CONCEPT_CASES.map(c => c.id)).size).toBe(2);
+    for (const c of CONCEPT_CASES) {
+      expect(c.gold.length, c.id).toBeGreaterThan(0);
+      expect(c.question.trim().length, c.id).toBeGreaterThan(0);
+      for (const term of CONCEPT_TERMS) expect(c.question.includes(term), `${c.id} 题面出现概念词表里的「${term}」`).toBe(false);
+      // 门槛只写在概念定义里：题面写了数字就量不出「模型有没有去查概念」
+      expect(c.question.includes('元'), `${c.id} 题面写了金额门槛`).toBe(false);
+    }
+  });
+
+  it('评测概念正好 1 条「大单」，定义带数字门槛，只关联 fmcglab 目录里已有的两个字段', () => {
+    expect(EVAL_CONCEPTS.length).toBe(1);
+    expect(EVAL_CONCEPTS[0]!.name).toBe('大单');
+    expect(EVAL_CONCEPTS[0]!.definition).toContain('300');
+    expect(EVAL_CONCEPTS[0]!.relatedIds).toEqual(['field:order.amount', 'field:order.status']);
+  });
+
+  it('大单计数：2026-09 已付款、非测试门店、单笔满 300 的订单数（夹具）', async () => {
+    const rows = await runTruth(CONCEPT_CASES[0]!);
+    expect(rows.length).toBe(1);
+    // 320 与正好 300 的两笔算；299 差 1 元不算、测试门店的 500 不算、退款与范围外月份的都不算
+    expect(Number(rows[0]!.orders)).toBe(2);
+  });
+
+  it('大单金额按渠道：只有 ≥300 的已付款单进，不满足门槛的渠道不出行（夹具）', async () => {
+    const rows = await runTruth(CONCEPT_CASES[1]!);
+    const by = new Map(rows.map(r => [String(r.channel), Number(r.amount)]));
+    expect(rows.length).toBe(2);
+    expect(by.get('miniapp')).toBe(320);
+    expect(by.get('tmall')).toBe(300); // 正好 300 算
+    expect(by.has('douyin')).toBe(false); // 299 差 1 元不算
+    expect(by.has('station')).toBe(false); // ST999 的 500 是测试门店
+  });
+});
+
+// ---------- 概念题真值 SQL：本机有真值库（scripts/fmcg-seed/seed.ts 造数生成，不进仓库）时再在真值上跑一遍 ----------
+const TRUTH = join(import.meta.dirname, '..', 'scripts', 'fmcg-seed', 'out', 'truth.duckdb');
+
+describe.skipIf(!existsSync(TRUTH))('概念题真值 SQL 在真值库上（#1683 验收标准 3）', () => {
+  let truthCon: DuckDBConnection;
+  beforeAll(async () => {
+    truthCon = await (await DuckDBInstance.create(':memory:')).connect();
+    await truthCon.run(`ATTACH '${TRUTH.replace(/'/g, "''")}' AS t (READ_ONLY)`);
+  });
+  afterAll(() => { truthCon.closeSync(); });
+
+  it('每道题都能执行，结果带 dims / measures 列且非空、度量为正', async () => {
+    for (const c of CONCEPT_CASES) {
+      const rows = (await truthCon.runAndReadAll(c.truthSql)).getRowObjectsJson() as Record<string, unknown>[];
+      expect(rows.length, c.id).toBeGreaterThan(0);
+      const cols = Object.keys(rows[0]!);
+      for (const d of c.dims) expect(cols, `${c.id} 缺维度列 ${d.col}`).toContain(d.col);
+      for (const m of c.measures) expect(cols, `${c.id} 缺度量列 ${m}`).toContain(m);
+      for (const r of rows) for (const m of c.measures) expect(Number(r[m]), `${c.id} 的 ${m}`).toBeGreaterThan(0);
+    }
   });
 });
