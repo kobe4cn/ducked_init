@@ -194,7 +194,7 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
  * 模型判断做不到时 422，报错就是它给的原因（截到 MAX_UNSUPPORTED 字），审计 { unsupported: true }，不记原因（可能复述需求）；
  * 同租户已有查询在运行时 429。目录太长、提示里略去了表时 catalogTruncated 为真；
  * 模型给了口径假设时带 notes（去掉空白条，最多 MAX_NOTES 条、每条截到 MAX_NOTE 字，没有就不带这个键），notes 不进审计。
- * 两个分支用 'ambiguity' in r || 'missing' in r 区分（不加 kind 字段：测试里的 toEqual 依赖现有形状）
+ * 两个分支用 'sql' in r 区分（先停下的分支没有 sql 键；不加 kind 字段：测试里的 toEqual 依赖现有形状）
  */
 export type WorkbenchDraftResult =
   | { sql: string; catalogTruncated: boolean; notes?: string[] }
