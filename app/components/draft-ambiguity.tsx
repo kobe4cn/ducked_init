@@ -6,6 +6,8 @@
 // missing（#1672，ADR-0063）：缺必备口径的词各一个补充输入框（字段名 supply:<词>，最多 200 字，与 .server/workbench-ai 的
 // MAX_SUPPLY 一致——客户端组件不能引 .server 模块），随起草表单一起提交；有 definitions:draft（canDraft）时词旁带
 // 「新建业务概念」链接（/knowledge/concepts?name=<词>&definition=<已填内容>，只预填不保存），链接的 definition 跟着输入框的值变。
+// supplies 是上次提交的补充内容（词 → 内容）：停下时服务端列全部缺定义的词（已补的也在），输入框与链接用它作初值回显，
+// 已补的那一行不会消失，下次提交照样带上。
 // ambiguity 允许为空：只有缺定义时也渲染同一个提示块（工作台起草一次列全、一次提交）
 import { Fragment, useState } from 'react';
 import { useT } from '~/lib/i18n';
@@ -15,9 +17,9 @@ import type { DraftAmbiguity as Ambiguity } from '~/.server/catalog/draft-search
 export interface MissingTermView { term: string; reason: 'undefined' | 'budget' }
 
 /** 一个缺定义的词：一行说明加补充输入框（supply:<词>），有起草权限时带「新建业务概念」链接（definition 带上已填内容，没填只带 name） */
-function SupplyRow({ term, canDraft }: { term: string; canDraft?: boolean }) {
+function SupplyRow({ term, initial, canDraft }: { term: string; initial?: string; canDraft?: boolean }) {
   const t = useT();
-  const [text, setText] = useState('');
+  const [text, setText] = useState(initial ?? '');
   return (
     <div className="mt-2">
       <p className="font-medium">「{term}」{t('还没有定义')}</p>
@@ -42,8 +44,8 @@ function SupplyRow({ term, canDraft }: { term: string; canDraft?: boolean }) {
 }
 
 /** 歧义与缺定义提示块：ambiguity 的词与候选（链接到 /knowledge?item=<id>），missing 的词各一个补充输入框；select 时每组是单选 */
-export function DraftAmbiguity({ ambiguity, missing, canDraft, hint, select }: {
-  ambiguity?: Ambiguity | null; missing?: MissingTermView[]; canDraft?: boolean; hint: string; select?: boolean;
+export function DraftAmbiguity({ ambiguity, missing, supplies, canDraft, hint, select }: {
+  ambiguity?: Ambiguity | null; missing?: MissingTermView[]; supplies?: Record<string, string>; canDraft?: boolean; hint: string; select?: boolean;
 }) {
   const t = useT();
   return (
@@ -74,7 +76,7 @@ export function DraftAmbiguity({ ambiguity, missing, canDraft, hint, select }: {
           ))}
         </p>
       ))}
-      {missing?.map(m => <SupplyRow key={m.term} term={m.term} canDraft={canDraft} />)}
+      {missing?.map(m => <SupplyRow key={m.term} term={m.term} initial={supplies?.[m.term]} canDraft={canDraft} />)}
       <p>{hint}</p>
     </div>
   );
