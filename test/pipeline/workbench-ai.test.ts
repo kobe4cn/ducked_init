@@ -1108,6 +1108,18 @@ describe('缺必备口径先停下（#1672）', () => {
     expect(received[0]!.body.messages.find(m => m.role === 'system')!.content).not.toContain('成员补充的口径');
   });
 
+  it('词不在本次缺定义词里的补充忽略：不拼进 user 消息（外部输入先校验再用，不绕过长度上限）', async () => {
+    const sql = 'SELECT count(*) AS supplied_only FROM silver."order"';
+    const { received } = modelWrites(sql);
+
+    expect(await draftWorkbenchSql(await analyst(), '看忠诚客户近 30 天的订单', undefined, undefined,
+      [{ term: '忠诚', text: '近一年下单 ≥ 5 次' }, { term: '无关词', text: 'x' }])).toEqual({ sql, catalogTruncated: false });
+
+    expect(received).toHaveLength(1);
+    expect(received[0]!.body.messages.find(m => m.role === 'user')!.content)
+      .toBe('看忠诚客户近 30 天的订单\n成员补充的口径：忠诚：近一年下单 ≥ 5 次');
+  });
+
   it('空白或空串的补充不算补上：仍返回 missing、不调模型；补充超过 200 字抛 400', async () => {
     const { received } = modelWrites('SELECT 1 AS blank_hold');
 

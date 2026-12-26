@@ -188,7 +188,7 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
  * （#1672，ADR-0063）；有定义、只是被上下文预算挤掉的（reason: 'budget'）不拦。歧义与缺定义同时存在时一起返回、一次列全，
  * 漏选或漏补任一项都不往下走；supplies 是成员补的口径（词 + 内容），停下时 missing 仍列全部缺定义的词（已补的也在，页面回显），单条超过 MAX_SUPPLY 字时 400。
  * 补充内容只拼进这次发给模型的 user 消息（原话之后逐行「成员补充的口径：<词>：<内容>」），不进检索的 query（补过的词照样判缺，#1614）、
- * 不写审计、不自动成为业务知识。
+ * 不写审计、不自动成为业务知识；不在本次缺定义词里的补充忽略（表单里 supply: 后的词不受信）。
  * 需求为空或超过 MAX_REQUEST 字时 400；没配置模型服务时 409（都不发请求）；模型失败或 SQL 没通过校验时 422（没通过时审计 valid: false）；
  * 客户端中止（signal）时 422，不写任何审计（回复到手也一样，#1250）；
  * 模型判断做不到时 422，报错就是它给的原因（截到 MAX_UNSUPPORTED 字），审计 { unsupported: true }，不记原因（可能复述需求）；
@@ -266,7 +266,8 @@ export async function draftWorkbenchSql(
       const chain = ctx.fallback || !ctx.ranked.length ? '' : ctx.chain.text;
       // 成员补充的口径（#1672）：只拼进这次发给模型的起草需求（原话之后逐行「成员补充的口径：<词>：<内容>」）。
       // 检索仍用原话（上面 knowledgeContext 已按原话判缺，拼进 query 会让补过的词照样判缺）；不写审计、不自动成为业务知识
-      const given = (supplies ?? []).filter(s => s.text.trim());
+      // 只认词在本次缺定义词（undefinedTerms）里的补充：表单 supply: 前缀后的词不受信，不在其中的忽略（否则任意词原样进 user 消息、绕过 MAX_SUPPLY / MAX_REQUEST）
+      const given = (supplies ?? []).filter(s => s.text.trim() && undefinedTerms.some(m => m.term === s.term));
       const need = given.length ? `${request}\n${given.map(s => `成员补充的口径：${s.term}：${s.text.trim()}`).join('\n')}` : request;
       let output: { sql?: string; unsupported?: string; notes?: unknown[] };
       try {
