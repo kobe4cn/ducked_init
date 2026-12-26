@@ -500,14 +500,13 @@ export function validatePlan(input: unknown, ctx: {
     const pickId = pickedInGroup[0]!;
     const pickEntry = expand(ctx.catalog, pickId);
     if (pickEntry?.kind !== 'field') return undefined;
-    // 字段的 entity 是实体条目 id（entity:order），实体条目自身是裸名（order），两者不会撞上：实体条目不算「同实体的另一条已选字段」
-    const entryEntity = (id: string): string | undefined => {
+    // 字段所在的实体（实体条目 id，如 entity:order）；不是字段返回 undefined——实体条目不算「同实体的另一条已选字段」
+    const fieldEntity = (id: string): string | undefined => {
       const e = expand(ctx.catalog, id);
-      return e?.kind === 'field' || e?.kind === 'entity' ? e.entity : undefined;
+      return e?.kind === 'field' ? e.entity : undefined;
     };
-    const onEntity = (entity: string | undefined, id: string) => entity !== undefined && entryEntity(id) === entity;
     // 选中那条的实体上得还有另一条已选字段：只有它自己落在这个实体上时，粒度并没有被度量钉住
-    if (!plan.selected.some(s => s.id !== pickId && onEntity(pickEntry.entity, s.id))) return undefined;
+    if (!plan.selected.some(s => s.id !== pickId && fieldEntity(s.id) === pickEntry.entity)) return undefined;
     // 已选条目所在的实体：实体条目按自己的 id（entity:touch）算，字段按它的 entity，和候选字段的 entity 同一格式
     const selectedEntity = (id: string): string | undefined => {
       const e = expand(ctx.catalog, id);
@@ -516,7 +515,7 @@ export function validatePlan(input: unknown, ctx: {
     // 没选也没排除的候选，其实体不在计划任何其他已选条目（字段或实体条目）上，才当作已排除（别的实体上有已选条目时照旧追问）
     return g.candidates.filter(id => !picked.has(id) && !excludedIds.has(id))
       .every(id => {
-        const entity = entryEntity(id);
+        const entity = fieldEntity(id);
         return entity === undefined || !plan.selected.some(s => s.id !== pickId && selectedEntity(s.id) === entity);
       }) ? pickId : undefined;
   };
@@ -684,10 +683,9 @@ export function validatePlan(input: unknown, ctx: {
     const rest = g.candidates.filter(id => !picked.has(id) && !excludedIds.has(id));
     if (pick === undefined || rest.length === 0) return [];
     const fe = expand(ctx.catalog, pick);
-    const entry = fe?.kind === 'field' ? fe : undefined;
-    const entName = entry === undefined ? undefined : expand(ctx.catalog, entry.entity)?.name ?? entry.entity;
-    const label = `${entName ?? pick} 的 ${entry?.name ?? pick}`;
-    return rest.map(id => ({ id, reason: `度量在 ${entName ?? pick} 上，按 ${label} 理解` }));
+    if (fe?.kind !== 'field') return [];
+    const entName = expand(ctx.catalog, fe.entity)?.name ?? fe.entity;
+    return rest.map(id => ({ id, reason: `度量在 ${entName} 上，按 ${entName} 的 ${fe.name} 理解` }));
   });
   // 放行的组（#1513）不再出现在输出计划的问题里：模型照抄上一轮的组问题时逐字去掉，否则下面 #1501 的收口会把刚放行的计划
   // 再判成 needs_clarification；模型自己写的别的问题保留、照旧被收口。released 带出被放行的组的候选 id，助手循环据此把
