@@ -26,7 +26,7 @@
     "app/.server/catalog/vector-store-pgvector.ts": 2,
     "app/.server/custom-entities.ts": 45,
     "app/.server/db/client.ts": 1,
-    "app/.server/dsl-definitions.ts": 41,
+    "app/.server/dsl-definitions.ts": 43,
     "app/.server/exports.ts": 12,
     "app/.server/fallback-alerts.ts": 4,
     "app/.server/identity-exclusions.ts": 4,
