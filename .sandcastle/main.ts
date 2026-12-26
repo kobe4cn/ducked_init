@@ -324,10 +324,10 @@ exit $code
 // 门槛同一时间只跑一个（不分档位）：两个沙箱同时跑时 CPU 和 PG 都被挤满，单个用例常要 30 多秒，各跑 75–90 分钟，
 // 还容易超时失败（2026-11-23 #1141、#1160、#1166/#1167）。2026-11-24 起精简门槛也排队：和完整测试同时跑时
 // 完整 76.6 分钟（失败）、精简 37.7 分钟，比先后跑（约 33 + 21 分钟）还慢。
-// 排上队的门槛独占一份连接预算，用 8 个 worker（约 300 个连接）；agent 自己在另一个沙箱跑测试仍是 4 个
+// 排上队的门槛独占一份连接预算，用 6 个 worker（2026-12-26 起由 8 降到 6：宿主机负载常在 20 以上，8 个时单个用例超时频发，#1665、#1671）；agent 自己在另一个沙箱跑测试仍是 4 个
 // worker（约 150 个），所以宿主机 PG 要 max_connections ≥ 600（db_script/pg_setup.sh）。
 // 票的门槛优先：main 的兜底完整测试只在没有票等门槛时才开跑（.sandcastle/gate-queue.ts）。
-const GATE_WORKERS = "8";
+const GATE_WORKERS = "6";
 const gateQueue = createGateQueue();
 type ExecResult = { stdout: string; exitCode: number };
 const minutes = (ms: number) => (ms / 60_000).toFixed(1);
@@ -891,7 +891,7 @@ function reportFlaky(issue: Issue, pr: string, gateOutput: string): { tickets: s
       return `#${existing}`;
     }
     const body = [
-      `${list} 在 ${seen}的完整测试里失败，单独重跑通过。沙箱里门槛的完整测试用 8 个 worker 并行（\`CRM_TEST_WORKERS=8\`，同一时间只跑一个），agent 自己跑测试用 4 个。`,
+      `${list} 在 ${seen}的完整测试里失败，单独重跑通过。沙箱里门槛的完整测试用 6 个 worker 并行（\`CRM_TEST_WORKERS=6\`，同一时间只跑一个），agent 自己跑测试用 4 个。`,
       "", env, ...(prior(groupFiles) ? ["", prior(groupFiles)] : []),
       "", "## 第一次的失败", "", summary, "",
       "## 怎么修", "",
