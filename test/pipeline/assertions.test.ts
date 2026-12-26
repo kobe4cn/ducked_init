@@ -18,6 +18,10 @@ import { drain, memberOf, mergeUnchecked, publish, runTask } from './fixtures';
 import { publishedIdentitySources } from './identity-fixtures';
 import { grantOnSource, pgSourceInput, READER } from './source-fixtures';
 
+// 单个用例第三参的超时不吃全局倍数（test/README.md「测试超时倍数」），要放宽的用例自己乘上；规则同 vitest.config.ts：非数字或 ≤0 按 1
+const parsedTimeoutScale = Number(process.env.CRM_TEST_TIMEOUT_SCALE ?? 1);
+const TIMEOUT_SCALE = Number.isFinite(parsedTimeoutScale) && parsedTimeoutScale > 0 ? parsedTimeoutScale : 1;
+
 const outbox: Mail[] = [];
 afterAll(async () => { await closeDb(); });
 beforeEach(async () => {
@@ -155,6 +159,7 @@ const assertionRuns = (acme: string, taskId: string) => onLake<{ entity: string;
   SELECT entity, rows::VARCHAR AS rows, assertions::VARCHAR AS assertions FROM silver._assertion_runs WHERE task_id = ${lit(taskId)} ORDER BY entity`);
 
 describe('warn 断言只记录不阻断', () => {
+  // 本地约 44 s（docs/test-plans/test-duration-report.md）；#1611 / #1671 门槛负载下超过 180 s，负载下各段一起变慢、都能跑完（TEST_TIMING 实测），不是卡住
   it('订单关联消费者的比例低于 80%：记一条 warn（带比例与孤儿数），任务成功、登记快照，运行记录里也有', async () => {
     const { acme, sources, snapshot, orderMappings } = await withRfmSnapshot();
     // 种子数据 11 单里 10 单关联得上，不触发
@@ -185,7 +190,7 @@ describe('warn 断言只记录不阻断', () => {
     const dsl = await runTask(acme, 'gold.dsl', { kind: 'metric', key: 'm', asOf: '2024-07-01', sql: 'SELECT consumer_id, 1 AS value FROM silver._identities', entities: ['order'] });
     expect(dsl).toMatchObject({ status: 'succeeded' });
     expect((dsl!.result as { assertions: unknown[] }).assertions).toContainEqual({ ...warn, mappings: [orderMappings!.crm] });
-  });
+  }, 180_000 * TIMEOUT_SCALE); // 上面注释：门槛负载下超过全局的 180 s（#1611 / #1671），单个放宽显式乘上倍数
 
   it('实体行数比上一次运行少一半以上：记一条 warn（带前后行数），首次运行没有基准不报', async () => {
     const { acme } = await withRfmSnapshot();

@@ -30,6 +30,10 @@ import { defaultSpaceOf, drain, memberInNewSpace, memberOf, newTenant, publish, 
 import { CRM, CRM_ORDERS, LOYALTY, publishedIdentitySources, TRACKING_USERS } from './identity-fixtures';
 import { grantOnSource, pgSourceInput, READER, seedIdentitySources } from './source-fixtures';
 
+// 单个用例第三参的超时不吃全局倍数（test/README.md「测试超时倍数」），要放宽的用例自己乘上；规则同 vitest.config.ts：非数字或 ≤0 按 1
+const parsedTimeoutScale = Number(process.env.CRM_TEST_TIMEOUT_SCALE ?? 1);
+const TIMEOUT_SCALE = Number.isFinite(parsedTimeoutScale) && parsedTimeoutScale > 0 ? parsedTimeoutScale : 1;
+
 // 目录的模板条目、模板的产出列与快照、自动启用记的目录版本都要默认模板自动启用：关掉 setup-env 默认打开的 CRM_TEST_SKIP_DEFAULT_TEMPLATES（#997）
 useDefaultTemplates();
 afterAll(async () => { await closeDb(); });
@@ -85,6 +89,7 @@ describe('语义目录的加载', () => {
     for (const word of ['unionid', 'mobile', 'full_name', 'external_id']) expect(all, word).not.toContain(word);
   });
 
+  // 本地约 27 s（docs/test-plans/test-duration-report.md，publishedIdentitySources 平均 26.8 s）；#1671 门槛负载下超过 180 s，负载下各段一起变慢、都能跑完（TEST_TIMING 实测），不是卡住
   it('源表带采集统计，实体带合并行数，字段带源端样本；敏感列没有取值与范围，统计不进总览', async () => {
     const { acme } = await publishedIdentitySources({ orders: true });
     await drain();
@@ -112,7 +117,7 @@ describe('语义目录的加载', () => {
     const all = [groupedText(c), ...c.entries.flatMap(e => [toMarkdown(e), toJson(e)])].join('\n');
     for (const word of ['wx_union_8', '张三', '13800000002', 'zhang@crm.test']) expect(all, word).not.toContain(word);
     expect(groupedText(c)).not.toMatch(/采集时间|最近一次合并|nullRate|sampleRows|"top"/);
-  });
+  }, 180_000 * TIMEOUT_SCALE); // 上面注释：门槛负载下超过全局的 180 s（#1671），单个放宽显式乘上倍数
 
   it('发布的指标取最新发布版：能展开、能按说明搜到，草稿不算；自动启用的模板带产出列与快照', async () => {
     const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
