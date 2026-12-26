@@ -29,6 +29,7 @@ import { ALL_SENSITIVE } from './pipeline/sql-refs';
 import { checkDraftedSql, listCatalog, runQuery, WorkbenchError, type CatalogEntry, type QueryOutcome, type WorkbenchCatalog } from './workbench';
 import { draftAmbiguityOf, type DraftAmbiguity } from './catalog/draft-search';
 import { knowledgeContext } from './catalog/knowledge-context';
+import type { MissingTerm } from './catalog/missing-concepts';
 import { knowledgeBlock, RANK_LIMIT } from './workbench-knowledge';
 import { SNAPSHOT_TABLE } from './pipeline/task-contracts';
 import { templateOfKind } from './pipeline/templates';
@@ -44,6 +45,8 @@ export class WorkbenchAiError extends Error {
 
 /** 需求最多的字数 */
 export const MAX_REQUEST = 2000;
+/** 成员补充的口径最多的字数（#1672）。客户端组件不能引 .server 模块，输入框的 maxLength 直接写 200、与这里一致 */
+export const MAX_SUPPLY = 200;
 /** 目录在提示里最多占的字数，超出时按层略去整行（catalogText） */
 const MAX_CATALOG = 30_000;
 
@@ -181,24 +184,34 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
  * 用自己的预算、不挤占表目录与知识段；没有命中或检索回退时没有。
  * 重新检索后已经没有歧义（如期间设了默认指向、需求改得不再歧义）时忽略 chosen，照常起草；检索回退（投影不可用）或词有默认指向时也不打断。
  * chosen 只带词与标识：名称与同组其他候选由服务端从算出的候选里取，不信表单。
+ * 原话里的业务概念词在业务知识里没有定义时（missing 里 reason: 'undefined' 的词，#1614 判出）也不调模型，返回 { missing } 让成员先补一句
+ * （#1672，ADR-0063）；有定义、只是被上下文预算挤掉的（reason: 'budget'）不拦。歧义与缺定义同时存在时一起返回、一次列全，
+ * 漏选或漏补任一项都不往下走；supplies 是成员补的口径（词 + 内容），补上非空内容的词不再列出，单条超过 MAX_SUPPLY 字时 400。
+ * 补充内容只拼进这次发给模型的 user 消息（原话之后逐行「成员补充的口径：<词>：<内容>」），不进检索的 query（补过的词照样判缺，#1614）、
+ * 不写审计、不自动成为业务知识。
  * 需求为空或超过 MAX_REQUEST 字时 400；没配置模型服务时 409（都不发请求）；模型失败或 SQL 没通过校验时 422（没通过时审计 valid: false）；
  * 客户端中止（signal）时 422，不写任何审计（回复到手也一样，#1250）；
  * 模型判断做不到时 422，报错就是它给的原因（截到 MAX_UNSUPPORTED 字），审计 { unsupported: true }，不记原因（可能复述需求）；
  * 同租户已有查询在运行时 429。目录太长、提示里略去了表时 catalogTruncated 为真；
  * 模型给了口径假设时带 notes（去掉空白条，最多 MAX_NOTES 条、每条截到 MAX_NOTE 字，没有就不带这个键），notes 不进审计。
- * 两个分支用 'ambiguity' in r 区分（不加 kind 字段：测试里的 toEqual 依赖现有形状）
+ * 两个分支用 'ambiguity' in r || 'missing' in r 区分（不加 kind 字段：测试里的 toEqual 依赖现有形状）
  */
 export type WorkbenchDraftResult =
   | { sql: string; catalogTruncated: boolean; notes?: string[] }
-  | { ambiguity: DraftAmbiguity; stale?: true };
+  | { ambiguity?: DraftAmbiguity; missing?: MissingTerm[]; stale?: true };
 export async function draftWorkbenchSql(
   actor: CurrentMember, request: string, signal?: AbortSignal, chosen?: { term: string; entryId: string }[],
+  supplies?: { term: string; text: string }[],
 ): Promise<WorkbenchDraftResult> {
   // 整个入口包进 withLlmContext（#1257）：这次操作里的模型调用在 llm_calls 里记发起人、共用一个 turn_id（不发请求的分支不受影响）
   return withLlmContext({ actorEmail: actor.email }, async () => {
     assertCan(actor, 'sandbox');
     if (!request.trim()) throw new WorkbenchAiError('请先写下要查什么', 400);
     if (request.length > MAX_REQUEST) throw new WorkbenchAiError(`需求最多 ${MAX_REQUEST} 字`, 400);
+    // 补充的口径（#1672）：单条超过 MAX_SUPPLY 字时 400（客户端输入框的 maxLength 与它同限，这里兜住直接调服务端的）
+    for (const s of supplies ?? []) {
+      if (s.text.length > MAX_SUPPLY) throw new WorkbenchAiError(`补充的口径最多 ${MAX_SUPPLY} 字`, 400);
+    }
     const tenantId = actor.tenant.id;
     if (!(await resolveProvider(tenantId))) throw new WorkbenchAiError('未配置模型服务：请让租户管理员在「模型服务」页配置，或由平台配置默认模型服务', 409);
     try {
@@ -208,13 +221,26 @@ export async function draftWorkbenchSql(
       // 没传选择时返回待选组（不调模型、不写审计，#1626）；传了选择先核对（#1627），不通过按「过期」返回，同样不调模型、不写审计
       const ctx = await knowledgeContext(actor, request, { limit: RANK_LIMIT, capabilities: false, chain: true, chosen: chosen?.map(c => c.entryId) });
       const ambiguity = draftAmbiguityOf(ctx);
-      if (ambiguity) {
-        if (!chosen?.length) return { ambiguity };
-        // 词集合与歧义组完全相同（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
-        const groups = new Map(ambiguity.groups.map(g => [g.term, g]));
-        const ok = chosen.length === ambiguity.groups.length && new Set(chosen.map(c => c.term)).size === chosen.length
-          && chosen.every(c => groups.get(c.term)?.candidates.some(d => d.id === c.entryId));
-        if (!ok) return { ambiguity, stale: true };
+      // 缺必备口径（#1672，ADR-0063）：这次补了非空内容的词不再列出；歧义与缺定义同时存在时一起返回、一次列全，
+      // 漏选（歧义没点）或漏补（缺定义没填）任一项都不往下走——不调模型、不写审计
+      const supplied = new Set((supplies ?? []).filter(s => s.text.trim()).map(s => s.term));
+      const unmet = ctx.missing.filter(m => m.reason === 'undefined' && !supplied.has(m.term));
+      if (ambiguity || unmet.length) {
+        const held: { ambiguity?: DraftAmbiguity; missing?: MissingTerm[] } = {};
+        if (ambiguity) held.ambiguity = ambiguity;
+        if (unmet.length) held.missing = unmet;
+        if (ambiguity) {
+          if (!chosen?.length) return held;
+          // 词集合与歧义组完全相同（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
+          const groups = new Map(ambiguity.groups.map(g => [g.term, g]));
+          const ok = chosen.length === ambiguity.groups.length && new Set(chosen.map(c => c.term)).size === chosen.length
+            && chosen.every(c => groups.get(c.term)?.candidates.some(d => d.id === c.entryId));
+          if (!ok) return { ...held, stale: true };
+          // 点选核对通过：缺定义还没补齐时仍先停下（一起列全），补齐了就照常往下起草
+          if (unmet.length) return held;
+        } else {
+          return held;
+        }
       }
       const { lines, refs } = await goldSnapshots(tenantId, catalog.gold);
       const { text, truncated } = catalogText(catalog, lines);
@@ -235,9 +261,13 @@ export async function draftWorkbenchSql(
       // 多跳段（#1613，ADR-0063）：接在知识段之后、用自己的预算（不挤占表目录与知识段）；点选过口径的那次照样放，
       // 从没被选中的候选出发的那几支已在 knowledgeContext 里去掉（#1666），检索回退或没有命中时也没有；跳数为 0 时 ctx.chain.text 本来就是 ''
       const chain = ctx.fallback || !ctx.ranked.length ? '' : ctx.chain.text;
+      // 成员补充的口径（#1672）：只拼进这次发给模型的起草需求（原话之后逐行「成员补充的口径：<词>：<内容>」）。
+      // 检索仍用原话（上面 knowledgeContext 已按原话判缺，拼进 query 会让补过的词照样判缺）；不写审计、不自动成为业务知识
+      const given = (supplies ?? []).filter(s => s.text.trim());
+      const need = given.length ? `${request}\n${given.map(s => `成员补充的口径：${s.term}：${s.text.trim()}`).join('\n')}` : request;
       let output: { sql?: string; unsupported?: string; notes?: unknown[] };
       try {
-        output = await chatJson<{ sql?: string; unsupported?: string; notes?: unknown[] }>(tenantId, 'workbench_draft', draftMessages(request, text, knowledge, chain), WORKBENCH_DRAFT_SCHEMA, { signal });
+        output = await chatJson<{ sql?: string; unsupported?: string; notes?: unknown[] }>(tenantId, 'workbench_draft', draftMessages(need, text, knowledge, chain), WORKBENCH_DRAFT_SCHEMA, { signal });
         // 客户端中止（#1250）：回复到手也不继续，unsupported 审计与 checkDraftedSql 的 valid 审计都不写
         throwIfAborted(signal);
       } catch (e) {

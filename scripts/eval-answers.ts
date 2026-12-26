@@ -125,13 +125,14 @@ async function runOnceAssistant(c: AnswerCase, actor: CurrentMember, truthRows: 
 }
 
 /** 跑一次工作台入口（#1597）：draftWorkbenchSql 起草 → 执行 → 比对。没有对话与选条目，selected / followUp 不进记录；
- *  需求一词多义先停下时（#1626）记 error: 'clarified'（sql 为 null、executed 为 false，按没有 SQL 计，不中断整轮）；
+ *  需求一词多义先停下（#1626）或缺必备口径先停下（#1672）时记 error: 'clarified'（sql 为 null、executed 为 false，按没有 SQL 计，不中断整轮）；
  *  模型判断做不到、SQL 没过校验等 422 记 failed 不中断整轮；cause 是 transient 的 LlmError（#1597 起带出）是瞬时错误，记 infraError 交驱动重跑 */
 async function runOnceWorkbench(c: AnswerCase, actor: CurrentMember, truthRows: Record<string, unknown>[]): Promise<RunRecord> {
   const base = { sql: null as string | null, executed: false, error: null as string | null, matched: false, reason: null as string | null };
   try {
     const r = await draftWorkbenchSql(actor, c.question);
-    if ('ambiguity' in r) return { ...base, error: 'clarified' };
+    // 没有 sql 键就是先停下（歧义或缺定义待补，#1626 / #1672）
+    if (!('sql' in r)) return { ...base, error: 'clarified' };
     return { ...base, sql: r.sql, ...await executeAndCompare(actor, r.sql, c, truthRows) };
   } catch (e) {
     if (e instanceof WorkbenchAiError) {

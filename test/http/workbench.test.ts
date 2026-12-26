@@ -244,6 +244,37 @@ describe('AI 起草', () => {
     expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>按月看流水<\/textarea>/);
     expect(received).toEqual([]); // 没有调模型
   });
+
+  it('缺必备口径时先停下（#1672）：列出缺的词与补充输入框、分析师带「新建业务概念」链接；补上再提交就按补充内容起草', async () => {
+    await memberOf(acme, 'an-ai-supply@acme.com', 'analyst');
+    const analyst = await loginAs(app, 'an-ai-supply@acme.com');
+    platformDefault();
+    const draft = 'SELECT count(*) AS supply_n FROM silver.customer';
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ sql: draft }));
+
+    // 「忠诚」在种子里没有定义：不调模型、不生成 SQL，页面指出缺的词、输入框（supply:<词>，最多 200 字）与新建业务概念链接
+    const none = await analyst.post('/workbench', { intent: 'draft', request: '看忠诚客户近 30 天的订单', sql: 'SELECT 1' });
+    expect(none.status).toBe(200);
+    const html = await none.text();
+    expect(html).toContain('data-ambiguity');
+    expect(html).toContain('这些业务概念还没有定义');
+    expect(html).toContain('name="supply:忠诚"');
+    expect(html).toContain('maxLength="200"');
+    // 分析师有 definitions:draft：链接只带词（补充内容还没填），打开 /knowledge/concepts 时新建表单预填（见 knowledge-concepts.test.ts）
+    expect(html).toContain('data-supply-link="忠诚"');
+    expect(html).toContain('href="/knowledge/concepts?name=%E5%BF%A0%E8%AF%9A"');
+    expect(html).not.toContain('data-drafted');
+    expect(received).toEqual([]); // 没有调模型
+
+    // 补上再提交：草稿填进编辑框，发给模型的 user 消息在原话后面带「成员补充的口径：<词>：<内容>」
+    const res = await analyst.post('/workbench', { intent: 'draft', request: '看忠诚客户近 30 天的订单', sql: 'SELECT 1', 'supply:忠诚': '近一年下单 ≥ 5 次' });
+    expect(res.status).toBe(200);
+    const done = await res.text();
+    expect(done).toContain('data-drafted');
+    expect(done).toContain('supply_n');
+    expect(received).toHaveLength(1); // 第二次才调了模型
+    expect(received[0]!.body.messages.find(m => m.role === 'user')!.content).toContain('成员补充的口径：忠诚：近一年下单 ≥ 5 次');
+  });
 });
 
 describe('AI 解读', () => {

@@ -69,9 +69,21 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 概念已停用或不在列表时按新概念显示提案内容里的名称
   const rows = await listProposals(getDb(), member.tenant.id, { kind: 'concept', status: 'proposed' });
   const evidence = await evidenceOf(member, rows);
+  // ?name / ?definition（#1672）：工作台起草缺定义的词旁的「新建业务概念」链接带词与已填的补充内容跳过来，预填新建表单
+  // （只预填，不保存）；按字段上限截断（工作台的补充最多 200 字，定义与名称的上限在这里兜住）。没有起草权限（查看者）
+  // 不预填——页面上也没有新建表单
+  const params = new URL(request.url).searchParams;
+  const prefillName = params.get('name') ?? '';
+  const prefillDefinition = params.get('definition') ?? '';
+  const canEdit = can(member.role, 'definitions:draft');
+  const prefill: ConceptValues | null = canEdit && (prefillName || prefillDefinition) ? {
+    name: prefillName.slice(0, CONCEPT_NAME_MAX_LENGTH),
+    definition: prefillDefinition.slice(0, CONCEPT_DEFINITION_MAX_LENGTH),
+    related: [],
+  } : null;
   return {
-    email: member.email, nav: navFor(member),
-    canEdit: can(member.role, 'definitions:draft'),
+    email: member.email, nav: navFor(member), prefill,
+    canEdit,
     concepts: concepts.map(c => ({ conceptId: c.conceptId, name: c.name, definition: c.definition, related: relatedView(c.relatedIds), needsReview: c.needsReview })),
     editing: editing ? { conceptId: editing.conceptId, name: editing.name, definition: editing.definition ?? '', related: relatedView(editing.relatedIds) } : null,
     proposals: rows.map((p, i) => {
@@ -176,7 +188,7 @@ async function proposalAction(request: Request, member: CurrentMember, form: For
 }
 
 export default function KnowledgeConcepts({ loaderData, actionData }: Route.ComponentProps) {
-  const { email, nav, canEdit, concepts, editing, proposals } = loaderData;
+  const { email, nav, canEdit, concepts, editing, proposals, prefill } = loaderData;
   const t = useT();
   const navigation = useNavigation();
   const submitting = navigation.state === 'submitting';
@@ -207,7 +219,7 @@ export default function KnowledgeConcepts({ loaderData, actionData }: Route.Comp
           <ConceptForm
             key={concepts.map(c => c.conceptId).join('\n')}
             t={t} submitting={submitting}
-            values={newFormError?.values}
+            values={newFormError?.values ?? prefill ?? undefined}
             error={newFormError}
           />
         </div>

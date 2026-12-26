@@ -157,6 +157,32 @@ describe('业务概念页', () => {
     expect(bform).toMatch(new RegExp('aria-invalid="true"[\\s\\S]*?name="name"[\\s\\S]*?role="alert"[^>]*>[^<]*30'));
   }, 180_000);
 
+  it('?name 与 ?definition 预填新建表单（#1672，工作台缺定义的词带词与补充内容跳过来）：只预填不保存、库里没有新行，超上限截断，查看者没有新建表单', async () => {
+    await setup();
+    const an = await loginAs(app, 'an@acme.com');
+
+    const html = await pageOf(an, `${PAGE}?name=${encodeURIComponent('忠诚客户')}&definition=${encodeURIComponent('近一年下单 ≥ 5 次')}`);
+    const form = html.match(/<form[^>]*data-concept-form="new"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(form).toContain('value="忠诚客户"');
+    expect(form).toContain('近一年下单 ≥ 5 次');
+
+    // 参数超过字段上限时截断：名称 30 字、定义 500 字
+    const cut = await pageOf(an, `${PAGE}?name=${encodeURIComponent('名'.repeat(31))}&definition=${encodeURIComponent('义'.repeat(501))}`);
+    expect(cut).toContain('名'.repeat(30));
+    expect(cut).toContain('义'.repeat(500));
+    expect(cut).not.toContain('名'.repeat(31));
+    expect(cut).not.toContain('义'.repeat(501));
+
+    // 只预填：列表里没有新卡片，库里也没有新行（带着补充内容点了「保存」才算建）
+    expect(await getDb().select().from(knowledgeConcepts)).toEqual([]);
+
+    // 查看者（definitions:read，没有 definitions:draft）打开同样的链接：没有新建表单，自然也没有预填
+    const vi = await loginAs(app, 'view@acme.com');
+    const viewerHtml = await pageOf(vi, `${PAGE}?name=${encodeURIComponent('忠诚客户')}`);
+    expect(viewerHtml).not.toContain('data-concept-form="new"');
+    expect(viewerHtml).not.toContain('忠诚客户');
+  });
+
   it('校验失败 400：保留已填内容、错误在对应字段下方；关联不存在的条目错误在关联条目区；搜索只回 entity/field/metric/tag，查看者也能搜', async () => {
     const { analyst } = await setup();
     const an = await loginAs(app, 'an@acme.com');

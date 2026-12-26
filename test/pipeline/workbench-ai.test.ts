@@ -1063,3 +1063,76 @@ describe('一词多义先停下（#1626）', () => {
 
   afterEach(() => { vi.restoreAllMocks(); });
 });
+
+// 缺必备口径先停下（#1672，ADR-0063）：原话里的业务概念词在业务知识里没有定义（missing 里 reason: 'undefined'，#1614 判出）时，
+// draftWorkbenchSql 不调模型、不写审计，返回 { missing }；带 supplies（成员补的口径，每条最多 200 字）后照常起草，
+// 补充内容只拼进发给模型的 user 消息（原话之后逐行「成员补充的口径：<词>：<内容>」），不进检索的 query、不写审计。
+// 歧义与缺定义同时存在时一起返回、一次列全，漏选或漏补任一项都不调模型。
+// 库在 describe 之间共用：种一对别名「复购」的歧义指标（前面 describe 的「营收」已设默认指向、不再歧义）；「忠诚」在种子里没有定义
+describe('缺必备口径先停下（#1672）', () => {
+  const amb = { groups: [{ term: '复购', candidates: [
+    { id: 'metric:repurchase_created', name: 'repurchase_created' }, { id: 'metric:repurchase_paid', name: 'repurchase_paid' },
+  ] }] };
+  beforeAll(async () => {
+    const me = await analyst();
+    const reviewer = await memberOf(acme, 'de-missing@acme.com');
+    const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+    for (const [key, field] of [['repurchase_created', 'created_at'], ['repurchase_paid', 'paid_at']] as const) {
+      await createDefinition(me, 'metric', key, windowed(field));
+      await publishDefinition(reviewer, 'metric', key, 1);
+      await addAlias(me, { targetId: `metric:${key}`, alias: '复购' });
+    }
+  });
+
+  it('需求里的业务概念词没有定义时返回 missing（词与原因），不调模型、不写 ai_drafted 审计', async () => {
+    const { received } = modelWrites('SELECT 1 AS missing_hold');
+    const before = (await audits('workbench.ai_drafted')).length;
+
+    expect(await draftWorkbenchSql(await analyst(), '看忠诚客户近 30 天的订单'))
+      .toEqual({ missing: [{ term: '忠诚', reason: 'undefined' }] });
+
+    expect(received).toEqual([]); // 没有调模型
+    expect((await audits('workbench.ai_drafted')).length).toBe(before); // 没有起草，不写审计
+  });
+
+  it('带补充的口径（supplies）后照常起草：user 消息在原话后面带「成员补充的口径：<词>：<内容>」，system 不带', async () => {
+    const sql = 'SELECT count(*) AS supplied_n FROM silver."order"';
+    const { received } = modelWrites(sql);
+
+    expect(await draftWorkbenchSql(await analyst(), '看忠诚客户近 30 天的订单', undefined, undefined,
+      [{ term: '忠诚', text: '近一年下单 ≥ 5 次' }])).toEqual({ sql, catalogTruncated: false });
+
+    expect(received).toHaveLength(1);
+    expect(received[0]!.body.messages.find(m => m.role === 'user')!.content)
+      .toBe('看忠诚客户近 30 天的订单\n成员补充的口径：忠诚：近一年下单 ≥ 5 次');
+    expect(received[0]!.body.messages.find(m => m.role === 'system')!.content).not.toContain('成员补充的口径');
+  });
+
+  it('空白或空串的补充不算补上：仍返回 missing、不调模型；补充超过 200 字抛 400', async () => {
+    const { received } = modelWrites('SELECT 1 AS blank_hold');
+
+    expect(await draftWorkbenchSql(await analyst(), '看忠诚客户近 30 天的订单', undefined, undefined, [{ term: '忠诚', text: '   ' }]))
+      .toEqual({ missing: [{ term: '忠诚', reason: 'undefined' }] });
+    expect(received).toEqual([]); // 没有调模型
+
+    expect(await errorOf(draftWorkbenchSql(await analyst(), '看忠诚客户近 30 天的订单', undefined, undefined,
+      [{ term: '忠诚', text: '长'.repeat(201) }]))).toBe('400 补充的口径最多 200 字');
+  });
+
+  it('歧义与缺定义同时存在时一起返回（一次列全）；漏选（没点歧义）或漏补（没填缺定义）都不调模型', async () => {
+    const { received } = modelWrites('SELECT 1 AS both_hold');
+    const before = (await audits('workbench.ai_drafted')).length;
+    const query = '按月看复购，看忠诚客户';
+
+    expect(await draftWorkbenchSql(await analyst(), query)).toEqual({ ambiguity: amb, missing: [{ term: '忠诚', reason: 'undefined' }] });
+
+    // 漏补：选了歧义、没补缺定义，两项一起再列出来，仍不调模型、不写审计
+    expect(await draftWorkbenchSql(await analyst(), query, undefined, [{ term: '复购', entryId: 'metric:repurchase_paid' }]))
+      .toEqual({ ambiguity: amb, missing: [{ term: '忠诚', reason: 'undefined' }] });
+    // 漏选：补了缺定义、没点歧义，只剩歧义组待选，也不调模型
+    expect(await draftWorkbenchSql(await analyst(), query, undefined, undefined, [{ term: '忠诚', text: '近一年下单 ≥ 5 次' }]))
+      .toEqual({ ambiguity: amb });
+    expect(received).toEqual([]); // 没有调模型
+    expect((await audits('workbench.ai_drafted')).length).toBe(before); // 没有起草，不写审计
+  });
+});
