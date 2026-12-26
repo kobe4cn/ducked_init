@@ -939,6 +939,60 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
     });
   });
 
+  describe('字段组豁免的度量限定（#1675）：选中字段与度量同实体、没选没排除的候选都在其他实体上时也放行', () => {
+    /** 与上面 #1499 同一个「渠道」组：order / consent / touch 三个实体各有一个渠道字段（pl2「天猫渠道」成组的形状） */
+    const CHANNELS = ['field:order.channel', 'field:consent.channel', 'field:touch.channel'];
+    const channelGroup: AmbiguityGroup = {
+      term: '渠道',
+      candidates: CHANNELS,
+      diffs: [{ dimension: 'grain', label: '粒度', values: { 'field:order.channel': 'order', 'field:consent.channel': 'consent', 'field:touch.channel': 'touch' } }],
+      questions: ['渠道指订单、授权还是触达的渠道？'],
+    };
+    const channelAmbiguity: Ambiguity = { ambiguous: true, groups: [channelGroup], defaults: [] };
+    const ref = (id: string) => {
+      const e = entryOf(RETRIEVAL_CATALOG, id);
+      return { id, ...(e.kind === 'metric' || e.kind === 'tag' ? { version: e.version } : {}), semanticHash: semanticHash(e) };
+    };
+    /** 只选不排：剩下的组内候选交给度量限定的判定 */
+    const fieldPlan = (selected: string[]): AnalysisPlan => ({
+      schemaVersion: 1,
+      mode: 'draft_definition',
+      selected: selected.map(ref),
+      request: { dimensions: [] },
+      steps: [],
+      assumptions: [],
+      questions: [],
+      excluded: [],
+    });
+    const run = (selected: string[]) =>
+      validatePlan(fieldPlan(selected), { catalog: RETRIEVAL_CATALOG, retrieved: new Set([...CHANNELS, 'field:order.amount', 'field:touch.sent_at']), ambiguity: channelAmbiguity });
+
+    it('正例（pl2）：选 order.channel 与同实体的度量 order.amount，不排除另外两个 → 不追问，补一条未确认假设，excluded 自动补 touch / consent 的渠道', () => {
+      const r = run(['field:order.channel', 'field:order.amount']);
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      expect(r.plan!.questions).toEqual([]);
+      expect(r.plan!.assumptions).toContainEqual({ text: '按 订单 的 渠道 理解『渠道』', confirmed: false });
+      expect(r.plan!.excluded?.map(x => x.id)).toEqual(['field:consent.channel', 'field:touch.channel']);
+      for (const x of r.plan!.excluded ?? []) expect(x.reason).toBe('度量在 订单 上，按 订单 的 渠道 理解');
+    });
+
+    it('反例 1：只选 order.channel，计划里没有同实体的其他字段 → 照旧追问', () => {
+      const r = run(['field:order.channel']);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.questions).toEqual(['渠道指订单、授权还是触达的渠道？']);
+      expect(r.plan!.assumptions.filter(a => a.text.includes('理解『'))).toEqual([]);
+    });
+
+    it('反例 2：另外还选了一条 touch 实体上的字段 → 照旧追问', () => {
+      const r = run(['field:order.channel', 'field:order.amount', 'field:touch.sent_at']);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.assumptions.filter(a => a.text.includes('理解『'))).toEqual([]);
+    });
+  });
+
   describe('#1501 valid 带问题收口：计划带着没答的问题就不是可执行的', () => {
     /** 租户 A 的形状：两条指标都挂「营收」别名（手拼目录加知识，gmv_365d 不在检索黄金集里）、gmv 的一条声明待复核 */
     const tenantA = (): Catalog => buildCatalog({
