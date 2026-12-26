@@ -44,7 +44,7 @@ describe('对话评测的金标标注（#1556 验收标准 1）', () => {
 const run = (overrides: Partial<ConversationRun> = {}): ConversationRun => ({
   id: 'x', validated: true, mode: 'reuse_result', status: 'valid', retried: false, toolsUsed: [],
   unconfirmed: false, excluded: [], searched: true, issues: [], selected: ['metric:revenue_365d'],
-  aggregated: [], retryReason: null, ...overrides,
+  aggregated: [], questions: [], retryReason: null, ...overrides,
 });
 
 describe('选对条目的口径（#1556 验收标准 2）', () => {

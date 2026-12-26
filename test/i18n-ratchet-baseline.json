@@ -7,7 +7,7 @@
     "app/.server/assistant/knowledge-ask.ts": 9,
     "app/.server/assistant/loop.ts": 43,
     "app/.server/assistant/plan-card.ts": 3,
-    "app/.server/assistant/tools.ts": 82,
+    "app/.server/assistant/tools.ts": 83,
     "app/.server/audit.ts": 202,
     "app/.server/auth.ts": 5,
     "app/.server/background.ts": 1,
