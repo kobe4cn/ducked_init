@@ -500,7 +500,7 @@ export function validatePlan(input: unknown, ctx: {
     const pickId = pickedInGroup[0]!;
     const pickEntry = expand(ctx.catalog, pickId);
     if (pickEntry?.kind !== 'field') return undefined;
-    // 字段的 entity 是实体条目 id（entity:order），实体条目自身是裸名（order），两者不会撞上：实体条目不算「同实体的另一条已选」
+    // 字段的 entity 是实体条目 id（entity:order），实体条目自身是裸名（order），两者不会撞上：实体条目不算「同实体的另一条已选字段」
     const entryEntity = (id: string): string | undefined => {
       const e = expand(ctx.catalog, id);
       return e?.kind === 'field' || e?.kind === 'entity' ? e.entity : undefined;
@@ -508,9 +508,17 @@ export function validatePlan(input: unknown, ctx: {
     const onEntity = (entity: string | undefined, id: string) => entity !== undefined && entryEntity(id) === entity;
     // 选中那条的实体上得还有另一条已选字段：只有它自己落在这个实体上时，粒度并没有被度量钉住
     if (!plan.selected.some(s => s.id !== pickId && onEntity(pickEntry.entity, s.id))) return undefined;
-    // 没选也没排除的候选，其实体不在计划任何其他已选条目上，才当作已排除（别的实体上有已选条目时照旧追问）
+    // 已选条目所在的实体：实体条目按自己的 id（entity:touch）算，字段按它的 entity，和候选字段的 entity 同一格式
+    const selectedEntity = (id: string): string | undefined => {
+      const e = expand(ctx.catalog, id);
+      return e?.kind === 'entity' ? e.id : e?.kind === 'field' ? e.entity : undefined;
+    };
+    // 没选也没排除的候选，其实体不在计划任何其他已选条目（字段或实体条目）上，才当作已排除（别的实体上有已选条目时照旧追问）
     return g.candidates.filter(id => !picked.has(id) && !excludedIds.has(id))
-      .every(id => !plan.selected.some(s => s.id !== pickId && onEntity(entryEntity(id), s.id))) ? pickId : undefined;
+      .every(id => {
+        const entity = entryEntity(id);
+        return entity === undefined || !plan.selected.some(s => s.id !== pickId && selectedEntity(s.id) === entity);
+      }) ? pickId : undefined;
   };
   /** 问过的组放行（#1513）：ctx.answered 与组候选有交集（上一轮问过）、组内恰好选一条、其余候选全在 picked 或 excluded 时放行，
    *  返回选中的那条候选；不限 mode、不限字段 / 指标（与 #1499 的字段组豁免互不影响） */
