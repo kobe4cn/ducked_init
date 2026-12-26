@@ -479,18 +479,19 @@ describe('AI 助手的工具注册表', () => {
     expect(tool.description).toContain(`最小合法示例（draft_query）：${JSON.stringify(PLAN_EXAMPLE)}`);
   });
 
-  it('validate_plan 说明在最小示例之前写明怎么选模式：判定表按 unsupported、reuse_result（目录已发布条目或上一轮结果四项完全一致）、draft_query（每组一行的汇总、看源表血缘、一次性查询）、draft_definition（每消费者一行）、clarify（只在平台要求时）从上到下取第一个命中的分支（#1227、#1394、#1405、#1442、#1468、#1469）；口径没说清按默认口径出计划、写进 assumptions，不再有「口径有歧义就用 clarify」', async () => {
+  it('validate_plan 说明在最小示例之前写明怎么选模式：判定表按 unsupported、reuse_result（目录已发布条目或上一轮结果四项完全一致）、draft_query（每组一行的汇总、看源表血缘、一次性查询）、draft_definition（每消费者一行）、clarify（只在平台要求时）从上到下取第一个命中的分支（#1227、#1394、#1405、#1442、#1468、#1469）；口径没说清按默认口径出计划、写进 assumptions，不再有「口径有歧义就用 clarify」；非 clarify 模式 questions 给空数组、拿不准的口径写成假设（#1675）', async () => {
     const { acme } = await publishedIdentitySources();
     const analyst = await memberOf(acme, 'analyst@acme.com', 'analyst');
     const { description } = toolsFor(analyst).find(t => t.name === 'validate_plan')!;
-    for (const k of ['draft_definition', 'draft_query', '每组一行', '每个消费者一行', '消费者粒度', '一次性', 'dimensions', 'unsupported', '小时', 'clarify', 'reuse_result', '完全一致', '能看源表', '血缘（仅限能看源表的成员', '按默认口径出计划', 'assumptions', '平台会在 validate_plan 的结果里告诉你', '已发布', '上一轮结果', '度量、窗口、过滤、维度']) expect(PLAN_MODE_RULE).toContain(k);
+    for (const k of ['draft_definition', 'draft_query', '每组一行', '每个消费者一行', '消费者粒度', '一次性', 'dimensions', 'unsupported', '小时', 'clarify', 'reuse_result', '完全一致', '能看源表', '血缘（仅限能看源表的成员', '按默认口径出计划', 'assumptions', '平台会在 validate_plan 的结果里告诉你', '已发布', '上一轮结果', '度量、窗口、过滤、维度', '只有 clarify 模式在计划里写 questions', '其他模式 questions 给空数组', '不要写成问题']) expect(PLAN_MODE_RULE).toContain(k);
     expect(PLAN_MODE_RULE).not.toContain('口径有歧义');
     // 按结果形状分（#1469）：第 4 行不再有「即使带『各渠道 / 每个城市』也用 draft_definition」
     expect(PLAN_MODE_RULE).not.toContain('即使带');
     // 复用的定义不再是「只有上一轮结果」（#1468）：旧措辞去掉
     for (const k of ['只有上一轮结果', '刚才那份']) expect(PLAN_MODE_RULE).not.toContain(k);
-    // 判定表的 5 行按顺序取第一个命中的分支（#1442）：五个模式在说明里第一次出现的位置依次递增
-    const positions = ['unsupported', 'reuse_result', 'draft_query', 'draft_definition', 'clarify'].map(m => PLAN_MODE_RULE.indexOf(m));
+    // 判定表的 5 行按顺序取第一个命中的分支（#1442）：五个模式在说明里第一次出现的位置依次递增。
+    // clarify 用第 5 行的行首探顺序（#1675）：判定表前面讲 questions 的一句话也提到 clarify，裸词不再指向第 5 行
+    const positions = ['unsupported', 'reuse_result', 'draft_query', 'draft_definition', '5. clarify'].map(m => PLAN_MODE_RULE.indexOf(m));
     expect(positions.every(p => p >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
     expect(description).toContain(PLAN_MODE_RULE);

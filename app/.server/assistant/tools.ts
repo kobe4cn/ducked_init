@@ -319,6 +319,9 @@ export const PLAN_EXAMPLE: AnalysisPlan = {
 export const PLAN_MODE_RULE = [
   '怎么选模式：按下面的判定表从上到下，取第一个命中的分支。',
   '口径没说清时按默认口径出计划，把口径写进 assumptions；需要追问时平台会在 validate_plan 的结果里告诉你。',
+  // #1675：判成 valid 的计划里带着问题会被 validate_plan 收口成 needs_clarification（#1501）——起草定义时模型把
+  // 「指哪个渠道」这类没确认的口径写成了问题，条目都选对了却判成需要追问。拿不准的口径走 assumptions，不写 questions
+  '只有 clarify 模式在计划里写 questions，其他模式 questions 给空数组；拿不准的口径写进 assumptions（confirmed 为 false），不要写成问题。',
   '1. 平台做不到的口径：小时粒度这类指标 DSL 和工作台都写不出的，用 unsupported 并写明原因与建议的下一步。',
   '2. 目录里已发布的指标或标签、或上一轮结果，与这次需求在度量、窗口、过滤、维度上都完全一致时，用 reuse_result 选中它；有一项不一致就按下面的分支起草。',
   '3. draft_query 写工作台 SQL，只留给三种情形：结果是按城市、渠道、等级等分组、每组一行的汇总（包括数消费者人数并按属性分组）；看源表或血缘（仅限能看源表的成员；看不到数据源和源表的成员问源表或血缘时用 unsupported，并说明要由有相应权限的成员来看）；指标 DSL 写不出、工作台能查的一次性查询。',

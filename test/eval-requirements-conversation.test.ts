@@ -38,7 +38,7 @@ const GMV = { id: 'gmv-alias', question: '近 30 天的 GMV', mode: 'reuse_resul
 const run = (overrides: Partial<ConversationRun> = {}): ConversationRun => ({
   id: 'x', validated: true, mode: 'reuse_result', status: 'valid', retried: false, toolsUsed: ['catalog_search', 'validate_plan'],
   unconfirmed: false, excluded: [],
-  searched: true, issues: [], selected: [], aggregated: [], retryReason: null,
+  searched: true, issues: [], selected: [], aggregated: [], questions: [], retryReason: null,
   ...overrides,
 });
 
@@ -366,7 +366,7 @@ describe('四项计数的口径（#1452 验收标准 3，决议 #1443 第 2 条�
     const infraNull = run({ validated: false, mode: null, status: null, toolsUsed: ['catalog_search'], searched: true, infraError: 'fetch failed' });
     expect(countSignals([infraNull], GMV)).toEqual({ overClarify: 0, underClarify: 0, noPlan: 0, retried: 0 });
     // 也不列进「不过的每次各一行」：三次里前两次基础设施错误，只给第三次各一行
-    expect(failureLines([infra, infraNull, run({ status: 'invalid' })], GMV)).toEqual(['第 3 次不过：issues —，selected —，退回 无']);
+    expect(failureLines([infra, infraNull, run({ status: 'invalid' })], GMV)).toEqual(['第 3 次不过：issues —，selected —，questions —，退回 无']);
   });
 
   it('sumSignals 把各题的四项相加成一个模型的合计，空列表全是 0', () => {
@@ -379,10 +379,10 @@ describe('四项计数的口径（#1452 验收标准 3，决议 #1443 第 2 条�
 });
 
 describe('报告里不过的题列出三项（#1466 验收标准 1）', () => {
-  it('failureLines 只给不过的那几次各一行：序号、问题码、选中条目、退回原因；过了的与 failed 的不列', () => {
+  it('failureLines 只给不过的那几次各一行：序号、问题码、选中条目、模型写的问题、退回原因；过了的与 failed 的不列（#1675）', () => {
     const runs = [
       run(),
-      run({ status: 'invalid', issues: ['selected.*.semanticHash'], selected: ['metric:gross_revenue_30d'], retryReason: 'extra_ask', retried: true }),
+      run({ status: 'invalid', issues: ['selected.*.semanticHash'], selected: ['metric:gross_revenue_30d'], questions: ['「渠道」指天猫还是全部渠道？'], retryReason: 'extra_ask', retried: true }),
       run({ validated: false, mode: null, status: null, toolsUsed: [], failed: '未配置模型服务' }),
     ];
     const lines = failureLines(runs, GMV);
@@ -390,12 +390,13 @@ describe('报告里不过的题列出三项（#1466 验收标准 1）', () => {
     expect(lines[0]).toContain('第 2 次');
     expect(lines[0]).toContain('selected.*.semanticHash');
     expect(lines[0]).toContain('metric:gross_revenue_30d');
+    expect(lines[0]).toContain('「渠道」指天猫还是全部渠道？');
     expect(lines[0]).toContain('多余追问');
   });
 
-  it('不过且没退回、issues 与 selected 都空：显示「退回 无」，空列表显示「—」', () => {
+  it('不过且没退回、issues 与 selected 都空：显示「退回 无」，空列表显示「—」（#1675 起 questions 也显示「—」）', () => {
     const lines = failureLines([run({ mode: 'clarify', status: 'invalid', issues: [], selected: [], retryReason: null })], GMV);
-    expect(lines).toEqual(['第 1 次不过：issues —，selected —，退回 无']);
+    expect(lines).toEqual(['第 1 次不过：issues —，selected —，questions —，退回 无']);
   });
 });
 
