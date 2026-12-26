@@ -937,6 +937,77 @@ describe('用模型生成指标草稿', () => {
     expect(received).toEqual([]); // 仍然没有调模型
   });
 
+  it('缺必备口径时先停下（#1673）：列出缺的词、补充输入框与「新建业务概念」链接，不调模型，需求原文与编辑框内容原样带回；补上再提交就按补充内容起草', async () => {
+    // 只种一个指标（别名「成交额」不在请求里）：没有歧义，缺的是 CONCEPT_TERMS 里的「忠诚」
+    const { analyst } = await seedAmbiguity('an-supply@acme.com', 'de-supply@acme.com', '成交额', [['revenue_supply', 'created_at']]);
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
+    const request = '看忠诚客户近 30 天的下单金额';
+
+    const none = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request, yaml: REVENUE });
+    expect(none.status).toBe(200); // 只有缺定义不是过期：200 停下，不像漏选歧义那样 400
+    const html = await none.text();
+    expect(html).toContain('data-ambiguity');
+    expect(html).toContain('这些业务概念还没有定义');
+    expect(html).toContain('name="supply:忠诚"');
+    expect(html).toContain('maxLength="200"');
+    // 分析师有 definitions:draft：链接只带词（补充内容还没填），打开 /knowledge/concepts 时新建表单预填
+    expect(html).toContain('data-supply-link="忠诚"');
+    expect(html).toContain('href="/knowledge/concepts?name=%E5%BF%A0%E8%AF%9A"');
+    expect(html).not.toContain('data-generated');
+    expect(html).toMatch(/<textarea[^>]*name="request"[^>]*>看忠诚客户近 30 天的下单金额<\/textarea>/);
+    expect(editorYaml(html)).toBe(REVENUE); // 编辑框已有内容原样带回
+    expect(received).toEqual([]); // 没有调模型
+
+    // 补上再提交：编辑框已有内容（REVENUE）时生成的草稿进「确认覆盖」（#1163），不直接替换编辑框
+    const res = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request, yaml: REVENUE, 'supply:忠诚': '近一年下单 ≥ 5 次' });
+    expect(res.status).toBe(200);
+    const done = await res.text();
+    expect(done).toContain('data-draft-confirm');
+    expect(draftYaml(done)).toContain('# 模型根据需求生成，请核对');
+    expect(received).toHaveLength(1); // 第二次才调了模型
+    expect(received[0]!.body.messages.find(m => m.role === 'user')!.content).toContain('成员补充的口径：忠诚：近一年下单 ≥ 5 次');
+  });
+
+  it('歧义和缺定义一次列全（#1673）：漏选口径或漏补定义都不调模型、停下时另一项还在；两个都补齐才生成，提示带「成员已选」与补充口径', async () => {
+    const { analyst } = await seedAmbiguity('an-both@acme.com', 'de-both@acme.com', '成交额', [['revenue_both', 'created_at'], ['gmv_both', 'paid_at']]);
+    platformDefault();
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ spec: { base: 'order', measure: { agg: 'sum', field: 'amount' } }, items: [], unknowns: [], unsupported: [] }));
+    const request = '看忠诚客户近 30 天的成交额';
+
+    // 漏选口径（提交隐藏空值）加漏补定义：400 过期提示，单选与补充输入框都在，一次列全
+    const none = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request, yaml: '', 'choice:成交额': '' });
+    expect(none.status).toBe(400);
+    const noneHtml = await none.text();
+    expect(noneHtml).toContain('type="radio"');
+    expect(noneHtml).toContain('name="choice:成交额"');
+    expect(noneHtml).toContain('name="supply:忠诚"');
+    expect(noneHtml).toContain('选好每个词的口径、补上缺的定义后再点「用模型生成草稿」');
+    expect(received).toEqual([]); // 没有调模型
+
+    // 选了口径但没补定义：仍是停下、一次列全（点选不回显，补完那次要连口径一起再选，与工作台一致），模型没被调用
+    const half = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request, yaml: '', 'choice:成交额': 'metric:revenue_both' });
+    expect(half.status).toBe(200);
+    const halfHtml = await half.text();
+    expect(halfHtml).toContain('data-ambiguity');
+    expect(halfHtml).toContain('name="choice:成交额"');
+    expect(halfHtml).toContain('name="supply:忠诚"');
+    expect(halfHtml).toContain('选好每个词的口径、补上缺的定义后再点「用模型生成草稿」');
+    expect(halfHtml).not.toContain('data-generated');
+    expect(received).toEqual([]); // 仍然没有调模型
+
+    // 两个都补齐：按所选口径与补充内容起草
+    const res = await analyst.post('/analytics/definitions/new?kind=metric&mode=yaml', { intent: 'model-draft', kind: 'metric', key: '', request, yaml: '', 'choice:成交额': 'metric:revenue_both', 'supply:忠诚': '近一年下单 ≥ 5 次' });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('data-generated');
+    expect(editorYaml(html)).toContain('# 模型根据需求生成，请核对');
+    expect(received).toHaveLength(1); // 第三次才调了模型
+    const prompt = received[0]!.body.messages.find(m => m.role === 'user')!.content;
+    expect(prompt).toContain('成员已选：按 revenue_both（metric:revenue_both）理解『成交额』');
+    expect(prompt).toContain('成员补充的口径：忠诚：近一年下单 ≥ 5 次');
+  });
+
   it('接受「营收 → revenue_365d」的默认指向后不再待选：不带选择也照常生成（#1636，AC 检索回退 / 默认指向不打断）', async () => {
     const { acme } = await seedAmbiguity('an-default@acme.com', 'de-default@acme.com', '营收', [['revenue_365d', 'created_at'], ['gmv_365d', 'paid_at']]);
     const proposal = (await getDb().transaction(tx => proposeKnowledge(tx, acme, {
