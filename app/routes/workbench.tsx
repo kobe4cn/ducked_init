@@ -275,9 +275,8 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
   const missing = actionData && 'missing' in actionData ? actionData.missing ?? null : null;
   const stale = actionData && 'stale' in actionData ? actionData.stale : null;
   // 停下块的用法提示按缺什么说：两个都缺说全，只缺一个各说各的
-  const holdHint = ambiguity && missing ? t('选好每个词的口径、补上缺的定义后再点「AI 起草」')
-    : missing ? t('补上缺的定义后再点「AI 起草」')
-    : t('选好每个词的口径后再点「AI 起草」');
+  let holdHint = t('选好每个词的口径后再点「AI 起草」');
+  if (missing) holdHint = ambiguity ? t('选好每个词的口径、补上缺的定义后再点「AI 起草」') : t('补上缺的定义后再点「AI 起草」');
   const shareId = actionData && 'shareId' in actionData ? actionData.shareId : null;
   const preview = actionData && 'preview' in actionData ? actionData.preview : null;
   const interpretation = actionData && 'interpretation' in actionData ? actionData.interpretation : null;
