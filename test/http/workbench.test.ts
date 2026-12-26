@@ -275,6 +275,32 @@ describe('AI 起草', () => {
     expect(received).toHaveLength(1); // 第二次才调了模型
     expect(received[0]!.body.messages.find(m => m.role === 'user')!.content).toContain('成员补充的口径：忠诚：近一年下单 ≥ 5 次');
   });
+
+  it('两个缺定义的词只补了一个就提交（#1672）：两个输入框都还在、已补的回显刚填的内容（链接也带上），不调模型；两个都补了再提交就起草', async () => {
+    await memberOf(acme, 'an-ai-supply2@acme.com', 'analyst');
+    const analyst = await loginAs(app, 'an-ai-supply2@acme.com');
+    platformDefault();
+    const draft = 'SELECT count(*) AS supply_two FROM silver.customer';
+    const { received } = fakeLlm(f => app.setLlmFetch(f), () => json({ sql: draft }));
+    const request = '看忠诚客户近 30 天的流失情况';
+
+    const half = await analyst.post('/workbench', { intent: 'draft', request, sql: 'SELECT 1', 'supply:忠诚': '近一年下单五次以上' });
+    expect(half.status).toBe(200);
+    const html = await half.text();
+    expect(html).toMatch(/<input[^>]*name="supply:忠诚"[^>]*value="近一年下单五次以上"/);
+    expect(html).toContain('name="supply:流失"');
+    // 链接的 definition 带上回显的内容（HTML 属性里 & 转义成 &amp;）
+    expect(html).toContain(`href="/knowledge/concepts?${String(new URLSearchParams({ name: '忠诚', definition: '近一年下单五次以上' })).replace('&', '&amp;')}"`);
+    expect(html).not.toContain('data-drafted');
+    expect(received).toEqual([]); // 没有调模型
+
+    const res = await analyst.post('/workbench', { intent: 'draft', request, sql: 'SELECT 1', 'supply:忠诚': '近一年下单五次以上', 'supply:流失': '九十天没有下单' });
+    expect(res.status).toBe(200);
+    const done = await res.text();
+    expect(done).toContain('data-drafted');
+    expect(done).toContain('supply_two');
+    expect(received).toHaveLength(1);
+  });
 });
 
 describe('AI 解读', () => {

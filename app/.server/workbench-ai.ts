@@ -186,7 +186,7 @@ export function draftMessages(request: string, catalog: string, knowledge?: stri
  * chosen 只带词与标识：名称与同组其他候选由服务端从算出的候选里取，不信表单。
  * 原话里的业务概念词在业务知识里没有定义时（missing 里 reason: 'undefined' 的词，#1614 判出）也不调模型，返回 { missing } 让成员先补一句
  * （#1672，ADR-0063）；有定义、只是被上下文预算挤掉的（reason: 'budget'）不拦。歧义与缺定义同时存在时一起返回、一次列全，
- * 漏选或漏补任一项都不往下走；supplies 是成员补的口径（词 + 内容），补上非空内容的词不再列出，单条超过 MAX_SUPPLY 字时 400。
+ * 漏选或漏补任一项都不往下走；supplies 是成员补的口径（词 + 内容），停下时 missing 仍列全部缺定义的词（已补的也在，页面回显），单条超过 MAX_SUPPLY 字时 400。
  * 补充内容只拼进这次发给模型的 user 消息（原话之后逐行「成员补充的口径：<词>：<内容>」），不进检索的 query（补过的词照样判缺，#1614）、
  * 不写审计、不自动成为业务知识。
  * 需求为空或超过 MAX_REQUEST 字时 400；没配置模型服务时 409（都不发请求）；模型失败或 SQL 没通过校验时 422（没通过时审计 valid: false）；
@@ -221,14 +221,17 @@ export async function draftWorkbenchSql(
       // 没传选择时返回待选组（不调模型、不写审计，#1626）；传了选择先核对（#1627），不通过按「过期」返回，同样不调模型、不写审计
       const ctx = await knowledgeContext(actor, request, { limit: RANK_LIMIT, capabilities: false, chain: true, chosen: chosen?.map(c => c.entryId) });
       const ambiguity = draftAmbiguityOf(ctx);
-      // 缺必备口径（#1672，ADR-0063）：这次补了非空内容的词不再列出；歧义与缺定义同时存在时一起返回、一次列全，
-      // 漏选（歧义没点）或漏补（缺定义没填）任一项都不往下走——不调模型、不写审计
+      // 缺必备口径（#1672，ADR-0063）：要不要停按还没补的词（unmet）判；歧义与缺定义同时存在时一起返回、一次列全，
+      // 漏选（歧义没点）或漏补（缺定义没填）任一项都不往下走——不调模型、不写审计。
+      // 停下时返回本次判出的全部缺定义的词（包括这次已经补了的）：已补的那一行留在页面上、回显已填内容、下次照样提交，
+      // 否则成员会在两次提交之间来回停下（review 打回）
+      const undefinedTerms = ctx.missing.filter(m => m.reason === 'undefined');
       const supplied = new Set((supplies ?? []).filter(s => s.text.trim()).map(s => s.term));
-      const unmet = ctx.missing.filter(m => m.reason === 'undefined' && !supplied.has(m.term));
+      const unmet = undefinedTerms.filter(m => !supplied.has(m.term));
       if (ambiguity || unmet.length) {
         const held: { ambiguity?: DraftAmbiguity; missing?: MissingTerm[] } = {};
         if (ambiguity) held.ambiguity = ambiguity;
-        if (unmet.length) held.missing = unmet;
+        if (undefinedTerms.length) held.missing = undefinedTerms;
         if (ambiguity) {
           if (!chosen?.length) return held;
           // 词集合与歧义组完全相同（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里

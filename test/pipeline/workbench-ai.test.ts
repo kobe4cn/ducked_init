@@ -1129,10 +1129,27 @@ describe('缺必备口径先停下（#1672）', () => {
     // 漏补：选了歧义、没补缺定义，两项一起再列出来，仍不调模型、不写审计
     expect(await draftWorkbenchSql(await analyst(), query, undefined, [{ term: '复购', entryId: 'metric:repurchase_paid' }]))
       .toEqual({ ambiguity: amb, missing: [{ term: '忠诚', reason: 'undefined' }] });
-    // 漏选：补了缺定义、没点歧义，只剩歧义组待选，也不调模型
+    // 漏选：补了缺定义、没点歧义，歧义组和已补的词一起再列出来（页面靠它保留补充框、回显已填内容），也不调模型
     expect(await draftWorkbenchSql(await analyst(), query, undefined, undefined, [{ term: '忠诚', text: '近一年下单 ≥ 5 次' }]))
-      .toEqual({ ambiguity: amb });
+      .toEqual({ ambiguity: amb, missing: [{ term: '忠诚', reason: 'undefined' }] });
     expect(received).toEqual([]); // 没有调模型
     expect((await audits('workbench.ai_drafted')).length).toBe(before); // 没有起草，不写审计
+  });
+
+  it('两个缺定义的词只补了一个时两个词都列出来（已补的那个不消失），不调模型；两个都补了才起草', async () => {
+    const sql = 'SELECT 1 AS both_supplied';
+    const { received } = modelWrites(sql);
+    const query = '看忠诚客户近 30 天的流失情况';
+    const both = [{ term: '忠诚', reason: 'undefined' }, { term: '流失', reason: 'undefined' }];
+
+    const held = await draftWorkbenchSql(await analyst(), query, undefined, undefined, [{ term: '忠诚', text: '近一年下单 ≥ 5 次' }]);
+    expect(held).not.toHaveProperty('sql');
+    expect('missing' in held && held.missing).toEqual(expect.arrayContaining(both));
+    expect('missing' in held && held.missing).toHaveLength(2);
+    expect(received).toEqual([]); // 没有调模型
+
+    expect(await draftWorkbenchSql(await analyst(), query, undefined, undefined,
+      [{ term: '忠诚', text: '近一年下单 ≥ 5 次' }, { term: '流失', text: '90 天没有下单' }])).toEqual({ sql, catalogTruncated: false });
+    expect(received).toHaveLength(1);
   });
 });

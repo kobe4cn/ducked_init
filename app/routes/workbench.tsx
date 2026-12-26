@@ -98,7 +98,8 @@ export async function action({ request }: Route.ActionArgs) {
       // 一词多义先停下（#1626）或缺必备口径（#1672）：不调模型，带表单里原来的 sql 回去让编辑框内容不变，也不带 draftId，编辑框的 key 不换；
       // 点选的口径伪造或过期（#1627）时 400：页面提示重新选择，候选重新列出
       if (!('sql' in draft)) {
-        const hold = { sql, name, intent, request: need, ambiguity: draft.ambiguity, missing: draft.missing };
+        // 这次提交的补充内容（词 → 内容）一起带回，补充框回显已填的内容（只回显在页面上，不进审计、不写库）
+        const hold = { sql, name, intent, request: need, ambiguity: draft.ambiguity, missing: draft.missing, supplies: Object.fromEntries(supplies.map(s => [s.term, s.text])) };
         return draft.stale ? data({ ...hold, stale: true }, { status: 400 }) : hold;
       }
       return { ...draft, name, intent, request: need, draftId: crypto.randomUUID() };
@@ -273,6 +274,7 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
    *  stale（#1627）是点选的口径伪造或过期，400 时与候选一起回来 */
   const ambiguity = actionData && 'ambiguity' in actionData ? actionData.ambiguity : null;
   const missing = actionData && 'missing' in actionData ? actionData.missing ?? null : null;
+  const supplied = actionData && 'supplies' in actionData ? actionData.supplies : undefined;
   const stale = actionData && 'stale' in actionData ? actionData.stale : null;
   // 停下块的用法提示按缺什么说：两个都缺说全，只缺一个各说各的
   let holdHint = t('选好每个词的口径后再点「AI 起草」');
@@ -335,7 +337,7 @@ export default function Workbench({ loaderData, actionData }: Route.ComponentPro
               {/* 歧义或缺定义任一存在就列出（#1672）：缺定义只有输入框时也渲染同一个提示块 */}
               {(ambiguity || missing) && (
                 <DraftAmbiguity
-                  ambiguity={ambiguity} missing={missing ?? undefined} canDraft={canDraft} select
+                  ambiguity={ambiguity} missing={missing ?? undefined} supplies={supplied} canDraft={canDraft} select
                   hint={holdHint}
                 />
               )}
