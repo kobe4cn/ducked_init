@@ -8,6 +8,7 @@
 import type { CurrentMember } from '../auth';
 import { knowledgeContext, type KnowledgeContext } from './knowledge-context';
 import type { Catalog, CatalogEntry } from './index';
+import type { MissingTerm } from './missing-concepts';
 
 /** 歧义提示（#827）：判为歧义的词与候选，只放标识与名称（不放口径取值），候选链到业务知识页；
  *  同组重名的候选带区分（#1319）：字段条目写「实体名称 · 字段名称」，其他种类在名称后加「（标识）」 */
@@ -42,14 +43,15 @@ export function draftAmbiguityOf(ctx: Pick<KnowledgeContext, 'catalog' | 'ambigu
 /**
  * 起草用的检索：按成员权限可见的目录、与需求相关的条目（能力条目除外）与歧义判定，外加多跳段 chain（#1613，ADR-0063）。
  * chosen 是成员为歧义词点选的口径（条目 id，#1666）：透传给 knowledgeContext，从没被选中的候选出发的那几支不进多跳段（核对仍在入口做）。
+ * missing 是缺的必备口径（#1673，ADR-0063）：透传给起草入口，缺定义的词先停下让成员补一句；回退时 knowledgeContext 不判缺失、本来就是 []。
  * embedding 超时或不可用由 vectorHits 自己吞掉，只少向量一路，起草不失败
  */
-export async function draftSearch(actor: CurrentMember, query: string, limit: number, chosen?: string[]): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null; notes: Map<string, string>; chain: string }> {
-  const { catalog, ranked: hits, fallback, ambiguity, notes, chain } = await knowledgeContext(actor, query, { limit, capabilities: false, chain: true, chosen });
+export async function draftSearch(actor: CurrentMember, query: string, limit: number, chosen?: string[]): Promise<{ catalog: Catalog; entries: CatalogEntry[]; ambiguity: DraftAmbiguity | null; missing: MissingTerm[]; notes: Map<string, string>; chain: string }> {
+  const { catalog, ranked: hits, fallback, ambiguity, missing, notes, chain } = await knowledgeContext(actor, query, { limit, capabilities: false, chain: true, chosen });
   const defaulted = new Set(ambiguity.defaults.map(d => d.entryId));
   const entries = [...hits.filter(r => defaulted.has(r.entry.id)), ...hits.filter(r => !defaulted.has(r.entry.id))].map(r => r.entry);
   // notes（实体条目 id → 业务说明）透传给起草提示（#1635，knowledgeContext 的 notes 是全目录带说明的实体、与命中了什么无关）：
   // 检索回退（fallback、得分全 0）时为空，起草提示与原来逐字相同（与工作台的做法一致：workbench-ai 回退时知识段整节不放）
   // 多跳段（#1613）同理：回退时为空、提示与原来逐字相同，文字（chain.text）带自己的 1500 预算裁好的英文块头，直接透传
-  return { catalog, entries, ambiguity: draftAmbiguityOf({ catalog, ambiguity, fallback }), notes: fallback ? new Map() : notes, chain: fallback ? '' : chain.text };
+  return { catalog, entries, ambiguity: draftAmbiguityOf({ catalog, ambiguity, fallback }), missing, notes: fallback ? new Map() : notes, chain: fallback ? '' : chain.text };
 }

@@ -17,6 +17,7 @@ import type { Route } from './+types/analytics.definitions.new';
 import { DraftAmbiguity } from '~/components/draft-ambiguity';
 import { requirePermission } from '~/.server/access';
 import type { DraftAmbiguity as DraftAmbiguityInfo } from '~/.server/catalog/draft-search';
+import type { MissingTerm } from '~/.server/catalog/missing-concepts';
 import { publishedCustomEntities } from '~/.server/custom-entities';
 import { createDefinition, type DraftExplanation, DslError, dslContext, modelDraftForDefinition } from '~/.server/dsl-definitions';
 import { errorTextFor, formatServer } from '~/.server/i18n';
@@ -275,6 +276,10 @@ export async function action({ request }: Route.ActionArgs) {
     dropped: undefined as DroppedItem[] | undefined,
     /** model-draft 检索判出的歧义（#827、#853）：先点选后生成（#1636），词与候选列成单选；其余分支占位让组件统一读 */
     ambiguity: undefined as DraftAmbiguityInfo | undefined,
+    /** model-draft 检索判出的缺必备口径（#1673，ADR-0063）：缺定义的词先补一句，停下时全部列出（已补的也在，回显用）；其余分支占位 */
+    missing: undefined as MissingTerm[] | undefined,
+    /** model-draft 这次提交的补充内容（词 → 内容，#1673）：只回显在补充框里，不进审计、不写库；其余分支占位 */
+    supplies: undefined as Record<string, string> | undefined,
     /** model-draft 的选择过期（#1636，伪造或漏选由服务端核对出来）：提示重新选择；其余分支占位 */
     stale: false as boolean,
     /** 指标 model-draft 的逐项说明与待确认的草稿（编辑框已有内容时才有 draft，#1163）；其余分支占位 */
@@ -344,11 +349,17 @@ export async function action({ request }: Route.ActionArgs) {
       const picked = new Map<string, string>();
       for (const [k, v] of form.entries()) if (k.startsWith('choice:')) picked.set(k.slice('choice:'.length), String(v));
       const chosen = [...picked].map(([term, entryId]) => ({ term, entryId }));
-      const generated = await modelDraftForDefinition(member, kind, requirement, chosen);
-      // 一词多义先停下（#1636）：不调模型，需求原文与编辑框内容原样带回（choice: 字段同在定义表单里，save / check 等其他 intent 会忽略）；
+      // 缺定义的补充（#1673，照工作台 #1672）：照 choice: 的写法收 supply:<词> 字段（每个词取最后提交的一个），空串（还没补）去掉
+      const supplyText = new Map<string, string>();
+      for (const [k, v] of form.entries()) if (k.startsWith('supply:')) supplyText.set(k.slice('supply:'.length), String(v).trim());
+      const supplies = [...supplyText].filter(([, text]) => text).map(([term, text]) => ({ term, text }));
+      const generated = await modelDraftForDefinition(member, kind, requirement, chosen, supplies);
+      // 一词多义先停下（#1636）或缺必备口径（#1673）：不调模型，需求原文与编辑框内容原样带回（choice: / supply: 字段同在定义表单里，
+      // save / check 等其他 intent 会忽略）；这次提交的补充内容（词 → 内容）一起带回，补充框回显已填的内容（只回显在页面上，不进审计、不写库）。
+      // 成功分支的 ambiguity 是 null，只有待选分支是 undefined，所以按有没有 yaml 分流（#1673 前按 generated.ambiguity 分）；
       // 选择伪造或过期（服务端核对没过）时 400：候选重新列出、提示重新选择，不带草稿也不带说明
-      if (generated.ambiguity) {
-        const waiting = { error: null, issues: [] as DslIssue[], yaml: yamlInput, summary: null, sql: null, ...keep, ambiguity: generated.ambiguity, stale: !!generated.stale };
+      if (!('yaml' in generated)) {
+        const waiting = { error: null, issues: [] as DslIssue[], yaml: yamlInput, summary: null, sql: null, ...keep, ambiguity: generated.ambiguity, missing: generated.missing, supplies: Object.fromEntries(supplies.map(s => [s.term, s.text])), stale: !!generated.stale };
         return generated.stale ? data(waiting, { status: 400 }) : waiting;
       }
       // 指标：编辑框为空或还是示例时直接填入；已有内容时 yaml 回显原内容（echoId 变了编辑框会重挂载），草稿等成员确认覆盖
@@ -397,6 +408,12 @@ export default function NewDefinition({ loaderData, actionData }: Route.Componen
   // 指标与标签都在构建器与 YAML 间切换：切换提交本页表单（intent=to-*），服务端把内容带到目标模式，应答的 mode 覆盖 URL 里的 ?mode=
   const mode = actionData?.mode ?? loaderData.mode;
   const builder = (kind === 'metric' || kind === 'tag') && mode !== 'yaml';
+  // 一词多义先停下（#1636）或缺必备口径（#1673）时待选的歧义词与待补的词，起草区下方一起列出（一次列全、一次提交）
+  const ambiguity = actionData?.ambiguity;
+  const missing = actionData?.missing;
+  // 停下块的用法提示按缺什么说：两个都缺说全，只缺一个各说各的
+  let holdHint = t('选好每个词的口径后再点「用模型生成草稿」');
+  if (missing) holdHint = ambiguity ? t('选好每个词的口径、补上缺的定义后再点「用模型生成草稿」') : t('补上缺的定义后再点「用模型生成草稿」');
   // 有没有还没保存的内容：挂载 / 每次回显后存一份快照作基线（构建器的增删行按钮不触发 change 事件，靠比较隐藏字段 form 的值记脏，不靠 onChange）
   const formRef = useRef<HTMLFormElement>(null);
   const baselineRef = useRef<string | undefined>(undefined);
@@ -474,8 +491,8 @@ export default function NewDefinition({ loaderData, actionData }: Route.Componen
                 </Field>
                 {actionData?.generated && <p className="text-sm text-muted-foreground" data-generated>已用模型生成草稿，请核对后填写键并保存。</p>}
                 {actionData?.stale && <p className="flex items-center gap-1 text-sm text-red-600" data-stale><CircleAlert className="size-4" />{t('所选口径已失效或不在候选里，请重新选择')}</p>}
-                {actionData?.ambiguity && (
-                  <DraftAmbiguity ambiguity={actionData.ambiguity} select hint={t('选好每个词的口径后再点「用模型生成草稿」')} />
+                {(ambiguity || missing) && (
+                  <DraftAmbiguity ambiguity={ambiguity} missing={missing} supplies={actionData?.supplies} canDraft select hint={holdHint} />
                 )}
                 {kind === 'metric' && actionData?.explanation && <MetricParsePanel parse={actionData.explanation} />}
                 {kind === 'metric' && actionData?.draft && (

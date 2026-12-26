@@ -17,6 +17,7 @@ import { assertCan } from './access';
 import { recordAudit, type Tx } from './audit';
 import type { CurrentMember } from './auth';
 import { draftSearch, type DraftAmbiguity } from './catalog/draft-search';
+import type { MissingTerm } from './catalog/missing-concepts';
 import { catalogTx } from './catalog/tx';
 import { publishedCustomEntities } from './custom-entities';
 import { getDb, isUniqueViolation } from './db/client';
@@ -41,6 +42,7 @@ import { newestFirst, registerTaskSnapshot } from './snapshots';
 import { insertTask } from './tasks';
 import { todayUtc } from './templates';
 import { lockTenant } from './tenant-lock';
+import { MAX_SUPPLY } from './workbench-ai';
 
 /** 定义的键：小写字母开头，只用小写字母、数字与下划线 */
 export const DSL_KEY_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
@@ -198,31 +200,46 @@ export type DraftExplanation = { items: { path: string; reason: string }[]; unkn
  * 没配置模型服务、或上下文里没东西可用（标签没有可引用的指标）时 400、不发请求；
  * 模型失败或转出的 YAML 不过校验时记审计 definition.model_draft_failed（不含需求原文、逐项说明、模型原文与取值），抛 422；
  * 模型判断做不到（标签草稿输出 unsupported，#1165；指标 spec 为空对象且 unsupported 非空，#1323）时 422 只带模型给的原因、不带问题列表，
- * 审计阶段 unsupported 只记原因条数
+ * 审计阶段 unsupported 只记原因条数；
+ * 需求里的业务概念词没有定义（missing 里 reason: 'undefined'，#1614 判出）时也先停下（#1673，照工作台 #1672 的做法）：列出缺的词
+ * 让成员各补一句（supplies，每条最多 MAX_SUPPLY 字），没补齐不调模型、不写审计；补齐后补充内容只拼进这次发给模型的需求，不写审计、不自动成为业务知识
  */
-export async function modelDraftForDefinition(actor: CurrentMember, kind: string, request: string, chosen?: { term: string; entryId: string }[]): Promise<{ yaml: string; ambiguity: null; explanation: DraftExplanation | null } | { ambiguity: DraftAmbiguity; stale?: true }> {
+export async function modelDraftForDefinition(actor: CurrentMember, kind: string, request: string, chosen?: { term: string; entryId: string }[], supplies?: { term: string; text: string }[]): Promise<{ yaml: string; ambiguity: null; explanation: DraftExplanation | null } | { ambiguity?: DraftAmbiguity; missing?: MissingTerm[]; stale?: true }> {
   // 整个入口包进 withLlmContext（#1257）：这次操作里的模型调用（含 hybrid_search 时检索的 embedding）在 llm_calls 里记发起人、共用一个 turn_id
   return withLlmContext({ actorEmail: actor.email }, async () => {
     assertCan(actor, 'definitions:draft');
     requireKind(kind);
     if (!request.trim()) throw new DslError('请先写下需求');
+    // 补充的口径（#1673）：单条超过 MAX_SUPPLY 字时 400（客户端输入框的 maxLength 与它同限，这里兜住直接调服务端的）
+    for (const s of supplies ?? []) {
+      if (s.text.length > MAX_SUPPLY) throw new DslError(`补充的口径最多 ${MAX_SUPPLY} 字`);
+    }
     const tenantId = actor.tenant.id;
     if (!(await resolveProvider(tenantId))) throw new DslError('未配置模型服务：请让租户管理员在「模型服务」页配置，或由平台配置默认模型服务');
     const ctx = await dslContext(getDb(), tenantId);
     const failed = (detail: Record<string, unknown>) => recordAudit(getDb(), {
       tenantId, actor, action: 'definition.model_draft_failed', targetType: 'definition', detail: { kind, ...detail },
     });
-    const { catalog, entries, ambiguity, notes, chain } = await draftSearch(actor, request, SEARCH_LIMIT, chosen?.map(c => c.entryId));
-    // 一词多义先停下（#1636，核对照 workbench-ai.ts 的 #1627）：候选待选就返回，不调模型、也不走下面的 failed 审计；
-    // 选择由服务端核对：词集合与歧义组完全一致（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
+    const { catalog, entries, ambiguity, missing, notes, chain } = await draftSearch(actor, request, SEARCH_LIMIT, chosen?.map(c => c.entryId));
+    // 一词多义先停下（#1636，核对照 workbench-ai.ts 的 #1627）与缺必备口径先停下（#1673，照 workbench-ai.ts 的 #1672）：
+    // 缺定义的词没补齐（漏补）或歧义没点选（漏选）任一项都不调模型、不走下面的 failed 审计，两项同时存在时一次列全、一次提交。
+    // 要不要停按还没补的词（unmet）判；停下时返回本次判出的全部缺定义的词（包括这次已经补了的）：已补的那一行留在页面上、
+    // 回显已填内容、下次照样提交，否则成员会在两次提交之间来回停下（review 打回）。
+    // 歧义的选择由服务端核对：词集合与歧义组完全一致（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
+    const undefinedTerms = missing.filter(m => m.reason === 'undefined');
+    const supplied = new Set((supplies ?? []).filter(s => s.text.trim()).map(s => s.term));
+    const unmet = undefinedTerms.filter(m => !supplied.has(m.term));
+    const held: { ambiguity?: DraftAmbiguity; missing?: MissingTerm[] } = {};
+    if (ambiguity) held.ambiguity = ambiguity;
+    if (undefinedTerms.length) held.missing = undefinedTerms;
     let picks: { term: string; entryId: string; name: string }[] | undefined;
     let filtered = entries;
     if (ambiguity) {
-      if (!chosen?.length) return { ambiguity };
+      if (!chosen?.length) return held;
       const groups = new Map(ambiguity.groups.map(g => [g.term, g]));
       const ok = chosen.length === ambiguity.groups.length && new Set(chosen.map(c => c.term)).size === chosen.length
         && chosen.every(c => groups.get(c.term)?.candidates.some(d => d.id === c.entryId));
-      if (!ok) return { ambiguity, stale: true };
+      if (!ok) return { ...held, stale: true };
       // 名称与同组没被选的候选取服务端算出的这份（不信表单）：others 从条目里去掉、不再进提示，选中项写进「成员已选」行
       picks = [];
       const others = new Set<string>();
@@ -234,9 +251,16 @@ export async function modelDraftForDefinition(actor: CurrentMember, kind: string
       }
       filtered = entries.filter(e => !others.has(e.id));
     }
+    // 点选核对通过（或没有歧义）：缺定义还没补齐时仍先停下（一起列全），补齐了就照常往下起草
+    if (unmet.length) return held;
+    // 成员补充的口径（#1673，照 workbench-ai.ts 的 #1672）：只拼进这次发给模型的起草需求（原话之后逐行「成员补充的口径：<词>：<内容>」）。
+    // 检索仍用原话（上面 draftSearch 已按原话判缺，拼进 query 会让补过的词照样判缺）；不写审计、不自动成为业务知识。
+    // 只认词在本次缺定义词（undefinedTerms）里的补充：表单 supply: 前缀后的词不受信，不在其中的忽略（否则任意词原样进 user 消息、绕过 MAX_SUPPLY）
+    const given = (supplies ?? []).filter(s => s.text.trim() && undefinedTerms.some(m => m.term === s.term));
+    const need = given.length ? `${request}\n${given.map(s => `成员补充的口径：${s.term}：${s.text.trim()}`).join('\n')}` : request;
     // 多跳段（#1613）：点选过口径的那次照样带上，从没被选中的候选出发的那几支已在 knowledgeContext 里去掉（#1666，draftSearch 透传 chosen）；
     // chain 为空串时给 undefined，提示与原来逐字相同
-    const messages = definitionDraftMessages(kind, request, catalog, filtered, notes, picks, chain || undefined);
+    const messages = definitionDraftMessages(kind, need, catalog, filtered, notes, picks, chain || undefined);
     if (!Array.isArray(messages)) throw new DslError(messages.unavailable);
     // 指标沿用一句话解析的输出形状（#1162）：宽松 Schema 放行平铺输出（llm_calls.schema_valid 记的是宽松校验的结果，与 #959 一致），
     // 收拢（normalizeParseOutput）后先判整条做不到（#1323：spec 为空对象且 unsupported 非空，否则严格校验会报缺 base / measure 的
