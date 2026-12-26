@@ -1105,7 +1105,7 @@ describe('用模型生成标签草稿', () => {
     const { acme, author, reviewer } = await publishedIdentitySources({ orders: true });
     await memberOf(acme, 'analyst@acme.com', 'analyst');
     const analyst = await loginAs(app, 'analyst@acme.com');
-    const request = '消费满 1000 的是高价值客户';
+    const request = '消费满 1000 元的是高价值客户';
     const tag = 'metric: revenue\nrules:\n  - { value: high, when: { gte: 1 } }\ndefault: low\n';
     modelReplies({ metric: 'revenue', rules: [{ value: 'high', when: { gte: 1000 } }], default: 'normal' });
 

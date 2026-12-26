@@ -26,8 +26,9 @@ afterAll(async () => { await closeDb(); });
 beforeEach(async () => { await resetDb(); });
 afterEach(() => { setLlmFetch(undefined); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
-/** 只靠向量命中的查询；MARK 只出现在目标指标的说明里——关键词分不出它们，假向量让两者同向、其余正交 */
-const QUERY = '顾客流失风险';
+/** 只靠向量命中的查询；MARK 只出现在目标指标的说明里——关键词分不出它们，假向量让两者同向、其余正交。
+ *  原话不含 CONCEPT_TERMS 里的词（缺必备口径不判、不会停下，#1673）：这些用例只看检索，缺定义的停下由 dsl-model-draft.test.ts 覆盖 */
+const QUERY = '顾客离店风险';
 const MARK = '不再复购';
 const CHURN = `base: order\nmeasure: { agg: count }\ndescription: 未来 90 天内${MARK}的倾向打分\n`;
 

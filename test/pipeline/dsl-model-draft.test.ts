@@ -200,7 +200,7 @@ describe('用模型生成指标定义草稿', () => {
     const reason = '预测下个月会流失的消费者';
     const { received } = fakeLlm(setLlmFetch, () => json({ spec: {}, items: [], unknowns: [], unsupported: [reason] }, USAGE));
 
-    const e = await failure(modelDraftForDefinition(analyst, 'metric', '预测下个月哪些消费者会流失'));
+    const e = await failure(modelDraftForDefinition(analyst, 'metric', '预测下个月哪些消费者不再下单'));
     expect(e).toBeInstanceOf(DslError);
     expect(e.status).toBe(422);
     expect(e.message).toBe(`模型判断做不到：${reason}`);
@@ -212,7 +212,7 @@ describe('用模型生成指标定义草稿', () => {
     expect((await calls(acme))[0]).toMatchObject({ purpose: 'metric_draft', schemaValid: true });
     const [audit] = await failures(acme);
     expect(audit!.detail).toEqual({ kind: 'metric', stage: 'unsupported', reasons: 1 });
-    expect(JSON.stringify(audit!.detail)).not.toContain('流失');
+    expect(JSON.stringify(audit!.detail)).not.toContain('不再下单');
   });
 
   it('整条做不到的 unsupported 按提示词约定每条写「原话：原因」：422 报错含原因；提示词写明写法，审计仍只记条数、不含原因与需求原文', async () => {
@@ -331,7 +331,8 @@ const SPACE = '00000000-0000-0000-0000-000000000000';
 const REVENUE = 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\ndescription: 近 30 天订单金额\n';
 const REVENUE_BY_CITY = 'base: order\nmeasure: { agg: sum, field: amount }\ndimensions:\n  - { name: city, path: order.customer_id -> customer.city }\n';
 const ORDER_COUNT_30D = 'base: order\nmeasure: { agg: count }\nwindow: { field: created_at, days: 30 }\n';
-const TAG_REQUEST = '近 30 天消费满 1000 的是高价值客户，其余为普通';
+// 「消费满 1000 元」带数字条件（金额）：整句不判缺失（missing-concepts 的 hasNumericCondition），「高价值」不会被拦下
+const TAG_REQUEST = '近 30 天消费满 1000 元的是高价值客户，其余为普通';
 
 /** 模型对 TAG_REQUEST 的回答 */
 const MODEL_TIER = { metric: 'revenue_30d', rules: [{ value: 'high', when: { gte: 1000 } }], default: 'normal', description: '按近 30 天消费分层' };
@@ -547,7 +548,7 @@ describe('一词多义先点选（#1636：先停下、选择由服务端核对�
     const before = (await failures(acme)).length;
 
     const stopped = await modelDraftForDefinition(analyst, 'metric', '营收');
-    if ('yaml' in stopped) throw new Error('应当先停下');
+    if ('yaml' in stopped || stopped.ambiguity === undefined) throw new Error('应当先停下');
     const amb = stopped.ambiguity;
     expect(amb.groups.map(g => g.term)).toEqual(['营收']);
     expect(amb.groups[0]!.candidates.map(c => c.id).sort()).toEqual(['metric:revenue_created', 'metric:revenue_paid']);
@@ -634,6 +635,133 @@ describe('一词多义先点选（#1636：先停下、选择由服务端核对�
     const prompt = received[0]!.body.messages[1]!.content;
     expect(prompt).not.toContain('成员已选');
     expect(prompt.split('# 与需求相关的条目')[1]!.split('# 需求')[0]!).toContain('metric:gmv_gone');
+  });
+});
+
+// 缺必备口径先停下（#1673，ADR-0063，照 workbench-ai.test.ts 的 #1672 用例写）：原话里的业务概念词没有定义（missing 里 reason: 'undefined'）
+// 时不调模型、不写 definition.model_draft_failed，返回 { missing }；带 supplies（成员补的口径，每条最多 MAX_SUPPLY 字）后照常起草，
+// 补充内容只拼进发给模型的 user 消息（原话之后逐行「成员补充的口径：<词>：<内容>」），不进检索的 query、不写审计。
+// 歧义与缺定义同时存在时一次列全、一次提交，漏选或漏补任一项都不调模型；停下时本次缺定义的词全部列出（已补的也在，供页面回显）
+describe('缺必备口径先停下（#1673）', () => {
+  /** 成员补充的口径（用例里的固定一句） */
+  const SUPPLY = '近一年下单 ≥ 5 次';
+  /** 含缺定义词的原话（无数字条件，不整句豁免） */
+  const REQUEST_WITH_TERMS = '看忠诚客户近 30 天的下单金额';
+  /** 模型对补充后的标签需求的回答（引用种子里的已发布指标） */
+  const MODEL_TIER = { metric: 'revenue_30d', rules: [{ value: 'high', when: { gte: 1000 } }], default: 'normal' };
+  const replyOf = (kind: string) => (kind === 'metric' ? MODEL_REVENUE : MODEL_TIER);
+
+  /** 种子：已发布的数值指标 revenue_30d（标签起草要引用）；「忠诚」「流失」在种子里没有定义。
+   *  指标与标签用 it.each 分开跑（resetDb 在每个用例前跑，一个用例里只建一个租户） */
+  const seedMissing = async (kind: 'metric' | 'tag') => {
+    const { acme } = await publishedIdentitySources({ orders: true });
+    const analyst = await memberOf(acme, `an-miss@acme.com`, 'analyst');
+    const reviewer = await memberOf(acme, `de-miss@acme.com`, 'data_engineer');
+    await createDefinition(analyst, 'metric', 'revenue_30d', 'base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: created_at, days: 30 }\n');
+    await publishDefinition(reviewer, 'metric', 'revenue_30d', 1);
+    return { acme, analyst, kind };
+  };
+
+  /** 种子另加一对别名「复购」的已发布指标（检索判成歧义；「复购」不在词表里、不判缺失） */
+  const seedAmbiguous = async (kind: 'metric' | 'tag') => {
+    const seeded = await seedMissing(kind);
+    const reviewer = await memberOf(seeded.acme, `de-miss@acme.com`, 'data_engineer');
+    const windowed = (field: string) => `base: order\nmeasure: { agg: sum, field: amount }\nwindow: { field: ${field}, days: 30 }\n`;
+    for (const [key, field] of [['repurchase_created', 'created_at'], ['repurchase_paid', 'paid_at']] as const) {
+      await createDefinition(seeded.analyst, 'metric', key, windowed(field));
+      await publishDefinition(reviewer, 'metric', key, 1);
+      await addAlias(seeded.analyst, { targetId: `metric:${key}`, alias: '复购' });
+    }
+    return seeded;
+  };
+
+  it.each(['metric', 'tag'] as const)('原话里的业务概念词（%s）没有定义时返回 missing、不调模型、不写 definition.model_draft_failed', async (kind) => {
+    const { acme, analyst } = await seedMissing(kind);
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(replyOf(kind), USAGE));
+    const before = (await failures(acme)).length;
+
+    const held = await modelDraftForDefinition(analyst, kind, REQUEST_WITH_TERMS);
+    if ('yaml' in held) throw new Error('应当先停下');
+    expect(held.missing).toEqual([{ term: '忠诚', reason: 'undefined' }]);
+
+    expect(received).toEqual([]); // 没有调模型
+    expect((await failures(acme)).length).toBe(before); // 没有起草，不写审计
+  });
+
+  it.each(['metric', 'tag'] as const)('带补充的口径（supplies，%s）后照常起草：user 消息原话之后带「成员补充的口径：<词>：<内容>」，不在缺词里的补充不进消息', async (kind) => {
+    const { analyst } = await seedMissing(kind);
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(replyOf(kind), USAGE));
+
+    const ok = await modelDraftForDefinition(analyst, kind, REQUEST_WITH_TERMS, undefined,
+      [{ term: '忠诚', text: SUPPLY }, { term: '无关词', text: 'x' }]);
+    if (!('yaml' in ok)) throw new Error('补齐后应当起草');
+    expect(ok.ambiguity).toBe(null);
+    expect(received).toHaveLength(1);
+    const user = received[0]!.body.messages.find(m => m.role === 'user')!.content;
+    expect(user).toContain(`# 需求\n\n${REQUEST_WITH_TERMS}\n成员补充的口径：忠诚：${SUPPLY}`);
+    // 表单里其他 supply: 词不受信：不在本次缺定义词里的补充忽略，不进 user 消息
+    expect(user).not.toContain('无关词');
+    if (kind === 'tag') expect(ok.explanation).toBeNull();
+  });
+
+  it.each(['metric', 'tag'] as const)('空白或空串的补充不算补上（%s）：仍返回 missing、不调模型；补充超过 200 字抛 400', async (kind) => {
+    const { analyst } = await seedMissing(kind);
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(replyOf(kind), USAGE));
+
+    const held = await modelDraftForDefinition(analyst, kind, REQUEST_WITH_TERMS, undefined, [{ term: '忠诚', text: '   ' }]);
+    if ('yaml' in held) throw new Error('空白补充不算补上');
+    expect(held.missing).toEqual([{ term: '忠诚', reason: 'undefined' }]);
+    expect(received).toEqual([]); // 没有调模型
+
+    const e = await failure(modelDraftForDefinition(analyst, kind, REQUEST_WITH_TERMS, undefined, [{ term: '忠诚', text: '长'.repeat(201) }]));
+    expect(e).toBeInstanceOf(DslError);
+    expect(e.status).toBe(400);
+    expect(e.message).toBe('补充的口径最多 200 字');
+    expect(received).toEqual([]);
+  });
+
+  it.each(['metric', 'tag'] as const)('歧义与缺定义同时存在时一次列全（%s）：漏选或漏补任一项都不调模型；核对不过（stale）时缺的词也一起带回', async (kind) => {
+    const { acme, analyst } = await seedAmbiguous(kind);
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(replyOf(kind), USAGE));
+    const before = (await failures(acme)).length;
+    const query = '按月看复购，看忠诚客户';
+    const amb = { groups: [{ term: '复购', candidates: [
+      { id: 'metric:repurchase_created', name: 'repurchase_created' }, { id: 'metric:repurchase_paid', name: 'repurchase_paid' },
+    ] }] };
+    const missing = [{ term: '忠诚', reason: 'undefined' }];
+
+    expect(await modelDraftForDefinition(analyst, kind, query)).toEqual({ ambiguity: amb, missing });
+    // 漏补：选了歧义、没补缺定义，两项一起再列出来
+    expect(await modelDraftForDefinition(analyst, kind, query, [{ term: '复购', entryId: 'metric:repurchase_paid' }])).toEqual({ ambiguity: amb, missing });
+    // 漏选：补了缺定义、没点歧义，歧义组和已补的词一起再列出来（页面靠它保留补充框、回显已填内容）
+    expect(await modelDraftForDefinition(analyst, kind, query, undefined, [{ term: '忠诚', text: SUPPLY }])).toEqual({ ambiguity: amb, missing });
+    // 点选核对不过：缺的词照常带回（页面重新列出候选与补充框）
+    expect(await modelDraftForDefinition(analyst, kind, query, [{ term: '复购', entryId: 'metric:nope' }], [{ term: '忠诚', text: SUPPLY }]))
+      .toEqual({ ambiguity: amb, missing, stale: true });
+    expect(received).toEqual([]); // 都没有调模型
+    expect((await failures(acme)).length).toBe(before); // 都没有写审计
+  });
+
+  it.each(['metric', 'tag'] as const)('两个缺定义的词只补了一个时两个都列出来（%s，已补的不消失）、不调模型；两个都补了才起草', async (kind) => {
+    const query = '看忠诚客户近 30 天的流失情况';
+    const both = [{ term: '忠诚', reason: 'undefined' }, { term: '流失', reason: 'undefined' }];
+    const { analyst } = await seedMissing(kind);
+    platformDefault();
+    const { received } = fakeLlm(setLlmFetch, () => json(replyOf(kind), USAGE));
+
+    const held = await modelDraftForDefinition(analyst, kind, query, undefined, [{ term: '忠诚', text: SUPPLY }]);
+    if ('yaml' in held) throw new Error('只补了一个应当先停下');
+    expect(held.missing).toEqual(both);
+    expect(received).toEqual([]); // 没有调模型
+
+    const ok = await modelDraftForDefinition(analyst, kind, query, undefined,
+      [{ term: '忠诚', text: SUPPLY }, { term: '流失', text: '90 天没有下单' }]);
+    if (!('yaml' in ok)) throw new Error('两个都补了应当起草');
+    expect(received).toHaveLength(1);
   });
 });
 
