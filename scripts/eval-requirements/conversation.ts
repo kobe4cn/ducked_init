@@ -219,7 +219,7 @@ export async function setupEvalTenant(): Promise<EvalTenant> {
  *  另加 #1452 的两项——计划里有没有未确认的假设、排除的口径都有哪些 id；#1466 的四项——本轮有没有新检索过（searched，与兜底共用
  *  missedPlan 的入参）、最后一次 validate_plan 的问题码（issues，结构不合法时也记）、计划选中的条目 id（selected）、退回原因
  *  （retryReason，报告里 null 显示「无」）；#1503 的一项——计划步骤里被 sum / avg 的条目 id（aggregated，PL5 的 notAggregated 断言用）；
- *  #1675 的一项——模型在计划里自己写的问题原文（questions，报告里空列表显示「—」）；模型服务没配置等错误记 failed */
+ *  #1675 的一项——validate_plan 输出计划里的问题（questions，代码没判追问时是模型自己写的；报告里空列表显示「—」）；模型服务没配置等错误记 failed */
 export interface ConversationRun {
   id: string;
   validated: boolean;
