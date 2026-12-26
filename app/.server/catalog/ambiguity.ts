@@ -53,6 +53,10 @@ const DIMENSION_QUESTION: Record<Dimension, string> = {
  *  工具返回文字，按 ADR-0060 保持原文，不走 msg() 翻译 */
 export const NAMED_METRIC_QUESTION = '按{term}（{names}）算，还是按原始字段另算？';
 
+/** 缺必备口径的追问模板（#1615，票里「已定的决定」）：{term} 是原话里的词表词。文字一字不改、由代码出题（模型不改写），
+ *  按 ADR-0060 保持原文，不走 msg() 翻译 */
+export const MISSING_CONCEPT_QUESTION = '『{term}』在目录里还没有定义，你说的 {term} 是指什么？可以直接给数字条件';
+
 /** 枚举取值的中文标签；没有的用原值 */
 const VALUE_LABELS: Record<string, string> = {
   paid: '已支付', shipped: '已发货', completed: '已完成', refunded: '已退款', cancelled: '已取消', created: '已下单',

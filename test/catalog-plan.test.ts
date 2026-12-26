@@ -8,6 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildCatalog, type Catalog, type MetricEntry } from '../app/.server/catalog';
 import type { Ambiguity, AmbiguityGroup } from '../app/.server/catalog/ambiguity';
+import type { MissingTerm } from '../app/.server/catalog/missing-concepts';
 import { planRetrievedIds, semanticHash, validatePlan, type AnalysisPlan } from '../app/.server/catalog/plan';
 import { planCardView } from '../app/.server/assistant/plan-card';
 import type { Concept } from '../app/.server/knowledge/concepts';
@@ -1200,6 +1201,67 @@ describe('分析计划校验 validatePlan()：代码判定的追问与假设（#
       const r = runRaw(unsupported, namedAmbiguity, '近一年不扣退款的 GMV 前 10 名');
       expect(r.status).toBe('unsupported');
       expect(r.clarifyNeeded).toBe(false);
+    });
+  });
+
+  describe('#1615 缺必备口径先问：ctx.missing 非空（validate_plan 从知识上下文传）时判追问，问题由代码出、固定文字', () => {
+    /** 带缺失项跑 validatePlan：missing 只有 validate_plan 工具传（存草稿、填工作台、计划卡重算都不传），这里模拟工具的传法 */
+    const runMissing = (plan: AnalysisPlan, missing: MissingTerm[], memberText = '忠诚会员的订单金额') => validatePlan(plan, {
+      catalog: RETRIEVAL_CATALOG,
+      retrieved: new Set(plan.selected.map(s => s.id)),
+      ambiguity: { ambiguous: false, groups: [], defaults: [] },
+      memberText,
+      missing,
+    });
+
+    it('① 原话里有没定义的词（missing 带 undefined）时判追问：status needs_clarification、clarifyNeeded 为 true、问题等于固定文字、askedMissing 带出词', () => {
+      const r = runMissing(rawFieldPlan(FIELDS), [{ term: '忠诚', reason: 'undefined' }]);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.questions).toEqual(['『忠诚』在目录里还没有定义，你说的 忠诚 是指什么？可以直接给数字条件']);
+      expect(r.askedMissing).toEqual(['忠诚']);
+    });
+
+    it('② budget（定义它的条目在多跳里因预算整条舍弃）同样追问：缺的口径由代码判，不看缺失的原因', () => {
+      const r = runMissing(rawFieldPlan(FIELDS), [{ term: '忠诚', reason: 'budget' }]);
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.askedMissing).toEqual(['忠诚']);
+    });
+
+    it('③ mode unsupported 的计划在说明做不到，不因缺失追问：status 照旧 unsupported、askedMissing 不出现', () => {
+      const unsupported: AnalysisPlan = {
+        schemaVersion: 1, mode: 'unsupported', selected: [], request: { dimensions: [] }, steps: [], assumptions: [], questions: [],
+        reason: '预测、推荐这类平台做不到',
+      };
+      const r = runMissing(unsupported, [{ term: '忠诚', reason: 'undefined' }]);
+      expect(r.status).toBe('unsupported');
+      expect(r.clarifyNeeded).toBe(false);
+      expect(r.askedMissing).toBeUndefined();
+    });
+
+    it('④ 不传 missing（存草稿、填工作台、计划卡重算、评测脚本）时与改前一致：同样的计划照旧 valid', () => {
+      const r = runRaw(rawFieldPlan(FIELDS), { ambiguous: false, groups: [], defaults: [] }, '忠诚会员的订单金额');
+      expect(r.status).toBe('valid');
+      expect(r.clarifyNeeded).toBe(false);
+      expect(r.askedMissing).toBeUndefined();
+    });
+
+    it('⑤ 缺失与歧义组同时要问时问题合在一起：缺失的固定问题在前、组问题在后，模型自己写的被替换掉', () => {
+      const r = validatePlan(rawFieldPlan(FIELDS), {
+        catalog: RETRIEVAL_CATALOG,
+        retrieved: new Set(rawFieldPlan(FIELDS).selected.map(s => s.id)),
+        ambiguity: { ambiguous: true, groups: [revenueGroup()], defaults: [] },
+        memberText: '忠诚会员的近 30 天营收同比',
+        missing: [{ term: '忠诚', reason: 'undefined' }],
+      });
+      expect(r.status).toBe('needs_clarification');
+      expect(r.clarifyNeeded).toBe(true);
+      expect(r.plan!.questions).toEqual([
+        '『忠诚』在目录里还没有定义，你说的 忠诚 是指什么？可以直接给数字条件',
+        ...revenueGroup().questions,
+      ]);
+      expect(r.askedMissing).toEqual(['忠诚']);
     });
   });
 });

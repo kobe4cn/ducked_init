@@ -10,11 +10,13 @@
 // 同类条目补进 excluded 并附原因，不靠模型自觉）、代码判定的追问与补假设（#1438，
 // 决议 #1430：ctx.ambiguity 传本轮检索的歧义分组，选中的条目落在没有生效默认指向的组里时 status 改成 needs_clarification、
 // 问题换成检索给出的候选对比；成员没点名的待复核声明与按默认指向的作答各补一条未确认的假设，模型填的 confirmed 不再采用，
-// clarifyNeeded 只在代码判定必须追问时为 true）、可加性（aggregate 的
+// clarifyNeeded 只在代码判定必须追问时为 true）、缺必备口径先问（#1615，ADR-0063：ctx.missing 传原话里没定义的词表词——
+// 只有 validate_plan 工具从知识上下文传，一个词出一道固定追问、status 判 needs_clarification；存草稿、填工作台、计划卡重算
+// 不传、行为不变）、可加性（aggregate 的
 // sum / avg 不能作用在比率 / 平均值 / 去重计数 / 最新值这类不可加的度量上）、平台能力（DSL 只能算到统一消费者粒度）。
 // 接入助手工具在 ⑮。
 // 结果 status：invalid（结构或硬性不过、口径不相容）> unsupported（mode 是 unsupported）> needs_clarification
-// （mode 是 clarify，或点名的口径声明未知 / 需复核，或选中条目落在没有默认指向的歧义组里）> valid；mode 是 clarify / unsupported
+// （mode 是 clarify，或点名的口径声明未知 / 需复核，或选中条目落在没有默认指向的歧义组里，或原话里有没定义的必备口径 #1615）> valid；mode 是 clarify / unsupported
 // 时计划本身合法，但对话的下一步是追问或说明做不到，所以 status 直接取这两种。「必须追问」只对成员原话点了名的口径判
 // （ctx.memberText，#1475：有原话只看原话，不要求 request 字段已填；原话没点、request 却填了的待复核声明照样补未确认假设；
 // 拿不到原话的调用方沿用 request 字段判），knowledge 没声明的派生 unknown（如 sum / avg 的单位）
@@ -28,7 +30,8 @@ import { sha256 } from '../auth';
 import { stableJson } from '../knowledge/basis';
 import { describeSchemaError } from '../pipeline/mapping-spec';
 import { CONSUMER_ENTITY, FILTER_SCHEMA, type MetricSpec } from '../pipeline/dsl/metric-spec';
-import { claimsOf, NAMED_METRIC_QUESTION, type Ambiguity, type AmbiguityGroup } from './ambiguity';
+import { claimsOf, MISSING_CONCEPT_QUESTION, NAMED_METRIC_QUESTION, type Ambiguity, type AmbiguityGroup } from './ambiguity';
+import type { MissingTerm } from './missing-concepts';
 import { expand, type Catalog, type CatalogEntry, type MetricEntry, type TagEntry } from './index';
 import { stripEntryStats } from './versions';
 
@@ -115,6 +118,8 @@ export interface PlanCheck {
   released?: string[];
   /** 判追问的原话点名单候选指标（#1579）：词与候选——没有歧义组时助手循环用它给前端候选按钮 */
   askedNamed?: { term: string; candidates: string[] }[];
+  /** 判追问的缺失必备口径（#1615）：词本身。缺失项没有候选（不生成 ChoiceGroup，kind: 'missing' 已被「说法未命中」占用） */
+  askedMissing?: string[];
 }
 
 /** 语义哈希：去掉统计后的条目（stripEntryStats）稳定 JSON 的 sha256 */
@@ -272,6 +277,10 @@ export const fitIssues = (request: PlanRequest, e: MetricEntry | TagEntry, catal
  * 不带歧义的重算（拿不到本轮的歧义分组）靠存下的问题保持追问，不再出现「status valid 但带追问问题」的卡片。
  * ctx.answered 是上一份计划问过的组的候选 id（#1513）：成员回答追问后助手循环带上它，上一轮问过的组这一轮选一排余
  * 就放行（不再 needs_clarification，补「按成员回答的 … 理解『…』」的未确认假设，输出计划里去掉照抄的组问题）
+ * ctx.missing 是原话里缺的必备口径（#1615，ADR-0063）：词表词在目录里没人定义、成员也没给数字条件时必须先问，不自己编口径。
+ * 只有 validate_plan 工具传（从知识上下文的 missing 取，'undefined' 与 'budget' 两种 reason 都要问）；存草稿、填工作台、
+ * 计划卡重算与评测脚本都不传，行为不变。问题由代码出（MISSING_CONCEPT_QUESTION 的固定文字，一个词一道，模型自己写的问题被替换掉），
+ * mode 是 unsupported 的计划在说明做不到，不追问
  */
 export function validatePlan(input: unknown, ctx: {
   catalog: Catalog;
@@ -281,6 +290,8 @@ export function validatePlan(input: unknown, ctx: {
   memberText?: string;
   /** 上一轮问过的组的候选 id（#1513）：组的 candidates 与它有交集即视为问过，问过的组选一排余放行（补「按成员回答的 …」假设） */
   answered?: string[];
+  /** 原话里缺的必备口径（#1615）：validate_plan 工具从知识上下文传（已去掉成员回答过的词），其余调用方不传、行为不变 */
+  missing?: MissingTerm[];
 }): PlanCheck {
   const issues: PlanIssue[] = [];
   if (!validateSchema(input)) {
@@ -515,6 +526,16 @@ export function validatePlan(input: unknown, ctx: {
   // 问题文本（#1579）：候选 id 去掉 metric: 前缀用「、」连接，例：按GMV（gross_revenue_30d）算，还是按原始字段另算？
   const namedQuestions = askedNamed.map(n =>
     NAMED_METRIC_QUESTION.replace('{term}', n.term).replace('{names}', n.candidates.map(id => id.replace(/^metric:/, '')).join('、')));
+  // 缺必备口径先问（#1615）：原话里有词表词、放进上下文的条目与业务说明里都没有定义（missing 由 validate_plan 从知识上下文传，
+  // 成员已经回答过的词工具侧已去掉）。口径缺失由代码判定，不靠模型自觉——宁可先问也不自己编口径；'undefined' 与 'budget'
+  // 两种 reason 都要问（budget 是定义它的条目在多跳里因预算整条舍弃，成员没给数字条件时同样算缺）。mode 是 unsupported 的计划
+  // 在说明做不到，不追问（与歧义组同一收口）；问题用 MISSING_CONCEPT_QUESTION 的固定文字，一个词一道，不由模型改写
+  const askedMissingTerms = plan.mode === 'unsupported' ? [] : [...new Set((ctx.missing ?? []).map(m => m.term))];
+  const missingQuestions = askedMissingTerms.map(t => MISSING_CONCEPT_QUESTION.replaceAll('{term}', t));
+  if (askedMissingTerms.length) {
+    clarifyNeeded = true;
+    raise('needs_clarification');
+  }
   // mode 是 unsupported 的计划在说明做不到，不再把选中条目落在歧义组里当成要追问（#1475）；clarify 模式照旧
   if ((askedGroups.length || askedNamed.length) && plan.mode !== 'unsupported') {
     clarifyNeeded = true;
@@ -627,10 +648,12 @@ export function validatePlan(input: unknown, ctx: {
   // 放行的组从追问候选（choices）里去掉
   const released = (ctx.ambiguity?.groups ?? []).flatMap(g => (answeredPick(g) === undefined ? [] : g.candidates));
   const answeredQuestions = new Set((ctx.ambiguity?.groups ?? []).flatMap(g => (answeredPick(g) === undefined ? [] : g.questions)));
-  const planOut = ctx.ambiguity === undefined ? plan : {
+  // 输出计划（#1615）：不传 ambiguity 也不传 missing 时（存草稿、填工作台、计划卡重算，#1476 / #1501）原样返回；
+  // 缺失追问的问题与组 / 点名的问题合在一起（缺失的在前），模型自己写的问题被替换掉——追问的词与固定文字都由代码定
+  const planOut = ctx.ambiguity === undefined && !askedMissingTerms.length ? plan : {
     ...plan,
-    questions: status === 'needs_clarification' && (askedGroups.length || askedNamed.length)
-      ? [...askedGroups.flatMap(g => g.questions), ...namedQuestions]
+    questions: status === 'needs_clarification' && (askedGroups.length || askedNamed.length || askedMissingTerms.length)
+      ? [...missingQuestions, ...askedGroups.flatMap(g => g.questions), ...namedQuestions]
       : plan.questions.filter(q => !answeredQuestions.has(q)),
     assumptions: [...plan.assumptions.map(a => a.confirmed ? { ...a, confirmed: false } : a), ...assumptions],
     ...(supplemented.length ? { excluded: [...(plan.excluded ?? []), ...supplemented] } : {}),
@@ -639,5 +662,10 @@ export function validatePlan(input: unknown, ctx: {
   // needs_clarification。计划卡读时的重算（plan-card.ts）不传 ambiguity，规则 (a) 看不到歧义组，靠这一条兜住存下来的
   // 问题；clarifyNeeded 不动（它是「代码判定必须追问」的信号，模型自写的问题不算，#1441 的兜底票靠它区分）
   if (status === 'valid' && planOut.questions.length > 0) raise('needs_clarification');
-  return { status, plan: planOut, issues, clarifyNeeded, ...(released.length ? { released } : {}), ...(askedNamed.length ? { askedNamed } : {}) };
+  return {
+    status, plan: planOut, issues, clarifyNeeded,
+    ...(released.length ? { released } : {}),
+    ...(askedNamed.length ? { askedNamed } : {}),
+    ...(askedMissingTerms.length ? { askedMissing: askedMissingTerms } : {}),
+  };
 }
