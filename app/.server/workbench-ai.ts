@@ -228,23 +228,19 @@ export async function draftWorkbenchSql(
       const undefinedTerms = ctx.missing.filter(m => m.reason === 'undefined');
       const supplied = new Set((supplies ?? []).filter(s => s.text.trim()).map(s => s.term));
       const unmet = undefinedTerms.filter(m => !supplied.has(m.term));
-      if (ambiguity || unmet.length) {
-        const held: { ambiguity?: DraftAmbiguity; missing?: MissingTerm[] } = {};
-        if (ambiguity) held.ambiguity = ambiguity;
-        if (undefinedTerms.length) held.missing = undefinedTerms;
-        if (ambiguity) {
-          if (!chosen?.length) return held;
-          // 词集合与歧义组完全相同（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
-          const groups = new Map(ambiguity.groups.map(g => [g.term, g]));
-          const ok = chosen.length === ambiguity.groups.length && new Set(chosen.map(c => c.term)).size === chosen.length
-            && chosen.every(c => groups.get(c.term)?.candidates.some(d => d.id === c.entryId));
-          if (!ok) return { ...held, stale: true };
-          // 点选核对通过：缺定义还没补齐时仍先停下（一起列全），补齐了就照常往下起草
-          if (unmet.length) return held;
-        } else {
-          return held;
-        }
+      const held: { ambiguity?: DraftAmbiguity; missing?: MissingTerm[] } = {};
+      if (ambiguity) held.ambiguity = ambiguity;
+      if (undefinedTerms.length) held.missing = undefinedTerms;
+      if (ambiguity) {
+        if (!chosen?.length) return held;
+        // 词集合与歧义组完全相同（重复的词、不在组里的词、组里漏选都过不了），且每个标识都在对应组的候选里
+        const groups = new Map(ambiguity.groups.map(g => [g.term, g]));
+        const ok = chosen.length === ambiguity.groups.length && new Set(chosen.map(c => c.term)).size === chosen.length
+          && chosen.every(c => groups.get(c.term)?.candidates.some(d => d.id === c.entryId));
+        if (!ok) return { ...held, stale: true };
       }
+      // 点选核对通过（或没有歧义）：缺定义还没补齐时仍先停下（一起列全），补齐了就照常往下起草
+      if (unmet.length) return held;
       const { lines, refs } = await goldSnapshots(tenantId, catalog.gold);
       const { text, truncated } = catalogText(catalog, lines);
       const tables = { silver: new Map(catalog.silver.map(t => [t.name, t.ref])), gold: refs };
