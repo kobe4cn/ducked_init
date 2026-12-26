@@ -99,8 +99,8 @@ export interface AnalysisPlan {
 
 export type PlanStatus = 'valid' | 'needs_clarification' | 'unsupported' | 'invalid';
 
-/** 未确认假设的来源：waived 是字段组豁免（#1499）、answered 是问过的组按成员回答放行（#1513）、default 是按默认指向作答 */
-type AssumedKind = 'waived' | 'answered' | 'default';
+/** 未确认假设的来源：waived 是字段组豁免（#1499）、measure 是度量限定放行（#1675）、answered 是问过的组按成员回答放行（#1513）、default 是按默认指向作答 */
+type AssumedKind = 'waived' | 'measure' | 'answered' | 'default';
 
 /** 一条问题：path 是 JSON 路径（点分隔，如 selected.0.version），entryId 是涉及的目录条目，next 是建议的下一步；
  *  kind 是问题类型，给助手按结构判断用（isHiddenIssue），不随 message 文字翻译（ADR-0060） */
@@ -486,13 +486,31 @@ export function validatePlan(input: unknown, ctx: {
   // 问题用 NAMED_METRIC_QUESTION 生成
   const picked = new Set(plan.selected.map(s => s.id));
   const excludedIds = new Set(plan.excluded?.map(x => x.id) ?? []);
-  /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined */
+  /** 字段组豁免（#1499）：满足豁免时返回组里选中的那条候选，没豁免返回 undefined。前三个条件（draft_definition、组内全是
+   *  字段、组内只选一条）不放宽，只放宽「其余候选全排除」：组内没选也没排除的候选都在别的实体上（计划里没有任何已选条目
+   *  落在它的实体上）、选中那条的实体上还有另一条已选字段（度量就在这个实体上，pl2 的 order.channel 与 order.amount）时，
+   *  度量所在实体已经限定了这些候选的粒度，当作已排除（#1675——「天猫渠道」与消费金额连在一起，指的是订单渠道，成组的
+   *  touch / consent 渠道不用逐条排除也不再追问；放行的组照 #1499 补未确认假设，自动排除的候选进输出计划的 excluded） */
   const waivedFieldPick = (g: AmbiguityGroup): string | undefined => {
     if (plan.mode !== 'draft_definition') return undefined;
     if (!g.candidates.every(id => expand(ctx.catalog, id)?.kind === 'field')) return undefined;
     const pickedInGroup = g.candidates.filter(id => picked.has(id));
     if (pickedInGroup.length !== 1) return undefined;
-    return g.candidates.every(id => picked.has(id) || excludedIds.has(id)) ? pickedInGroup[0] : undefined;
+    if (g.candidates.every(id => picked.has(id) || excludedIds.has(id))) return pickedInGroup[0];
+    const pickId = pickedInGroup[0]!;
+    const pickEntry = expand(ctx.catalog, pickId);
+    if (pickEntry?.kind !== 'field') return undefined;
+    // 字段的 entity 是实体条目 id（entity:order），实体条目自身是裸名（order），两者不会撞上：实体条目不算「同实体的另一条已选」
+    const entryEntity = (id: string): string | undefined => {
+      const e = expand(ctx.catalog, id);
+      return e?.kind === 'field' || e?.kind === 'entity' ? e.entity : undefined;
+    };
+    const onEntity = (entity: string | undefined, id: string) => entity !== undefined && entryEntity(id) === entity;
+    // 选中那条的实体上得还有另一条已选字段：只有它自己落在这个实体上时，粒度并没有被度量钉住
+    if (!plan.selected.some(s => s.id !== pickId && onEntity(pickEntry.entity, s.id))) return undefined;
+    // 没选也没排除的候选，其实体不在计划任何其他已选条目上，才当作已排除（别的实体上有已选条目时照旧追问）
+    return g.candidates.filter(id => !picked.has(id) && !excludedIds.has(id))
+      .every(id => !plan.selected.some(s => s.id !== pickId && onEntity(entryEntity(id), s.id))) ? pickId : undefined;
   };
   /** 问过的组放行（#1513）：ctx.answered 与组候选有交集（上一轮问过）、组内恰好选一条、其余候选全在 picked 或 excluded 时放行，
    *  返回选中的那条候选；不限 mode、不限字段 / 指标（与 #1499 的字段组豁免互不影响） */
@@ -542,20 +560,28 @@ export function validatePlan(input: unknown, ctx: {
     raise('needs_clarification');
   }
   // 先补字段组豁免与问过组放行的假设（同一组两个字段只取其一：豁免优先，不再重复补「按成员回答的」），再补按默认口径作答的假设；
-  // 三种共用一个句式，只差「默认口径 / 成员回答的」几个字（前两种的文案与现状逐字一致，已有用例断言）
+  // 三种共用一个句式，只差「默认口径 / 成员回答的」几个字（前两种的文案与现状逐字一致，已有用例断言）。
+  // 豁免组里靠度量限定放行的（组内还有没选没排除的候选，#1675）记成 measure，文案带上实体：按 <实体> 的 <字段> 理解
   const assumed: { term: string; entryId: string; kind: AssumedKind }[] = [
     ...(ctx.ambiguity?.groups ?? []).flatMap((g): typeof assumed => {
       const waived = waivedFieldPick(g);
-      if (waived !== undefined) return [{ term: g.term, entryId: waived, kind: 'waived' }];
+      if (waived !== undefined) {
+        return [{ term: g.term, entryId: waived, kind: g.candidates.every(id => picked.has(id) || excludedIds.has(id)) ? 'waived' : 'measure' }];
+      }
       const answered = answeredPick(g);
       return answered === undefined ? [] : [{ term: g.term, entryId: answered, kind: 'answered' }];
     }),
     ...(ctx.ambiguity?.defaults ?? []).filter(d => picked.has(d.entryId)).map(d => ({ ...d, kind: 'default' as const })),
   ];
-  // 句式里只差「默认口径 / 成员回答的」几个字（waived 为空串，与 #1499 落地时的文案逐字一致）
-  const ASSUMED_LABEL: Record<AssumedKind, string> = { waived: '', answered: '成员回答的', default: '默认口径' };
+  // 句式里只差「默认口径 / 成员回答的」几个字（waived 与 measure 为空串，waived 与 #1499 落地时的文案逐字一致）
+  const ASSUMED_LABEL: Record<AssumedKind, string> = { waived: '', measure: '', answered: '成员回答的', default: '默认口径' };
+  const assumedName = (entryId: string, kind: AssumedKind): string => {
+    const e = expand(ctx.catalog, entryId);
+    if (kind === 'measure' && e?.kind === 'field') return `${expand(ctx.catalog, e.entity)?.name ?? e.entity} 的 ${e.name}`;
+    return e?.name ?? entryId;
+  };
   for (const { term, entryId, kind } of assumed) {
-    assumptions.push({ text: `按${ASSUMED_LABEL[kind]} ${expand(ctx.catalog, entryId)?.name ?? entryId} 理解『${term}』`, confirmed: false });
+    assumptions.push({ text: `按${ASSUMED_LABEL[kind]} ${assumedName(entryId, kind)} 理解『${term}』`, confirmed: false });
   }
 
   // 可加性检查（ADR-0050）：比率、平均值、去重计数、最新 / 最早值不能在分组上直接求和或平均（平均值也不能再平均，#1503）——
@@ -643,6 +669,18 @@ export function validatePlan(input: unknown, ctx: {
       if (fit.length) supplemented.push({ id, reason: fit[0]!.message });
     }
   }
+  // 度量限定放行的组（#1675）把没选也没排除的候选自动补进 excluded（挂在 supplemented 旁边，同一个 {id, reason} 形状）：
+  // 原因说明是度量所在实体钉住了粒度，不是模型排除的
+  const measureExcluded: { id: string; reason: string }[] = (ctx.ambiguity?.groups ?? []).flatMap(g => {
+    const pick = waivedFieldPick(g);
+    const rest = g.candidates.filter(id => !picked.has(id) && !excludedIds.has(id));
+    if (pick === undefined || rest.length === 0) return [];
+    const fe = expand(ctx.catalog, pick);
+    const entry = fe?.kind === 'field' ? fe : undefined;
+    const entName = entry === undefined ? undefined : expand(ctx.catalog, entry.entity)?.name ?? entry.entity;
+    const label = `${entName ?? pick} 的 ${entry?.name ?? pick}`;
+    return rest.map(id => ({ id, reason: `度量在 ${entName ?? pick} 上，按 ${label} 理解` }));
+  });
   // 放行的组（#1513）不再出现在输出计划的问题里：模型照抄上一轮的组问题时逐字去掉，否则下面 #1501 的收口会把刚放行的计划
   // 再判成 needs_clarification；模型自己写的别的问题保留、照旧被收口。released 带出被放行的组的候选 id，助手循环据此把
   // 放行的组从追问候选（choices）里去掉
@@ -656,7 +694,7 @@ export function validatePlan(input: unknown, ctx: {
       ? [...missingQuestions, ...askedGroups.flatMap(g => g.questions), ...namedQuestions]
       : plan.questions.filter(q => !answeredQuestions.has(q)),
     assumptions: [...plan.assumptions.map(a => a.confirmed ? { ...a, confirmed: false } : a), ...assumptions],
-    ...(supplemented.length ? { excluded: [...(plan.excluded ?? []), ...supplemented] } : {}),
+    ...(supplemented.length || measureExcluded.length ? { excluded: [...(plan.excluded ?? []), ...supplemented, ...measureExcluded] } : {}),
   };
   // 收口（#1501）：计划里带着没答的问题就不算可执行——status 判成 valid 而输出计划的 questions 非空时一律收成
   // needs_clarification。计划卡读时的重算（plan-card.ts）不传 ambiguity，规则 (a) 看不到歧义组，靠这一条兜住存下来的
