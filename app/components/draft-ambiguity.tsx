@@ -30,7 +30,8 @@ function SupplyRow({ term, canDraft }: { term: string; canDraft?: boolean }) {
         {canDraft && (
           <a
             className="underline underline-offset-2" data-supply-link={term}
-            href={`/knowledge/concepts?name=${encodeURIComponent(term)}${text ? `&definition=${encodeURIComponent(text)}` : ''}`}
+            href={`/knowledge/concepts?${new URLSearchParams(text ? { name: term, definition: text } : { name: term })}`}
+            // 空格编成 +（URLSearchParams）而不是 %20：跟 React Router 在客户端给 <Form> 算 action 的编码一致，否则预填页控制台报水合不一致（浏览器验收发现）
           >
             {t('新建业务概念')}
           </a>
