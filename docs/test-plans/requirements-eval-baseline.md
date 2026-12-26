@@ -232,12 +232,13 @@ pnpm eval:requirements --conversation --write-baseline --models=qwen4-max,qwen-p
 pnpm eval:answers --models=qwen4-max            # 助手入口（默认）：全部 8 题、每题 3 次；不传 --models 用 LLM_REASONING_MODEL 或 LLM_MODEL
 pnpm eval:answers --entry=workbench --models=qwen4-max   # 工作台 AI 入口（#1597）：默认 WORKBENCH_CASE_IDS 里的 4 题
 pnpm eval:answers --suite=knowledge --models=qwen4-max   # 知识题（#1598）：8 道只看计划不执行 SQL；与 --entry=workbench 互斥
+pnpm eval:answers --suite=concept --models=qwen4-max     # 概念题（#1683）：2 道照常执行 SQL 与真值比，评测前后存撤概念；与 --entry=workbench 互斥
 pnpm eval:answers --models=qwen4-max --cases=channel-amount-2609   # 只跑这几题（验证单个修复时控制费用）
 ```
 
 `--entry` 只认 `assistant`（默认）与 `workbench`，其他值报错（参数解析是 `scripts/eval-answers/args.ts` 的纯函数 `parseArgs`，有单元测试）。不给 `--entry` 时行为与报告里的现有字段都不变；报告多写一个 `entry` 字段标明这次跑的哪个入口。
 
-提问人是 `an@fmcglab.test`（analyst）。助手入口每题每次：`assistantTurn` 提问 → 本轮出了 `valid` 的 `draft_query` 计划但没调 `prefill_workbench` 时，像成员那样追一句「填入工作台」（带上 priorPlan，最多 1 次，报告记 `followUp`）→ `runQuery` 在湖上执行 SQL（120 秒超时，同一租户串行，同时只能有一个工作台查询）→ `compareResult` 与真值比。工作台入口（`--entry=workbench`）没有提问与追问：每题每次 `draftWorkbenchSql` 直接拿题面起草，执行与比对同一段；工作台没有对话、没选过条目，**不统计「选对条目」**——打印与 JSON 里都不出现这一项，每题只打「能执行 b/3 · 一致 c/3」；模型判断做不到、起草的 SQL 没过校验等 422 记成失败原因（`failed`），不中断整轮。两个入口共同的部分：模型服务瞬时错误原样重跑（最多再跑 2 次，工作台起草抛出的 `WorkbenchAiError` 带 `cause: LlmError`，#1597），仍失败记 `infraError` 不进分母；模型都走 reasoning 档（`workbench_draft` 与 assistant 同档，ADR-0055）。每题打一行（助手入口「选对 a/3 · 能执行 b/3 · 一致 c/3」，工作台入口去掉选对一段），不一致的那几次另起一行写 reason 与 SQL 前 200 字；JSON 报告写到 `scripts/eval-requirements/out/<ISO 时间戳>-answers.json`（与对话评测同一个目录，不提交），每次运行记 `selected`、`sql`、`executed`、`error`、`matched`、`reason`、`followUp`（`selected` 与 `followUp` 只有助手入口有，工作台的运行里不出这两个键）。
+提问人是 `an@fmcglab.test`（analyst）。助手入口每题每次：`assistantTurn` 提问 → 本轮出了 `valid` 的 `draft_query` 计划但没调 `prefill_workbench` 时，像成员那样追一句「填入工作台」（带上 priorPlan，最多 1 次，报告记 `followUp`）→ `runQuery` 在湖上执行 SQL（120 秒超时，同一租户串行，同时只能有一个工作台查询）→ `compareResult` 与真值比。工作台入口（`--entry=workbench`）没有提问与追问：每题每次 `draftWorkbenchSql` 直接拿题面起草，执行与比对同一段；工作台没有对话、没选过条目，**不统计「选对条目」**——打印与 JSON 里都不出现这一项，每题只打「能执行 b/3 · 一致 c/3」；模型判断做不到、起草的 SQL 没过校验等 422 记成失败原因（`failed`），不中断整轮。两个入口共同的部分：模型服务瞬时错误原样重跑（最多再跑 2 次，工作台起草抛出的 `WorkbenchAiError` 带 `cause: LlmError`，#1597），仍失败记 `infraError` 不进分母；模型都走 reasoning 档（`workbench_draft` 与 assistant 同档，ADR-0055）。每题打一行（助手入口「选对 a/3 · 能执行 b/3 · 一致 c/3」，工作台入口去掉选对一段），不一致的那几次另起一行写 reason 与 SQL 前 200 字；JSON 报告写到 `scripts/eval-requirements/out/<ISO 时间戳>-answers.json`（概念题为 `<时间戳>-concept.json`，#1683；与对话评测同一个目录，不提交），每次运行记 `selected`、`sql`、`executed`、`error`、`matched`、`reason`、`followUp`（`selected` 与 `followUp` 只有助手入口有，工作台的运行里不出这两个键）。
 
 ### 比对规则
 
@@ -296,7 +297,7 @@ qwen4-max 每题 3 次，跑前已重导业务说明（`setup.ts --step knowledg
 - 建标签题（5 道）：计划模式必须是 `draft_definition`，且每一组期望条目里至少选中一个——组间「与」、组内「或」（组内命中任一即算，判法与 `goldHit` 一致），缺的组写进失败原因。期望组里每组都留了种子条目兜底（`tag:high_spender` 是验收时手动发布的、不在种子 YAML 里，重新造数后可能没有）。
 - 追问题（3 道）：「问了」= 计划模式是 `clarify` 或状态是 `needs_clarification`，与「该问 / 不该问」的期望相等才通过；k-ask-loyal、k-ask-value 该问，k-noask-numbers 不该问（数字都给了）。
 - 没有计划（`mode` 为 null）两种题都不通过；瞬时错误照结果评测重跑（最多再 2 次），仍失败记 `infraError` 不进分母。
-- `--suite` 只认 `knowledge`（不给时是结果评测，行为不变），与 `--entry=workbench` 互斥（工作台入口没有计划，无从判定）；不需要 `truth.duckdb`。
+- `--suite` 只认 `knowledge` 与 `concept`（#1683 概念题，见下面「概念题」一节；不给时是结果评测，行为不变），都与 `--entry=workbench` 互斥；知识题不需要 `truth.duckdb`。
 - 期望由人在票里定（见 #1598 的表），基线分低是正常的，不要为了通过改期望或改提示词；建标签那轮助手可能真的调 `save_definition_draft`，跑完可能在 fmcglab 给 `an@fmcglab.test` 留下定义草稿，需要时手动删掉。
 
 - 日期：2026-12-24
@@ -348,6 +349,37 @@ qwen4-max 每题 3 次，跑前已重导业务说明（`setup.ts --step knowledg
 **多跳默认值**：3 跳与 0 跳在这两组题上差 0 与 1 次（24 次里），在 3 次一跑的波动之内，没有明显提升；依赖链找全率上多跳有提升（见上面 #1656 一节）。默认值是否改为 0 待人定（#1617 验收 3）。
 
 报告（不提交）：`scripts/eval-requirements/out/2026-12-26T07-20-54-638Z-answers.json`（工作台 3 跳）、`07-20-54-636Z`（知识 3 跳）、`07-39-44-153Z`（工作台 0 跳）、`07-39-44-154Z`（知识 0 跳）、`07-58-50-447Z`（新建概念后的 k-ask-value）。
+
+### 概念题（#1683）
+
+结果评测的第四种量法（ADR-0063 业务概念）：补了概念定义之后，照常执行 SQL 与真值比，量「SQL 有没有真的照定义里的数字门槛算」——知识题只看计划选了哪些条目，#1617 复测时「高价值会员」选对了指标但没核对门槛有没有写进 SQL。题集 `scripts/eval-answers/concept-cases.ts`（`CONCEPT_CASES`，2 道），执行加比对链路与结果题集共用（`runOnceAssistant` + `compareResult`），打印与 JSON 格式一致，报告多一个 `suite: 'concept'`、文件名用 `-concept.json`。
+
+**只走助手入口**：`--suite=concept` 与 `--entry=workbench` 互斥（`parseArgs` 报错「概念题只走助手入口」）；工作台起草暂不从概念取数，以后要量再另开票。
+
+**评测给 fmcglab 存的概念**（`EVAL_CONCEPTS`，1 条）：
+
+- 名称 `大单`；定义「已付款（状态为 paid / shipped / completed）、不是测试门店、单笔订单金额满 300 元的订单。按订单创建时间归月。」；关联 `field:order.amount`、`field:order.status`。
+- 存的是 an@fmcglab.test（analyst 有 `definitions:draft`，存了立即生效，不用审批）。存撤包在 `scripts/eval-answers/concepts.ts` 的 `withEvalConcepts`：存之前先查同名（不分大小写）的生效概念，有就报错退出、**一条不存**——自动撤可能撤掉别人存的概念；跑完（包括回调抛错、存到一半失败）在 `finally` 里逐条 `retireConcept`，撤的失败只打警告不盖掉原错误。撤是停用（ADR-0054），行、审计与目录版本都留着，验收只看「生效列表回到存之前」。`kill -9` / Ctrl-C 杀进程时 `finally` 不跑，会留下残留的「大单」，下次运行报重名，照提示到 `/knowledge/concepts` 手动停用。
+
+**两道题**（真值按概念定义在 `truth.duckdb` 上算：已付款、`NOT test_store`、`amount >= 300`、`strftime(created_utc,'%Y-%m')='2026-09'`；金标都是 `field:order.amount`，概念只关联了字段，模型照定义用原始字段拼 SQL 也算选对）：
+
+| 题 | 题面 | 真值 |
+|---|---|---|
+| concept-bigorder-count-2609 | 2026 年 9 月有多少笔大单？ | `count(*)`，`dims: []`、`measures: ['orders']` |
+| concept-bigorder-channel-amount-2609 | 2026 年 9 月各渠道的大单金额是多少？ | 照 channel-amount-2609 加 `amount >= 300`，`dims: [{ col: 'channel', kind: 'text' }]`、`measures: ['amount']` |
+
+**出题按订单数 / 金额，不数人数**：真值库的 `pid` 与租户湖上的统一消费者不是同一套身份（湖上按手机 / unionid 连身份，`scripts/fmcg-seed/identity.sql`，没有这两样的记录会拆成几个人），数人数两边对不上；现有 8 道结果题也没有一道数人数。时间写绝对月份（真值 `data_end` 2026-10-20，`current_date` 对不上），题面不写门槛数字、不含概念词表（`app/.server/catalog/missing-concepts.ts` 的 `CONCEPT_TERMS`）里的词。
+
+**测试**（不调模型）：存撤在 `test/pipeline/eval-concepts.test.ts`（回调里看得到概念、正常返回 / 抛错 / 存到一半失败后生效列表一致、重名报错一条不存）；题集与真值在 `test/eval-answers.test.ts`（内存夹具上断言具体数：320 与正好 300 的已付款单算、299 不算、测试门店的 500 不算；本机有 `truth.duckdb` 时再跑一遍非空、度量为正，没有就 `describe.skipIf` 跳过）。
+
+**已知限制**（本票不改）：计划里直接选 `concept:` 条目会判 invalid（`app/.server/catalog/plan.ts:351-363`），只关联字段的概念会被引导「先用 draft_definition 做成指标或标签」，模型照做就出不了 SQL。概念题基线分低时先看是不是这个原因。
+
+**首版基线**（由人在宿主机跑 qwen4-max，每题 3 次）：
+
+| 题 | 选对条目 | SQL 能执行 | 结果与真值一致 |
+|---|---|---|---|
+| concept-bigorder-count-2609 | — / 3 | — / 3 | — / 3 |
+| concept-bigorder-channel-amount-2609 | — / 3 | — / 3 | — / 3 |
 
 ## 历史：对话评测首版基线（#1445，2026-12-01，main af320e2d，planPromptVersion 0ba767fd）
 
