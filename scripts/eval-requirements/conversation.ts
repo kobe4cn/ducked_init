@@ -219,7 +219,7 @@ export async function setupEvalTenant(): Promise<EvalTenant> {
  *  另加 #1452 的两项——计划里有没有未确认的假设、排除的口径都有哪些 id；#1466 的四项——本轮有没有新检索过（searched，与兜底共用
  *  missedPlan 的入参）、最后一次 validate_plan 的问题码（issues，结构不合法时也记）、计划选中的条目 id（selected）、退回原因
  *  （retryReason，报告里 null 显示「无」）；#1503 的一项——计划步骤里被 sum / avg 的条目 id（aggregated，PL5 的 notAggregated 断言用）；
- *  模型服务没配置等错误记 failed */
+ *  #1675 的一项——模型在计划里自己写的问题原文（questions，报告里空列表显示「—」）；模型服务没配置等错误记 failed */
 export interface ConversationRun {
   id: string;
   validated: boolean;
@@ -239,6 +239,9 @@ export interface ConversationRun {
   selected: string[];
   /** 计划步骤里被 sum / avg 的条目 id（#1503）：沿 aggregate(sum / avg) 步骤的 inputs 追到的条目（追不到步骤的 id 就是条目）；没出计划为空 */
   aggregated: string[];
+  /** 本轮计划里模型自己写的问题原文（#1675）：validate_plan 收到的最后一份结构合法计划带的 questions——#1501 的收口把
+   *  「status 判 valid 却带着问题」收成 needs_clarification，报告里凭它看模型多写了什么问题；没出计划为空 */
+  questions: string[];
   /** 本轮的退回原因（#1466）：no_plan 是没出计划卡、extra_ask 是多余追问，没退回过为 null */
   retryReason: 'no_plan' | 'extra_ask' | null;
   /** 模型服务的瞬时错误（#1508，transient 的 LlmError）：这次运行不算通过也不算不通过、不进四项计数，驱动原样重跑；
@@ -298,7 +301,7 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
         retryReason: turn.retryReason ?? null,
       };
       const judged: ConversationRun = !turn.plan
-        ? { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [] }
+        ? { ...base, mode: null, status: null, unconfirmed: false, excluded: [], selected: [], aggregated: [], questions: [] }
         : {
             ...base,
             mode: turn.plan.mode,
@@ -307,6 +310,8 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
             excluded: (turn.plan.excluded ?? []).map(x => x.id),
             selected: turn.plan.selected.map(s => s.id),
             aggregated: aggregatedOf(turn.plan.steps),
+            // turn.plan 是 validate_plan 收到的计划（补齐展示值之后、收口之前），questions 就是模型自己写的原文（#1675）
+            questions: turn.plan.questions,
           };
       // ERROR_REPLY 的 modelError 是 transient 的 LlmError 时是模型服务瞬时错误（#1508）：不管本轮有没有拿到计划，都记 infraError 交给驱动重跑，
       // 不按半截计划判过或不过（计划校出问题、模型还没来得及修就 500，不能记成模型不过 / 多余追问 / 漏追问）
@@ -327,9 +332,9 @@ export async function runConversationCase(c: ConversationCase, actor: CurrentMem
       // 422 的 cause 是 transient 的 LlmError 时同样是瞬时错误（#1508）：记 infraError；非 transient 的（如 400 不支持工具调用）照旧记 failed
       const cause = e.cause;
       if (cause instanceof LlmError && cause.transient) {
-        return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], aggregated: [], retryReason: null, infraError: cause.message };
+        return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], aggregated: [], questions: [], retryReason: null, infraError: cause.message };
       }
-      return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], aggregated: [], retryReason: null, failed: e.message };
+      return { id: c.id, validated: false, mode: null, status: null, toolsUsed: [], retried: false, unconfirmed: false, excluded: [], searched: false, issues: [], selected: [], aggregated: [], questions: [], retryReason: null, failed: e.message };
     }
     throw e;
   }
@@ -387,12 +392,13 @@ export const sumSignals = (parts: CaseSignals[]): CaseSignals => ({
 /** 退回原因在报告里的叫法（#1466）；retryReason 为 null 显示「无」 */
 const RETRY_LABEL = { no_plan: '没出计划卡', extra_ask: '多余追问' } as const;
 
-/** 报告里不过的每次各一行（#1466 验收标准 1）：「第 i 次不过：issues …，selected …，退回 …」——校验问题码、选中的条目、退回原因，
- *  出错时能直接查到为什么；过了的与 failed 的不列（基础设施错误的运行也不列，#1508——那不是模型不过），空列表显示「—」。
+/** 报告里不过的每次各一行（#1466 验收标准 1）：「第 i 次不过：issues …，selected …，questions …，退回 …」——校验问题码、选中的条目、
+ *  模型自己写的问题（#1675，issues 为空却判追问时看它写了什么）、退回原因，出错时能直接查到为什么；
+ *  过了的与 failed 的不列（基础设施错误的运行也不列，#1508——那不是模型不过），空列表显示「—」。
  *  不带「[模型] 题号」前缀，由调用处加 */
 export const failureLines = (runs: ConversationRun[], c: ConversationCase): string[] =>
   runs.flatMap((r, i) => r.failed || r.infraError || passed(r, c) ? [] : [
-    `第 ${i + 1} 次不过：issues ${r.issues.join('、') || '—'}，selected ${r.selected.join('、') || '—'}，退回 ${r.retryReason ? RETRY_LABEL[r.retryReason] : '无'}`,
+    `第 ${i + 1} 次不过：issues ${r.issues.join('、') || '—'}，selected ${r.selected.join('、') || '—'}，questions ${r.questions.join('；') || '—'}，退回 ${r.retryReason ? RETRY_LABEL[r.retryReason] : '无'}`,
   ]);
 
 /** 一个模型的汇总：逐题通过次数与 pass^3（RUNS_PER_MODEL 次全过）、四项计数（#1452 验收标准 2，给下一张票的报表用）。
